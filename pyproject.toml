@@ -12,5 +12,8 @@ exclude = [
   "dist",
 ]
 
+[tool.poetry]
+package-mode = false
+
 [tool.ruff.lint]
 select = ["E", "F", "I", "B", "UP"]

@@ -4,11 +4,28 @@ from dataclasses import dataclass
 
 @dataclass(frozen=True)
 class Settings:
+    # --- Infrastructure URLs ---
     qdrant_url: str = os.getenv("QDRANT_URL", "http://qdrant:6333")
     ollama_url: str = os.getenv("OLLAMA_URL", "http://ollama:11434")
+
+    # --- Model & Collection ---
     model_name: str = os.getenv("MODEL_NAME", "llama3.2")
+    collection_name: str = os.getenv("COLLECTION_NAME", "documents")
+
+    # --- Chunking ---
+    chunk_size: int = int(os.getenv("CHUNK_SIZE", "500"))
+    chunk_overlap: int = int(os.getenv("CHUNK_OVERLAP", "50"))
+
+    # --- Retrieval ---
+    top_k: int = int(os.getenv("TOP_K", "5"))
+
+    # --- Ingestion ---
+    ingest_folder: str = os.getenv("INGEST_FOLDER", "/app/data/inbox")
+
+    # --- API Server ---
     api_host: str = os.getenv("API_HOST", "0.0.0.0")
     api_port: int = int(os.getenv("API_PORT", "8000"))
 
 
 settings = Settings()
+
