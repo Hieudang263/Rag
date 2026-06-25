@@ -16,7 +16,7 @@ services:
     networks:
       - backend
     healthcheck:
-      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:6333/healthz > /dev/null || exit 1"]
+      test: ["CMD-SHELL", "bash -c 'cat < /dev/null > /dev/tcp/127.0.0.1/6333'"]
       interval: 10s
       timeout: 5s
       retries: 5
@@ -31,8 +31,7 @@ services:
       - ollama_models:/root/.ollama
     networks:
       - backend
-    # GPU NVIDIA (yêu cầu NVIDIA Container Toolkit trên host).
-    # Nếu host không có GPU, comment toàn bộ block deploy bên dưới.
+      - frontend # Cho phép Ollama kết nối Internet để tải mô hình
     deploy:
       resources:
         reservations:
@@ -41,14 +40,14 @@ services:
               count: all
               capabilities: [gpu]
     healthcheck:
-      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:11434/api/tags > /dev/null || exit 1"]
+      test: ["CMD-SHELL", "bash -c 'cat < /dev/null > /dev/tcp/127.0.0.1/11434'"]
       interval: 20s
       timeout: 5s
       retries: 5
 
   api:
     build:
-      context: ./src
+      context: .
     container_name: fpt-api
     restart: unless-stopped
     env_file:

@@ -15,6 +15,7 @@ class Settings:
     # --- Chunking ---
     chunk_size: int = int(os.getenv("CHUNK_SIZE", "500"))
     chunk_overlap: int = int(os.getenv("CHUNK_OVERLAP", "50"))
+    chunk_strategy: str = os.getenv("CHUNK_STRATEGY", "recursive")
 
     # --- Retrieval ---
     top_k: int = int(os.getenv("TOP_K", "5"))
@@ -28,4 +29,3 @@ class Settings:
 
 
 settings = Settings()
-
