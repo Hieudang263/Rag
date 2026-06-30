@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import time
 from dataclasses import asdict
 from urllib.error import URLError
 from urllib.request import urlopen
@@ -36,9 +37,55 @@ def _ollama_model_available(payload: object, model_name: str) -> tuple[bool, str
 
     models = data.get("models", []) if isinstance(data, dict) else []
     for model in models:
-        if isinstance(model, dict) and model.get("name") == model_name:
+        if not isinstance(model, dict):
+            continue
+        full_name: str = model.get("name", "")
+        # khớp cả "llama3.2" lẫn "llama3.2:latest"
+        if full_name == model_name or full_name.startswith(f"{model_name}:"):
             return True, "ok"
     return False, f"model '{model_name}' not found"
+
+
+def _check_http_latency(url: str) -> tuple[bool, str, float]:
+    """Probe url, trả về (ok, message, latency_ms)."""
+    t0 = time.monotonic()
+    try:
+        with urlopen(url, timeout=5) as response:
+            response.read()
+            latency_ms = (time.monotonic() - t0) * 1000
+            ok = 200 <= response.status < 300
+            return ok, "ok" if ok else f"status {response.status}", latency_ms
+    except URLError as exc:
+        latency_ms = (time.monotonic() - t0) * 1000
+        return False, str(exc.reason), latency_ms
+    except Exception as exc:  # pragma: no cover
+        latency_ms = (time.monotonic() - t0) * 1000
+        return False, str(exc), latency_ms
+
+
+def get_detailed_health(config: Settings = settings) -> dict[str, object]:
+    """Diagnostic endpoint: kiểm tra kết nối + đo latency Qdrant và Ollama."""
+    qdrant_ok, qdrant_msg, qdrant_ms = _check_http_latency(
+        f"{config.qdrant_url}/healthz"
+    )
+    ollama_ok, ollama_msg, ollama_ms = _check_http_latency(config.ollama_url)
+
+    overall = "ok" if qdrant_ok and ollama_ok else "degraded"
+    return {
+        "status": overall,
+        "checks": {
+            "qdrant": {
+                "ok": qdrant_ok,
+                "latency_ms": round(qdrant_ms, 2),
+                "message": qdrant_msg,
+            },
+            "ollama": {
+                "ok": ollama_ok,
+                "latency_ms": round(ollama_ms, 2),
+                "message": ollama_msg,
+            },
+        },
+    }
 
 
 def get_readiness(config: Settings = settings) -> dict[str, object]:

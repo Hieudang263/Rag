@@ -25,6 +25,7 @@ Thumbs.db
 # Environment files
 .env
 .env.*
+!.env.example
 
 # Task input artifacts
 Document-Ingestion-Pipeline-with-Monitoring-v0.1.pdf

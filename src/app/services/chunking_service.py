@@ -3,8 +3,10 @@ Multi-strategy Chunking Service
 ============================
 Module chia nhỏ văn bản sử dụng thư viện LangChain,
 hỗ trợ thay đổi chiến lược qua config.
-Trả về danh sách Document chuẩn của LangChain.
 """
+from __future__ import annotations
+
+from dataclasses import dataclass, field
 
 from langchain_core.documents import Document
 from langchain_text_splitters import (
@@ -108,3 +110,74 @@ def make_chunker_from_settings() -> LangChainMultiChunker:
         chunk_overlap=settings.chunk_overlap,
         strategy=settings.chunk_strategy,
     )
+
+
+# ---------------------------------------------------------------------------
+# Structured result types
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class ChunkData:
+    index: int
+    text: str
+    size: int
+    char_start: int
+    char_end: int
+
+
+@dataclass
+class SplitResult:
+    source: str
+    chunk_size: int
+    chunk_overlap: int
+    total_chunks: int
+    chunks: list[ChunkData] = field(default_factory=list)
+
+
+# ---------------------------------------------------------------------------
+# Chunker — public interface used by controllers
+# ---------------------------------------------------------------------------
+
+
+class Chunker:
+    """Thin wrapper around LangChainMultiChunker returning structured SplitResult."""
+
+    def __init__(
+        self,
+        chunk_size: int = 500,
+        chunk_overlap: int = 50,
+        strategy: str = "recursive",
+    ) -> None:
+        self._inner = LangChainMultiChunker(chunk_size, chunk_overlap, strategy)
+        self.chunk_size = chunk_size
+        self.chunk_overlap = chunk_overlap
+
+    def split(self, text: str, source: str = "") -> SplitResult:
+        docs = self._inner.split(text, source)
+        stripped = text.strip()
+        chunks: list[ChunkData] = []
+        search_start = 0
+        for i, doc in enumerate(docs):
+            chunk_text = doc.page_content
+            pos = stripped.find(chunk_text, search_start)
+            if pos == -1:
+                pos = search_start  # fallback: LangChain may strip/normalise whitespace
+            char_end = pos + len(chunk_text)
+            chunks.append(
+                ChunkData(
+                    index=i,
+                    text=chunk_text,
+                    size=len(chunk_text),
+                    char_start=pos,
+                    char_end=char_end,
+                )
+            )
+            search_start = max(search_start, char_end - self.chunk_overlap)
+        return SplitResult(
+            source=source,
+            chunk_size=self.chunk_size,
+            chunk_overlap=self.chunk_overlap,
+            total_chunks=len(chunks),
+            chunks=chunks,
+        )

@@ -5,7 +5,7 @@ from __future__ import annotations
 
 from fastapi import APIRouter, status
 
-from app.controllers.ingest_controller import chunk_text
+from app.controllers.ingest_controller import chunk_text, run_ingestion
 from app.schemas.chunking import ChunkRequest, ChunkResponse
 
 router = APIRouter(prefix="/ingest", tags=["ingestion"])
@@ -34,3 +34,17 @@ def chunk_document(body: ChunkRequest) -> ChunkResponse:
       mặc định lấy từ biến môi trường `CHUNK_OVERLAP`).
     """
     return chunk_text(body)
+
+
+@router.post(
+    "/run",
+    status_code=status.HTTP_200_OK,
+    summary="Chạy ingestion đồng bộ từ folder mount",
+    description=(
+        "Đọc toàn bộ file TXT/MD từ thư mục `INGEST_FOLDER`, "
+        "chunk, sinh embedding qua Ollama và upsert vào Qdrant. "
+        "Trả về tóm tắt: số file, số chunk, lỗi (nếu có)."
+    ),
+)
+def ingest_run() -> dict:
+    return run_ingestion()

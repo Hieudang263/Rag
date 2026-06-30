@@ -1,93 +1,211 @@
-# HoiBanTron Document Ingestion Pipeline with Monitoring
+# Document Ingestion Pipeline with Monitoring
 
+Hệ thống nạp và truy vấn tài liệu chạy hoàn toàn local via Docker Compose.
 
+**Stack:** FastAPI · Ollama · Qdrant · LangChain
 
-## Getting started
+---
 
-To make it easy for you to get started with GitLab, here's a list of recommended next steps.
+## Yêu cầu
 
-Already a pro? Just edit this README.md and make it your own. Want to make it easy? [Use the template at the bottom](#editing-this-readme)!
+| Công cụ | Phiên bản tối thiểu | Ghi chú |
+|---|---|---|
+| Windows + WSL2 | WSL2 (không phải WSL1) | Bật từ PowerShell: `wsl --set-default-version 2` |
+| Docker Desktop | 4.x trở lên | Phải bật **WSL Integration** cho distro đang dùng |
+| Git | bất kỳ | Để clone repo |
+| RAM trống | ≥ 3 GB | Kiểm tra trước khi chạy |
 
-## Add your files
+---
 
-- [ ] [Create](https://docs.gitlab.com/ee/user/project/repository/web_editor.html#create-a-file) or [upload](https://docs.gitlab.com/ee/user/project/repository/web_editor.html#upload-a-file) files
-- [ ] [Add files using the command line](https://docs.gitlab.com/topics/git/add_files/#add-files-to-a-git-repository) or push an existing Git repository with the following command:
+## Cài đặt lần đầu (chỉ làm 1 lần)
+
+### 1. Bật WSL Integration trong Docker Desktop
 
 ```
-cd existing_repo
-git remote add origin https://git.fsoft-academy.edu.vn/hcm26_cpl_ai_02/hoibantron-document-ingestion-pipeline-with-monitoring.git
-git branch -M main
-git push -uf origin main
+Docker Desktop → Settings → Resources → WSL Integration
+→ Bật toggle distro của bạn (Ubuntu/Debian/...)
+→ Apply & Restart
 ```
 
-## Integrate with your tools
+### 2. Clone repo
 
-- [ ] [Set up project integrations](https://git.fsoft-academy.edu.vn/hcm26_cpl_ai_02/hoibantron-document-ingestion-pipeline-with-monitoring/-/settings/integrations)
+```bash
+git clone <repo-url>
+cd hoibantron-document-ingestion-pipeline-with-monitoring
+```
 
-## Collaborate with your team
+### 3. Thêm user vào group docker (tránh phải sudo mỗi lần)
 
-- [ ] [Invite team members and collaborators](https://docs.gitlab.com/ee/user/project/members/)
-- [ ] [Create a new merge request](https://docs.gitlab.com/ee/user/project/merge_requests/creating_merge_requests.html)
-- [ ] [Automatically close issues from merge requests](https://docs.gitlab.com/ee/user/project/issues/managing_issues.html#closing-issues-automatically)
-- [ ] [Enable merge request approvals](https://docs.gitlab.com/ee/user/project/merge_requests/approvals/)
-- [ ] [Set auto-merge](https://docs.gitlab.com/user/project/merge_requests/auto_merge/)
+```bash
+sudo usermod -aG docker $USER
+```
 
-## Test and Deploy
+Sau đó **đóng terminal WSL và mở lại**, hoặc trên Windows chạy:
 
-Use the built-in continuous integration in GitLab.
+```powershell
+wsl --shutdown
+```
 
-- [ ] [Get started with GitLab CI/CD](https://docs.gitlab.com/ee/ci/quick_start/)
-- [ ] [Analyze your code for known vulnerabilities with Static Application Security Testing (SAST)](https://docs.gitlab.com/ee/user/application_security/sast/)
-- [ ] [Deploy to Kubernetes, Amazon EC2, or Amazon ECS using Auto Deploy](https://docs.gitlab.com/ee/topics/autodevops/requirements.html)
-- [ ] [Use pull-based deployments for improved Kubernetes management](https://docs.gitlab.com/ee/user/clusters/agent/)
-- [ ] [Set up protected environments](https://docs.gitlab.com/ee/ci/environments/protected_environments.html)
+Rồi mở WSL lại. Kiểm tra:
 
-***
+```bash
+groups   # phải thấy "docker" trong danh sách
+```
 
-# Editing this README
+### 4. Chạy bootstrap
 
-When you're ready to make this README your own, just edit this file and use the handy template below (or feel free to structure it however you want - this is just a starting point!). Thanks to [makeareadme.com](https://www.makeareadme.com/) for this template.
+```bash
+bash scripts/bootstrap.sh
+```
 
-## Suggestions for a good README
+Script kiểm tra WSL2 active, Docker daemon chạy và RAM ≥ 3GB. Nếu pass hết thì sẵn sàng.
 
-Every project is different, so consider which of these sections apply to yours. The sections used in the template are suggestions for most open source projects. Also keep in mind that while a README can be too long and detailed, too long is better than too short. If you think your README is too long, consider utilizing another form of documentation rather than cutting out information.
+### 5. Tạo file `.env`
 
-## Name
-Choose a self-explaining name for your project.
+```bash
+cp .env.example .env
+```
 
-## Description
-Let people know what your project can do specifically. Provide context and add a link to any reference visitors might be unfamiliar with. A list of Features or a Background subsection can also be added here. If there are alternatives to your project, this is a good place to list differentiating factors.
+File `.env.example` đã có sẵn trong repo với giá trị mặc định, copy là dùng được ngay.
 
-## Badges
-On some READMEs, you may see small images that convey metadata, such as whether or not all the tests are passing for the project. You can use Shields to add some to your README. Many services also have instructions for adding a badge.
+---
 
-## Visuals
-Depending on what you are making, it can be a good idea to include screenshots or even a video (you'll frequently see GIFs rather than actual videos). Tools like ttygif can help, but check out Asciinema for a more sophisticated method.
+## Chạy hệ thống
 
-## Installation
-Within a particular ecosystem, there may be a common way of installing things, such as using Yarn, NuGet, or Homebrew. However, consider the possibility that whoever is reading your README is a novice and would like more guidance. Listing specific steps helps remove ambiguity and gets people to using your project as quickly as possible. If it only runs in a specific context like a particular programming language version or operating system or has dependencies that have to be installed manually, also add a Requirements subsection.
+### Bước 1 — Build và khởi động stack
 
-## Usage
-Use examples liberally, and show the expected output if you can. It's helpful to have inline the smallest example of usage that you can demonstrate, while providing links to more sophisticated examples if they are too long to reasonably include in the README.
+```bash
+docker compose up --build -d
+```
 
-## Support
-Tell people where they can go to for help. It can be any combination of an issue tracker, a chat room, an email address, etc.
+Lần đầu sẽ pull image Qdrant + Ollama (~vài phút tuỳ mạng).
 
-## Roadmap
-If you have ideas for releases in the future, it is a good idea to list them in the README.
+### Bước 2 — Theo dõi trạng thái
 
-## Contributing
-State if you are open to contributions and what your requirements are for accepting them.
+```bash
+docker compose ps
+```
 
-For people who want to make changes to your project, it's helpful to have some documentation on how to get started. Perhaps there is a script that they should run or some environment variables that they need to set. Make these steps explicit. These instructions could also be useful to your future self.
+Đợi đến khi `fpt-qdrant` và `fpt-ollama` hiện `healthy`. `fpt-api` sẽ `unhealthy` ở bước này là bình thường.
 
-You can also document commands to lint the code or run tests. These steps help to ensure high code quality and reduce the likelihood that the changes inadvertently break something. Having instructions for running tests is especially helpful if it requires external setup, such as starting a Selenium server for testing in a browser.
+### Bước 3 — Pull model Ollama (chỉ làm 1 lần, ~2 GB)
 
-## Authors and acknowledgment
-Show your appreciation to those who have contributed to the project.
+```bash
+docker exec fpt-ollama ollama pull llama3.2
+```
 
-## License
-For open source projects, say how it is licensed.
+Đợi hoàn tất. Kiểm tra:
 
-## Project status
-If you have run out of energy or time for your project, put a note at the top of the README saying that development has slowed down or stopped completely. Someone may choose to fork your project or volunteer to step in as a maintainer or owner, allowing your project to keep going. You can also make an explicit request for maintainers.
+```bash
+docker exec fpt-ollama ollama list
+# phải thấy: llama3.2:latest
+```
+
+### Bước 4 — Xác nhận toàn bộ stack healthy
+
+```bash
+docker compose ps
+# cả 3 service phải là (healthy)
+
+curl http://localhost:8000/ready
+# → {"status":"ok", "checks": {"qdrant":{"ok":true}, "ollama":{"ok":true}, "model":{"ok":true}}}
+```
+
+---
+
+## Test nghiệm thu
+
+```bash
+# 1. Liveness
+curl http://localhost:8000/health
+
+# 2. Readiness (Qdrant + Ollama + model)
+curl http://localhost:8000/ready
+
+# 3. Diagnostic với latency
+curl http://localhost:8000/health/detailed
+
+# 4. Chunking API
+curl -X POST http://localhost:8000/ingest/chunk \
+  -H "Content-Type: application/json" \
+  -d '{"text":"Nội dung thử nghiệm chunking pipeline.","source":"test.txt"}'
+
+# 5. Ingestion MVP (đọc data/inbox → embed → upsert Qdrant)
+curl -X POST http://localhost:8000/ingest/run
+
+# 6. Kiểm tra vector trong Qdrant
+docker exec fpt-api python3 -c "
+import urllib.request, json
+r = urllib.request.urlopen('http://qdrant:6333/collections/documents')
+print(json.dumps(json.loads(r.read()), indent=2))
+"
+```
+
+Hoặc chạy script có sẵn:
+
+```bash
+bash scripts/test_health.sh
+bash scripts/test_ingest.sh
+```
+
+---
+
+## Thêm tài liệu để ingest
+
+Đặt file `.txt` hoặc `.md` vào thư mục `data/inbox/`:
+
+```bash
+cp your-document.txt data/inbox/
+curl -X POST http://localhost:8000/ingest/run
+```
+
+---
+
+## Dừng / Khởi động lại
+
+```bash
+# Dừng (giữ nguyên data volume)
+docker compose down
+
+# Khởi động lại (không build lại)
+docker compose up -d
+
+# Xoá toàn bộ kể cả data (phải pull model lại)
+docker compose down -v
+```
+
+---
+
+## Cấu trúc thư mục
+
+```
+.
+├── data/inbox/          # Thả file TXT/MD vào đây để ingest
+├── docs/                # Tài liệu bổ sung
+├── scripts/
+│   ├── bootstrap.sh     # Kiểm tra môi trường trước khi chạy
+│   ├── test_health.sh   # Test /health và /ready
+│   └── test_ingest.sh   # Test POST /ingest/run
+├── src/app/
+│   ├── api/routes/      # Endpoint definitions
+│   ├── clients/         # Qdrant client
+│   ├── controllers/     # Business logic
+│   ├── services/        # chunking / embedding / reader
+│   └── core/config.py   # Tất cả config từ env vars
+├── docker-compose.yml
+├── Dockerfile
+└── .env                 # Tạo tay, không commit lên git
+```
+
+---
+
+## Biến môi trường quan trọng
+
+| Biến | Mặc định | Ý nghĩa |
+|---|---|---|
+| `MODEL_NAME` | `llama3.2` | Model Ollama dùng để embed |
+| `CHUNK_SIZE` | `500` | Số ký tự tối đa mỗi chunk |
+| `CHUNK_OVERLAP` | `50` | Số ký tự trùng lặp giữa 2 chunk |
+| `VECTOR_SIZE` | `3072` | Chiều vector (llama3.2 = 3072) |
+| `COLLECTION_NAME` | `documents` | Tên collection trong Qdrant |
+| `INGEST_FOLDER` | `/app/data/inbox` | Thư mục đọc file trong container |
