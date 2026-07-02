@@ -17,6 +17,9 @@ class Settings:
     chunk_overlap: int = int(os.getenv("CHUNK_OVERLAP", "50"))
     chunk_strategy: str = os.getenv("CHUNK_STRATEGY", "recursive")
 
+    # --- Vector ---
+    vector_size: int = int(os.getenv("VECTOR_SIZE", "3072"))
+
     # --- Retrieval ---
     top_k: int = int(os.getenv("TOP_K", "5"))
 
