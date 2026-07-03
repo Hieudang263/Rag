@@ -1,4 +1,4 @@
-from datetime import datetime
+from datetime import UTC, datetime
 from typing import Any
 
 import redis
@@ -119,7 +119,7 @@ class JobManager:
             )
 
         job.status = new_status
-        job.updated_at = datetime.now(datetime.UTC)
+        job.updated_at = datetime.now(UTC)
         if result is not None:
             job.result = result
         if error is not None:
