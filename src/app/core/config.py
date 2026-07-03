@@ -7,6 +7,7 @@ class Settings:
     # --- Infrastructure URLs ---
     qdrant_url: str = os.getenv("QDRANT_URL", "http://qdrant:6333")
     ollama_url: str = os.getenv("OLLAMA_URL", "http://ollama:11434")
+    redis_url: str = os.getenv("REDIS_URL", "redis://localhost:6379/0")
 
     # --- Model & Collection ---
     model_name: str = os.getenv("MODEL_NAME", "llama3.2")
