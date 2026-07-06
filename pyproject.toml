@@ -15,5 +15,13 @@ exclude = [
 [tool.poetry]
 package-mode = false
 
+[tool.poetry.dependencies]
+python = "^3.11"
+fastapi = "0.115.8"
+uvicorn = {extras = ["standard"], version = "0.34.0"}
+langchain = "^0.2.0"
+celery = "5.4.0"
+redis = "5.0.3"
+
 [tool.ruff.lint]
 select = ["E", "F", "I", "B", "UP"]
