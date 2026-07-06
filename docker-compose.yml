@@ -40,6 +40,40 @@ services:
       timeout: 5s
       retries: 5
 
+  redis:
+    image: redis:7-alpine
+    container_name: fpt-redis
+    restart: unless-stopped
+    ports:
+      - "6379:6379"
+    networks:
+      - ragnet
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  worker:
+    build:
+      context: .
+    container_name: fpt-worker
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      CELERY_BROKER_URL: redis://redis:6379/0
+      CELERY_RESULT_BACKEND: redis://redis:6379/0
+    depends_on:
+      redis:
+        condition: service_healthy
+    command: python -m celery -A app.core.celery_app worker --loglevel=info
+    networks:
+      - ragnet
+      - backend
+    volumes:
+      - ./data/inbox:/app/data/inbox
+
   api:
     build:
       context: .
@@ -59,12 +93,16 @@ services:
         condition: service_healthy
       ollama:
         condition: service_healthy
+      redis:
+        condition: service_healthy
     # api nằm trên cả 2 network:
     # - frontend: expose ra host (port 8000)
     # - backend : nói chuyện với qdrant + ollama (đã cô lập khỏi host)
+    # - ragnet: nói chuyện với redis và celery worker
     networks:
       - frontend
       - backend
+      - ragnet
     healthcheck:
       test: ["CMD-SHELL", "python -c \"import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/ready').read()\""]
       interval: 15s
@@ -81,3 +119,5 @@ networks:
   backend:
     driver: bridge
     internal: true   # backend không có route ra Internet -> tăng cô lập
+  ragnet:
+    driver: bridge
