@@ -120,6 +120,14 @@ class JobManager:
 
         job.status = new_status
         job.updated_at = datetime.now(UTC)
+
+        if new_status == JobStatus.RUNNING and job.started_at is None:
+            job.started_at = datetime.now(UTC)
+        elif (
+            new_status in {JobStatus.SUCCEEDED, JobStatus.FAILED}
+            and job.finished_at is None
+        ):
+            job.finished_at = datetime.now(UTC)
         if result is not None:
             job.result = result
         if error is not None:

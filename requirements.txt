@@ -1,5 +1,7 @@
 fastapi==0.115.8
 uvicorn[standard]==0.34.0
 langchain==0.2.*
-redis==5.2.1
 fakeredis==2.26.1
+pytest
+celery==5.4.0
+redis==5.0.3
