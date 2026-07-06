@@ -56,6 +56,6 @@ def ingest_run() -> dict:
     job_store.create_job(job_id)
 
     # Truyền thêm kwargs={"job_id": job_id} để signal lấy được job_id
-    ingest_master_task.apply_async(args=[job_id], kwargs={"job_id": job_id})
+    ingest_master_task.apply_async(kwargs={"job_id": job_id})
 
     return {"job_id": job_id, "status": "queued"}
