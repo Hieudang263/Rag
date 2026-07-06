@@ -1,12 +1,17 @@
 """
 Ingest Router – các endpoint liên quan đến nạp và xử lý tài liệu.
 """
+
 from __future__ import annotations
+
+import uuid
 
 from fastapi import APIRouter, status
 
-from app.controllers.ingest_controller import chunk_text, run_ingestion
+from app.controllers.ingest_controller import chunk_text
+from app.core.job_store import job_store
 from app.schemas.chunking import ChunkRequest, ChunkResponse
+from app.services.tasks import ingest_master_task
 
 router = APIRouter(prefix="/ingest", tags=["ingestion"])
 
@@ -39,12 +44,18 @@ def chunk_document(body: ChunkRequest) -> ChunkResponse:
 @router.post(
     "/run",
     status_code=status.HTTP_200_OK,
-    summary="Chạy ingestion đồng bộ từ folder mount",
+    summary="Chạy ingestion bất đồng bộ từ folder mount",
     description=(
         "Đọc toàn bộ file TXT/MD từ thư mục `INGEST_FOLDER`, "
         "chunk, sinh embedding qua Ollama và upsert vào Qdrant. "
-        "Trả về tóm tắt: số file, số chunk, lỗi (nếu có)."
+        "Xử lý bất đồng bộ (Celery Fan-out), trả về job_id dưới 500ms."
     ),
 )
 def ingest_run() -> dict:
-    return run_ingestion()
+    job_id = str(uuid.uuid4())
+    job_store.create_job(job_id)
+
+    # Truyền thêm kwargs={"job_id": job_id} để signal lấy được job_id
+    ingest_master_task.apply_async(args=[job_id], kwargs={"job_id": job_id})
+
+    return {"job_id": job_id, "status": "queued"}
