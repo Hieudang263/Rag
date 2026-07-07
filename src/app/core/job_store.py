@@ -1,0 +1,173 @@
+import os
+from datetime import UTC, datetime
+
+import redis
+
+LUA_STATE_TRANSITION = """
+local job_key = KEYS[1]
+local current_status = redis.call('HGET', job_key, 'status')
+if not current_status then
+    return 0 -- Key doesn't exist or expired
+end
+
+local target_status = ARGV[1]
+local timestamp = ARGV[2]
+
+-- Valid transitions: queued -> running -> succeeded/failed
+-- Also allow forced queued -> failed (e.g. if apply_async fails)
+local valid = false
+if current_status == 'queued' and (
+    target_status == 'running' or target_status == 'failed'
+) then
+    valid = true
+elseif current_status == 'running' and (
+    target_status == 'succeeded' or target_status == 'failed'
+) then
+    valid = true
+end
+
+if valid then
+    if target_status == 'running' then
+        redis.call('HSET', job_key, 'status', target_status, 'started_at', timestamp)
+    else
+        -- succeeded or failed
+        redis.call('HSET', job_key, 'status', target_status, 'finished_at', timestamp)
+    end
+    -- Reset TTL to 24h (86400) on any status update
+    redis.call('EXPIRE', job_key, 86400)
+    return 1
+end
+
+return 0
+"""
+
+
+def get_redis_client():
+    redis_url = os.environ.get("CELERY_BROKER_URL", "redis://redis:6379/0")
+    return redis.from_url(redis_url)
+
+
+class JobStore:
+    def __init__(self):
+        self.redis = get_redis_client()
+        self._state_transition_script = self.redis.register_script(LUA_STATE_TRANSITION)
+
+    def _now(self):
+        return datetime.now(UTC).isoformat()
+
+    def create_job(self, job_id: str, retry_of: str = ""):
+        job_data = {
+            "job_id": job_id,
+            "status": "queued",
+            "created_at": self._now(),
+            "started_at": "",
+            "finished_at": "",
+            "duration_seconds": "0.0",
+            "docs_total": 0,
+            "docs_processed": 0,
+            "docs_failed": 0,
+            "docs_skipped": 0,
+            "error_message": "",
+            "retry_of": retry_of,
+        }
+        job_key = f"job:{job_id}"
+        self.redis.hset(job_key, mapping=job_data)
+        self.redis.expire(job_key, 86400)
+
+    def update_job_status(
+        self, job_id: str, status: str, error_message: str = None
+    ) -> bool:
+        """
+        Atomically transitions the job state using Lua script.
+        Returns True if successful, False if invalid transition or key expired.
+        """
+        job_key = f"job:{job_id}"
+        result = self._state_transition_script(
+            keys=[job_key], args=[status, self._now()]
+        )
+
+        # If the state transitioned successfully and there's an error message,
+        # we can set it now
+        if result == 1 and error_message:
+            self.redis.hset(job_key, "error_message", error_message)
+
+        # If finalizing, calculate duration_seconds locally and update
+        if result == 1 and status in ("succeeded", "failed"):
+            self._update_duration(job_id)
+
+        return bool(result)
+
+    def _update_duration(self, job_id: str):
+        job_key = f"job:{job_id}"
+        started, finished = self.redis.hmget(job_key, ["started_at", "finished_at"])
+        if (
+            started
+            and finished
+            and started.decode("utf-8")
+            and finished.decode("utf-8")
+        ):
+            try:
+                t_start = datetime.fromisoformat(started.decode("utf-8"))
+                t_end = datetime.fromisoformat(finished.decode("utf-8"))
+                duration = (t_end - t_start).total_seconds()
+                self.redis.hset(job_key, "duration_seconds", str(round(duration, 3)))
+            except Exception:
+                pass
+
+    def finalize_job(
+        self,
+        job_id: str,
+        status: str,
+        docs_processed: int,
+        docs_failed: int,
+        docs_skipped: int,
+        error_message: str = "",
+    ):
+        """
+        Finalizer callback to record metrics and close the state.
+        """
+        job_key = f"job:{job_id}"
+        if self.redis.exists(job_key):
+            self.redis.hset(
+                job_key,
+                mapping={
+                    "docs_processed": docs_processed,
+                    "docs_failed": docs_failed,
+                    "docs_skipped": docs_skipped,
+                },
+            )
+            self.update_job_status(job_id, status, error_message)
+
+    def set_docs_total(self, job_id: str, docs_total: int):
+        job_key = f"job:{job_id}"
+        if self.redis.exists(job_key):
+            self.redis.hset(job_key, "docs_total", docs_total)
+
+    def get_job(self, job_id: str) -> dict | None:
+        data = self.redis.hgetall(f"job:{job_id}")
+        if not data:
+            return None
+
+        # Decode bytes to string
+        job_info = {k.decode("utf-8"): v.decode("utf-8") for k, v in data.items()}
+
+        # Parse numeric types appropriately
+        for int_field in [
+            "docs_total",
+            "docs_processed",
+            "docs_failed",
+            "docs_skipped",
+        ]:
+            if int_field in job_info:
+                job_info[int_field] = int(job_info[int_field])
+
+        if "duration_seconds" in job_info:
+            try:
+                job_info["duration_seconds"] = float(job_info["duration_seconds"])
+            except ValueError:
+                job_info["duration_seconds"] = 0.0
+
+        return job_info
+
+
+job_store = JobStore()
