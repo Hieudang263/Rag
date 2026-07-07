@@ -3,9 +3,13 @@ Ingest Router – các endpoint liên quan đến nạp và xử lý tài liệu
 """
 from __future__ import annotations
 
-from fastapi import APIRouter, status
+from fastapi import APIRouter, HTTPException, Query, status
 
-from app.controllers.ingest_controller import chunk_text, run_ingestion
+from app.controllers.ingest_controller import (
+    chunk_text,
+    preview_ingestion,
+    run_ingestion,
+)
 from app.schemas.chunking import ChunkRequest, ChunkResponse
 
 router = APIRouter(prefix="/ingest", tags=["ingestion"])
@@ -48,3 +52,34 @@ def chunk_document(body: ChunkRequest) -> ChunkResponse:
 )
 def ingest_run() -> dict:
     return run_ingestion()
+
+
+@router.get(
+    "/preview",
+    status_code=status.HTTP_200_OK,
+    summary="Xem plain text sau khi parse",
+    description=(
+        "Xem trước nội dung plain text đã trích từ các file trong `INGEST_FOLDER` — "
+        "chính là text sẽ nạp vào chunk → embed → LLM. Không có `source` → liệt kê mọi "
+        "file kèm đoạn preview; có `source` → trả toàn bộ text của file đó."
+    ),
+)
+def ingest_preview(
+    source: str | None = Query(
+        default=None,
+        description="Đường dẫn tương đối của file cần xem full text (tuỳ chọn).",
+    ),
+    max_chars: int = Query(
+        default=500, gt=0, description="Độ dài đoạn preview khi liệt kê."
+    ),
+) -> dict:
+    try:
+        return preview_ingestion(source=source, max_chars=max_chars)
+    except LookupError:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=(
+                f"Không tìm thấy/đọc được file '{source}' trong INGEST_FOLDER. "
+                "Gọi /ingest/preview không kèm source để xem danh sách file hợp lệ."
+            ),
+        ) from None
