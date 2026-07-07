@@ -1,6 +1,7 @@
 """
 Ingest Controller – điều phối business logic tầng ingestion.
 """
+
 from __future__ import annotations
 
 import time
@@ -8,51 +9,56 @@ import time
 from app.clients.qdrant_client import QdrantClient, QdrantPoint, make_point_id
 from app.core.config import settings
 from app.schemas.chunking import ChunkItem, ChunkRequest, ChunkResponse
-from app.services.chunking_service import Chunker
+from app.services.chunking_service import LangChainMultiChunker as Chunker
 from app.services.embedding_service import OllamaEmbedder
 from app.services.reader_service import FolderReader
 
 
 def chunk_text(request: ChunkRequest) -> ChunkResponse:
-    """
-    Điều phối yêu cầu chunking:
-      - Ưu tiên dùng chunk_size/chunk_overlap từ request body (per-request override).
-      - Nếu không có → fallback về CHUNK_SIZE / CHUNK_OVERLAP trong Settings.
-
-    Parameters
-    ----------
-    request : ChunkRequest đã được validate bởi Pydantic.
-
-    Returns
-    -------
-    ChunkResponse chứa danh sách chunk và metadata.
-    """
-    effective_chunk_size = request.chunk_size if request.chunk_size is not None else settings.chunk_size
-    effective_chunk_overlap = request.chunk_overlap if request.chunk_overlap is not None else settings.chunk_overlap
+    effective_chunk_size = (
+        request.chunk_size if request.chunk_size is not None else settings.chunk_size
+    )
+    effective_chunk_overlap = (
+        request.chunk_overlap
+        if request.chunk_overlap is not None
+        else settings.chunk_overlap
+    )
 
     chunker = Chunker(
         chunk_size=effective_chunk_size,
         chunk_overlap=effective_chunk_overlap,
+        strategy=settings.chunk_strategy,
     )
 
-    result = chunker.split(text=request.text, source=request.source or "")
+    documents = chunker.split(text=request.text, source=request.source or "")
 
-    chunk_items = [
-        ChunkItem(
-            index=c.index,
-            text=c.text,
-            size=c.size,
-            char_start=c.char_start,
-            char_end=c.char_end,
+    chunk_items = []
+    cursor = 0
+    for idx, doc in enumerate(documents):
+        chunk_text_str = doc.page_content
+        char_start = (
+            request.text.find(chunk_text_str[:20], cursor) if chunk_text_str else cursor
         )
-        for c in result.chunks
-    ]
+        if char_start == -1:
+            char_start = cursor
+        char_end = char_start + len(chunk_text_str)
+        cursor = max(cursor, char_end - effective_chunk_overlap)
+
+        chunk_items.append(
+            ChunkItem(
+                index=idx,
+                text=chunk_text_str,
+                size=len(chunk_text_str),
+                char_start=char_start,
+                char_end=char_end,
+            )
+        )
 
     return ChunkResponse(
-        source=result.source,
-        chunk_size=result.chunk_size,
-        chunk_overlap=result.chunk_overlap,
-        total_chunks=result.total_chunks,
+        source=request.source or "",
+        chunk_size=effective_chunk_size,
+        chunk_overlap=effective_chunk_overlap,
+        total_chunks=len(chunk_items),
         chunks=chunk_items,
     )
 
@@ -103,17 +109,6 @@ def preview_ingestion(source: str | None = None, max_chars: int = 500) -> dict:
 
 
 def run_ingestion() -> dict:
-    """
-    Luồng ingestion đồng bộ (sync):
-      1. Đọc tất cả file TXT/MD từ INGEST_FOLDER
-      2. Chunk từng file
-      3. Sinh embedding qua Ollama
-      4. Upsert vector vào Qdrant
-
-    Returns
-    -------
-    dict tóm tắt kết quả: files_found, files_processed, total_chunks_upserted, errors.
-    """
     t0 = time.monotonic()
 
     reader = FolderReader(settings.ingest_folder)
@@ -134,21 +129,33 @@ def run_ingestion() -> dict:
                 chunk_overlap=settings.chunk_overlap,
                 strategy=settings.chunk_strategy,
             )
-            split_result = chunker.split(doc_file.content, source=doc_file.source)
+            documents = chunker.split(doc_file.content, source=doc_file.source)
 
             points: list[QdrantPoint] = []
-            for chunk in split_result.chunks:
-                vector = embedder.embed(chunk.text)
+            cursor = 0
+            for idx, doc in enumerate(documents):
+                chunk_text_str = doc.page_content
+                char_start = (
+                    doc_file.content.find(chunk_text_str[:20], cursor)
+                    if chunk_text_str
+                    else cursor
+                )
+                if char_start == -1:
+                    char_start = cursor
+                char_end = char_start + len(chunk_text_str)
+                cursor = max(cursor, char_end - settings.chunk_overlap)
+
+                vector = embedder.embed(chunk_text_str)
                 points.append(
                     QdrantPoint(
-                        id=make_point_id(doc_file.source, chunk.index),
+                        id=make_point_id(doc_file.source, idx),
                         vector=vector,
                         payload={
                             "source": doc_file.source,
-                            "chunk_index": chunk.index,
-                            "text": chunk.text,
-                            "char_start": chunk.char_start,
-                            "char_end": chunk.char_end,
+                            "chunk_index": idx,
+                            "text": chunk_text_str,
+                            "char_start": char_start,
+                            "char_end": char_end,
                         },
                     )
                 )
