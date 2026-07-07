@@ -1,3 +1,4 @@
+import hashlib
 import os
 from datetime import UTC, datetime
 
@@ -41,6 +42,14 @@ end
 return 0
 """
 
+LUA_RELEASE_LOCK = """
+if redis.call("get", KEYS[1]) == ARGV[1] then
+    return redis.call("del", KEYS[1])
+else
+    return 0
+end
+"""
+
 
 def get_redis_client():
     redis_url = os.environ.get("CELERY_BROKER_URL", "redis://redis:6379/0")
@@ -51,6 +60,20 @@ class JobStore:
     def __init__(self):
         self.redis = get_redis_client()
         self._state_transition_script = self.redis.register_script(LUA_STATE_TRANSITION)
+        self._release_lock_script = self.redis.register_script(LUA_RELEASE_LOCK)
+
+    def acquire_folder_lock(self, folder_path: str, job_id: str) -> bool:
+        normalized_path = os.path.normpath(folder_path)
+        path_hash = hashlib.sha256(normalized_path.encode('utf-8')).hexdigest()
+        lock_key = f"ingest:lock:{path_hash}"
+        # SET NX EX 21600 (6 hours)
+        return bool(self.redis.set(lock_key, job_id, nx=True, ex=21600))
+
+    def release_folder_lock(self, folder_path: str, job_id: str) -> bool:
+        normalized_path = os.path.normpath(folder_path)
+        path_hash = hashlib.sha256(normalized_path.encode('utf-8')).hexdigest()
+        lock_key = f"ingest:lock:{path_hash}"
+        return bool(self._release_lock_script(keys=[lock_key], args=[job_id]))
 
     def _now(self):
         return datetime.now(UTC).isoformat()

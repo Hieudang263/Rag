@@ -54,6 +54,14 @@ def chunk_document(body: ChunkRequest) -> ChunkResponse:
 )
 def ingest_run() -> dict:
     job_id = str(uuid.uuid4())
+
+    # Check lock before creating Job
+    if not job_store.acquire_folder_lock(settings.ingest_folder, job_id):
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="A job is already running for this folder."
+        )
+
     job_store.create_job(job_id)
 
     try:
@@ -61,6 +69,7 @@ def ingest_run() -> dict:
             kwargs={"job_id": job_id, "folder_path": settings.ingest_folder}
         )
     except Exception as exc:
+        job_store.release_folder_lock(settings.ingest_folder, job_id)
         job_store.update_job_status(
             job_id, "failed", error_message=f"failed to enqueue: {exc}"
         )

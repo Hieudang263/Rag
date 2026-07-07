@@ -47,8 +47,11 @@ services:
     image: redis:7-alpine
     container_name: fpt-redis
     restart: unless-stopped
+    command: redis-server --appendonly yes
     ports:
       - "6379:6379"
+    volumes:
+      - redis_data:/data
     networks:
       - ragnet
     healthcheck:
@@ -116,6 +119,7 @@ services:
 volumes:
   qdrant_storage:
   ollama_models:
+  redis_data:
 
 networks:
   frontend:
