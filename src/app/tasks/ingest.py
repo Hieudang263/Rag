@@ -85,6 +85,7 @@ def ingest_task(self, job_id: str, folder_path: str):
             job_store.finalize_job(
                 job_id, "succeeded", docs_processed=0, docs_failed=0, docs_skipped=0
             )
+            job_store.release_folder_lock(settings.ingest_folder, job_id)
             return {"job_id": job_id, "files_found": 0, "status": "empty_success"}
 
         subtasks = []
@@ -105,6 +106,7 @@ def ingest_task(self, job_id: str, folder_path: str):
     except Exception as exc:
         logger.error(f"Master task error for job {job_id}: {exc}")
         job_store.update_job_status(job_id, "failed", error_message=str(exc))
+        job_store.release_folder_lock(settings.ingest_folder, job_id)
         raise exc
 
 
@@ -114,12 +116,36 @@ def finalize_ingest_job(results: list, job_id: str):
     Callback tổng hợp kết quả khi toàn bộ file đã xong.
     Ngăn chặn double-count tuyệt đối.
     """
+    # Khử trùng lặp Last-write-wins
+    deduped_results = {r["file"]: r for r in results if isinstance(r, dict) and "file" in r}
+    
+    job_info = job_store.get_job(job_id)
+    docs_total = job_info.get("docs_total", 0) if job_info else 0
+    
+    if len(deduped_results) < docs_total:
+        missing_count = docs_total - len(deduped_results)
+        error_message = f"Missing results for {missing_count} files (possible chord desync)"
+        job_store.finalize_job(
+            job_id=job_id,
+            status="failed",
+            docs_processed=0,
+            docs_failed=missing_count,
+            docs_skipped=0,
+            error_message=error_message,
+        )
+        job_store.release_folder_lock(settings.ingest_folder, job_id)
+        return {
+            "job_id": job_id,
+            "status": "failed",
+            "error": error_message,
+        }
+
     processed = 0
     failed = 0
     skipped = 0
     error_details = []
 
-    for r in results:
+    for r in deduped_results.values():
         status = r.get("status")
         if status == "ok":
             processed += 1
@@ -144,6 +170,8 @@ def finalize_ingest_job(results: list, job_id: str):
         docs_skipped=skipped,
         error_message=error_message,
     )
+
+    job_store.release_folder_lock(settings.ingest_folder, job_id)
 
     return {
         "job_id": job_id,
