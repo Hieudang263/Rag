@@ -167,19 +167,23 @@ scan** (không có text layer) bằng **Tesseract** (`pytesseract`). Giữ nguy�
 - **Ảnh**: thêm `parse_image` → `ocr_service.ocr_image`.
 - Import `pytesseract`/`PIL`/`pdf2image` được **bảo vệ** (try/except); thiếu package/binary
   → raise `OCRError` (kế thừa `ParserError`) để `FolderReader` ghi vào `skipped`, không crash.
+- **Tương thích pipeline async**: sau khi merge `develop` (ingestion chuyển sang Celery),
+  OCR vẫn chạy nguyên vẹn vì Celery task `ingest_task` gọi `FolderReader.read_all()` →
+  `parse_file` → OCR như cũ. Không cần sửa gì ở tầng OCR.
 
 ## 10.2. File THÊM MỚI / SỬA ĐỔI
 
 | File | Thay đổi |
 |---|---|
-| `src/app/services/ocr_service.py` (MỚI) | `ocr_image`, `ocr_pdf`, `OCRError`; guarded import tesseract/PIL/pdf2image |
-| `tests/test_ocr_service.py` (MỚI) | Unit test OCR (mock engine): text, rỗng, thiếu binary |
+| `src/app/services/ocr_service.py` (MỚI) | `ocr_image`, `ocr_pdf`, `OCRError`, `_preprocess`; guarded import tesseract/PIL(ImageOps)/pdf2image; truyền `config` (`--oem/--psm/preserve_interword_spaces`) cho Tesseract |
+| `tests/test_ocr_service.py` (MỚI) | Unit test OCR (mock engine): text, rỗng, thiếu binary, `_preprocess` grayscale/tắt |
 | `src/app/services/parser_service.py` | Thêm `parse_image`, `IMAGE_EXTENSIONS`; PDF scan fallback OCR; dispatch ảnh trong `parse_file` |
 | `src/app/services/reader_service.py` | Thêm `IMAGE_EXTENSIONS` vào `PARSED_EXTENSIONS` |
-| `src/app/core/config.py` + `.env`/`.env.example` | Thêm `OCR_ENABLED`, `OCR_LANGUAGES`, `OCR_DPI` |
+| `src/app/core/config.py` + `.env`/`.env.example` | Thêm `OCR_ENABLED`, `OCR_LANGUAGES`, `OCR_DPI=400`, `OCR_PREPROCESS`, `OCR_BINARIZE`, `OCR_PSM`, `OCR_OEM` |
 | `Dockerfile` | `apt-get install tesseract-ocr tesseract-ocr-vie tesseract-ocr-eng poppler-utils` |
 | `requirements.txt` | Thêm `pytesseract`, `pillow`, `pdf2image` |
-| `tests/conftest.py` | Fixture `sample_image` (PNG 1x1) |
+| `tests/conftest.py` | Fixture `sample_image` (ảnh PNG thật tạo bằng Pillow) |
+| `README.md` | Bảng định dạng hỗ trợ + biến môi trường OCR + mục "D. Test OCR thực tế" |
 
 ## 10.3. Bảng hành vi OCR
 
@@ -203,7 +207,7 @@ OCR_PSM=3              # Tesseract page segmentation mode (3 = auto)
 OCR_OEM=1              # Tesseract OCR engine (1 = LSTM)
 ```
 
-## 10.6. Cải thiện chất lượng OCR (tinh chỉnh)
+## 10.5. Cải thiện chất lượng OCR (tinh chỉnh)
 
 `ocr_service._ocr_pil_image` tiền xử lý ảnh (`_preprocess`) và truyền `config` cho Tesseract
 trước khi nhận diện:
@@ -222,7 +226,7 @@ trước khi nhận diện:
 > Đánh đổi: 400 DPI + preprocess **chậm hơn & tốn RAM hơn ~1.5–2×** so với 300. Chỉnh
 > `OCR_DPI`/`OCR_PREPROCESS`/`OCR_BINARIZE`/`OCR_PSM` qua `.env` để cân bằng chất lượng ↔ tốc độ.
 
-## 10.5. Nghiệm thu
+## 10.6. Nghiệm thu
 
 ```bash
 PYTHONPATH=src pytest tests/ -v      # toàn bộ unit test (OCR được mock)
