@@ -1,6 +1,7 @@
 import os
 
 from celery import Celery
+from celery.signals import worker_process_init
 
 # Use the CELERY_BROKER_URL from environment or default to the redis service
 broker_url = os.environ.get("CELERY_BROKER_URL", "redis://redis:6379/0")
@@ -10,9 +11,7 @@ celery_app = Celery(
     "worker",
     broker=broker_url,
     backend=result_backend,
-    include=[
-        "app.services.tasks"
-    ],  # You can add the modules containing your tasks here
+    include=["app.tasks.ingest"],  # You can add the modules containing your tasks here
 )
 
 celery_app.conf.update(
@@ -21,4 +20,21 @@ celery_app.conf.update(
     accept_content=["json"],
     timezone="UTC",
     enable_utc=True,
+    worker_prefetch_multiplier=1,
+    task_acks_late=True,
 )
+
+# Global variables for singletons per worker process
+worker_qdrant_client = None
+worker_embedder = None
+
+
+@worker_process_init.connect
+def init_worker(**kwargs):
+    global worker_qdrant_client, worker_embedder
+    # Deferred import to avoid loading everything immediately
+    from app.clients.qdrant_client import QdrantClient
+    from app.services.embedding_service import OllamaEmbedder
+
+    worker_qdrant_client = QdrantClient()
+    worker_embedder = OllamaEmbedder()
