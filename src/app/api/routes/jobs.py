@@ -1,6 +1,6 @@
 from datetime import UTC, datetime
 
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, Query, status
 from pydantic import BaseModel
 
 from app.services.job_manager import JobManager
@@ -21,8 +21,68 @@ class JobDetailResponse(BaseModel):
     error_message: str | None = None
 
 
+class JobListResponse(BaseModel):
+    total_count: int
+    items: list[JobDetailResponse]
+    limit: int
+    offset: int
+
+
 def get_job_manager() -> JobManager:
     return JobManager()
+
+
+@router.get(
+    "",
+    response_model=JobListResponse,
+    status_code=status.HTTP_200_OK,
+    summary="Lấy danh sách các tác vụ",
+    description="Trả về danh sách các tác vụ có phân trang và filter theo status.",
+)
+def list_jobs(
+    job_status: str | None = Query(None, alias="status"),
+    limit: int = Query(20, ge=1, le=100),
+    offset: int = Query(0, ge=0),
+    job_manager: JobManager = Depends(get_job_manager),  # noqa: B008
+) -> JobListResponse:
+    all_jobs = job_manager.list_jobs()
+
+    if job_status:
+        all_jobs = [j for j in all_jobs if j.status.value == job_status]
+
+    total_count = len(all_jobs)
+    paginated_jobs = all_jobs[offset : offset + limit]
+
+    items = []
+    for job in paginated_jobs:
+        duration_seconds = None
+        if job.started_at:
+            end_time = job.finished_at or datetime.now(UTC)
+            duration_seconds = (end_time - job.started_at).total_seconds()
+
+        result = job.result or {}
+        docs_total = result.get("docs_total", 0)
+        docs_processed = result.get("docs_processed", 0)
+        docs_failed = result.get("docs_failed", 0)
+
+        items.append(
+            JobDetailResponse(
+                job_id=job.id,
+                status=job.status.value,
+                created_at=job.created_at,
+                started_at=job.started_at,
+                finished_at=job.finished_at,
+                duration_seconds=duration_seconds,
+                docs_total=docs_total,
+                docs_processed=docs_processed,
+                docs_failed=docs_failed,
+                error_message=job.error,
+            )
+        )
+
+    return JobListResponse(
+        total_count=total_count, items=items, limit=limit, offset=offset
+    )
 
 
 @router.get(
