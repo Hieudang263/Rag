@@ -11,9 +11,7 @@ celery_app = Celery(
     "worker",
     broker=broker_url,
     backend=result_backend,
-    include=[
-        "app.services.tasks"
-    ],  # You can add the modules containing your tasks here
+    include=["app.tasks.ingest"],  # You can add the modules containing your tasks here
 )
 
 celery_app.conf.update(

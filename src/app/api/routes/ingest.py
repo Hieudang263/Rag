@@ -9,9 +9,10 @@ import uuid
 from fastapi import APIRouter, status
 
 from app.controllers.ingest_controller import chunk_text
+from app.core.config import settings
 from app.core.job_store import job_store
 from app.schemas.chunking import ChunkRequest, ChunkResponse
-from app.services.tasks import ingest_master_task
+from app.tasks.ingest import ingest_task
 
 router = APIRouter(prefix="/ingest", tags=["ingestion"])
 
@@ -55,7 +56,14 @@ def ingest_run() -> dict:
     job_id = str(uuid.uuid4())
     job_store.create_job(job_id)
 
-    # Truyền thêm kwargs={"job_id": job_id} để signal lấy được job_id
-    ingest_master_task.apply_async(kwargs={"job_id": job_id})
+    try:
+        ingest_task.apply_async(
+            kwargs={"job_id": job_id, "folder_path": settings.ingest_folder}
+        )
+    except Exception as exc:
+        job_store.update_job_status(
+            job_id, "failed", error_message=f"failed to enqueue: {exc}"
+        )
+        return {"job_id": job_id, "status": "failed", "error": "Broker unavailable"}
 
     return {"job_id": job_id, "status": "queued"}
