@@ -33,7 +33,7 @@ def map_job_info(job_info: dict) -> JobDetailResponse:
     started_at = None
     if job_info.get("started_at"):
         started_at = datetime.fromisoformat(job_info["started_at"])
-    
+
     finished_at = None
     if job_info.get("finished_at"):
         finished_at = datetime.fromisoformat(job_info["finished_at"])
@@ -120,7 +120,12 @@ def retry_job(job_id: str) -> RetryJobResponse:
             status_code=status.HTTP_404_NOT_FOUND, detail=f"Job {job_id} not found."
         )
 
-    if old_job.get("status") != "failed":
+    if old_job.get("status") in ("running", "queued"):
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=f"Cannot retry a job that is currently {old_job.get('status')}.",
+        )
+    elif old_job.get("status") != "failed":
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail=(
@@ -135,7 +140,7 @@ def retry_job(job_id: str) -> RetryJobResponse:
     # Push task to celery
     celery_app.send_task(
         "app.tasks.ingest.ingest_task",
-        kwargs={"job_id": new_job_id, "folder_path": settings.ingest_folder}
+        kwargs={"job_id": new_job_id, "folder_path": settings.ingest_folder},
     )
 
     return RetryJobResponse(
