@@ -1,6 +1,6 @@
 import hashlib
 import os
-from datetime import UTC, datetime
+from datetime import datetime, timezone
 
 import redis
 
@@ -76,7 +76,7 @@ class JobStore:
         return bool(self._release_lock_script(keys=[lock_key], args=[job_id]))
 
     def _now(self):
-        return datetime.now(UTC).isoformat()
+        return datetime.now(timezone.utc).isoformat()
 
     def create_job(self, job_id: str, retry_of: str = ""):
         job_data = {
@@ -191,6 +191,17 @@ class JobStore:
                 job_info["duration_seconds"] = 0.0
 
         return job_info
+
+    def list_jobs(self) -> list[dict]:
+        jobs = []
+        for key in self.redis.scan_iter("job:*"):
+            job_id = key.decode("utf-8").split("job:")[1]
+            job_info = self.get_job(job_id)
+            if job_info:
+                jobs.append(job_info)
+        jobs.sort(key=lambda j: j.get("created_at", ""), reverse=True)
+        return jobs
+
 
 
 job_store = JobStore()

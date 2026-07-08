@@ -51,7 +51,12 @@ def ingest_file_subtask(self, file_dict: dict, job_id: str):
                 )
             )
 
-        worker_qdrant_client.upsert(points)
+        # Upsert theo batch nhỏ 50 chunk để tránh lỗi Broken pipe với file lớn
+        BATCH_SIZE = 50
+        for i in range(0, len(points), BATCH_SIZE):
+            batch = points[i : i + BATCH_SIZE]
+            worker_qdrant_client.upsert(batch)
+            logger.info(f"Upserted batch {i // BATCH_SIZE + 1} ({len(batch)} chunks) for {source}")
 
         return {"file": source, "status": "ok", "chunks": len(points)}
 
