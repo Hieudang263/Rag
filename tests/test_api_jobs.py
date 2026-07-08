@@ -76,8 +76,8 @@ def test_retry_job_conflict_queued(mock_get_job, client):
 @patch("app.api.routes.jobs.job_store.get_job")
 def test_retry_job_invalid_status_succeeded(mock_get_job, client):
     mock_get_job.return_value = {
-        "job_id": "test-api-job-not-failed",
-        "status": "running",
+        "job_id": "test-api-job-succeeded",
+        "status": "succeeded",
     }
     response = client.post("/jobs/test-api-job-succeeded/retry")
     assert response.status_code == 400
