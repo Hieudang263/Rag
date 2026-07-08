@@ -14,9 +14,9 @@ BASE_URL = "http://localhost:8000"
 def test_api_manually():
     print("--- 1. TẠO DỮ LIỆU FAKE TRONG REDIS ---")
     import os
-    import uuid
+
     from app.core.job_store import JobStore
-    
+
     # Khởi tạo một store hoàn toàn mới trỏ về localhost
     # do test này chạy trực tiếp trên WSL (ngoài Docker)
     os.environ["CELERY_BROKER_URL"] = "redis://localhost:6379/0"
@@ -25,7 +25,9 @@ def test_api_manually():
     job_id = f"test-manual-{uuid.uuid4().hex[:6]}"
     job_store.create_job(job_id)
     job_store.update_job_status(job_id, "running")
-    job_store.update_job_status(job_id, "failed", error_message="Lỗi mô phỏng từ người dùng")
+    job_store.update_job_status(
+        job_id, "failed", error_message="Lỗi mô phỏng từ người dùng"
+    )
     print(f"Đã tạo job thất bại: {job_id}\n")
 
     print(f"--- 2. TEST GET /jobs/{job_id} ---")
