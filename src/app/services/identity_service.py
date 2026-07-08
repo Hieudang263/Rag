@@ -5,6 +5,7 @@ Tính "danh tính" (identity) của file dựa trên nội dung (sha256) và met
 (tên file gốc, kích thước, thời gian sửa đổi cuối). Dùng để phát hiện các
 file trùng nội dung dù khác tên trước khi lưu payload vào Qdrant.
 """
+
 from __future__ import annotations
 
 import hashlib

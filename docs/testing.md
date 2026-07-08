@@ -173,7 +173,7 @@ docker compose logs api | grep -iE "OCR|text layer|scan"
 
 ## 2. Test Cơ Chế Phân Tán (Hardening Distributed Architecture)
 
-Hệ thống đã được nâng cấp cơ chế **Folder Lock (chống double-dispatch)**, **Redis Persistence (AOF)**, và **Dedupe/Missing Result Detection** (chống lỗi báo thành công ảo của Chord). 
+Hệ thống đã được nâng cấp cơ chế **Folder Lock (chống double-dispatch)**, **Redis Persistence (AOF)**, và **Dedupe/Missing Result Detection** (chống lỗi báo thành công ảo của Chord).
 
 ### A. Kiểm chứng tính năng Folder Lock
 Đảm bảo hệ thống sẽ chặn khi có request Ingest đồng thời.
@@ -194,11 +194,11 @@ Hệ thống đã được nâng cấp cơ chế **Folder Lock (chống double-d
 Kiểm tra khả năng phục hồi khi Redis broker gặp sự cố.
 
 1. Gửi request Ingest với số lượng file nhiều.
-2. Ngay khi Celery worker đang xử lý (xem bằng lệnh `docker logs -f fpt-worker`), chạy lệnh để ngắt Redis: 
+2. Ngay khi Celery worker đang xử lý (xem bằng lệnh `docker logs -f fpt-worker`), chạy lệnh để ngắt Redis:
    ```bash
    docker stop fpt-redis
    ```
-3. Chờ vài giây rồi bật lại: 
+3. Chờ vài giây rồi bật lại:
    ```bash
    docker start fpt-redis
    ```

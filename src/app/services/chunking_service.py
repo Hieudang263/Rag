@@ -4,6 +4,7 @@ Multi-strategy Chunking Service
 Module chia nhỏ văn bản sử dụng thư viện LangChain,
 hỗ trợ thay đổi chiến lược qua config.
 """
+
 from __future__ import annotations
 
 from dataclasses import dataclass, field

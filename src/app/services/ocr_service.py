@@ -13,6 +13,7 @@ Contract:
 Phụ thuộc binary hệ thống (cài trong Dockerfile): ``tesseract-ocr`` (+ gói ngôn ngữ
 ``vie``/``eng``) và ``poppler-utils`` (cho ``pdf2image``).
 """
+
 from __future__ import annotations
 
 import logging

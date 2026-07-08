@@ -64,14 +64,14 @@ class JobStore:
 
     def acquire_folder_lock(self, folder_path: str, job_id: str) -> bool:
         normalized_path = os.path.normpath(folder_path)
-        path_hash = hashlib.sha256(normalized_path.encode('utf-8')).hexdigest()
+        path_hash = hashlib.sha256(normalized_path.encode("utf-8")).hexdigest()
         lock_key = f"ingest:lock:{path_hash}"
         # SET NX EX 21600 (6 hours)
         return bool(self.redis.set(lock_key, job_id, nx=True, ex=21600))
 
     def release_folder_lock(self, folder_path: str, job_id: str) -> bool:
         normalized_path = os.path.normpath(folder_path)
-        path_hash = hashlib.sha256(normalized_path.encode('utf-8')).hexdigest()
+        path_hash = hashlib.sha256(normalized_path.encode("utf-8")).hexdigest()
         lock_key = f"ingest:lock:{path_hash}"
         return bool(self._release_lock_script(keys=[lock_key], args=[job_id]))
 
@@ -201,7 +201,6 @@ class JobStore:
                 jobs.append(job_info)
         jobs.sort(key=lambda j: j.get("created_at", ""), reverse=True)
         return jobs
-
 
 
 job_store = JobStore()

@@ -71,20 +71,20 @@ attempt=1
 while [ $attempt -le $max_retries ]; do
     JOB_RES=$(curl -s http://localhost:8000/jobs/$JOB_ID)
     STATUS=$(echo "$JOB_RES" | python3 -c "import sys, json; print(json.load(sys.stdin).get('status', ''))" 2>/dev/null || echo "")
-    
+
     if [ "$STATUS" = "succeeded" ]; then
         echo -e "   -> Attempt $attempt: Status = ${GREEN}succeeded${NC} ${GREEN}[PASS]${NC}"
-        
+
         # Extract processed docs count
         PROCESSED=$(echo "$JOB_RES" | python3 -c "import sys, json; print(json.load(sys.stdin).get('docs_processed', 0))")
-        
+
         echo -e "\n${MAGENTA}✨ 🌟 🎊 CONGRATULATIONS! 🎊 🌟 ✨${NC}"
         echo -e "${GREEN}✅ Job completed successfully! Processed ${YELLOW}$PROCESSED${GREEN} file(s) perfectly. 🚀${NC}"
-        
+
         # In ra chi tiết JSON của Job
         echo -e "\n${CYAN}📊 Detailed Job Information:${NC}"
         echo "$JOB_RES" | python3 -m json.tool
-        
+
         # Cleanup dummy file if created by script
         if [ "$DUMMY_CREATED" = true ]; then rm -f data/inbox/test_e2e_dummy.txt; fi
         exit 0
@@ -92,18 +92,18 @@ while [ $attempt -le $max_retries ]; do
         echo -e "   -> Attempt $attempt: Status = ${RED}failed${NC} ${RED}[FAIL]${NC}"
         ERR_MSG=$(echo "$JOB_RES" | python3 -c "import sys, json; print(json.load(sys.stdin).get('error_message', 'Unknown error'))")
         echo -e "\n${RED}❌ ERROR: Job failed! Reason: ${YELLOW}$ERR_MSG${NC}"
-        
+
         # In ra chi tiết JSON của Job để dễ debug
         echo -e "\n${CYAN}📊 Detailed Job Information:${NC}"
         echo "$JOB_RES" | python3 -m json.tool
-        
+
         # Cleanup dummy file if created by script
         if [ "$DUMMY_CREATED" = true ]; then rm -f data/inbox/test_e2e_dummy.txt; fi
         exit 1
     else
         echo -e "   -> Attempt $attempt: Status = ${CYAN}$STATUS${NC} ... waiting 2s"
     fi
-    
+
     sleep 2
     ((attempt++))
 done

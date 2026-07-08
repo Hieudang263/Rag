@@ -26,7 +26,7 @@ Khi chạy song song cả Windows và WSL/Docker, bạn rất dễ gặp các xu
 ---
 
 ### B. Xung đột Môi trường ảo Python (`.venv`)
-Thư mục `.venv` tạo trên Windows chứa mã thực thi cho Windows (`Scripts/python.exe`). 
+Thư mục `.venv` tạo trên Windows chứa mã thực thi cho Windows (`Scripts/python.exe`).
 *   **KHÔNG** activate `.venv` của Windows từ WSL.
 *   **KHÔNG** chạy test trên WSL bằng cách dùng `.venv` của Windows.
 

@@ -1,6 +1,10 @@
 from fastapi import APIRouter, HTTPException, status
 
-from app.controllers.health_controller import get_detailed_health, get_liveness, get_readiness
+from app.controllers.health_controller import (
+    get_detailed_health,
+    get_liveness,
+    get_readiness,
+)
 
 router = APIRouter(tags=["system"])
 

@@ -3,6 +3,7 @@ Embedding Service
 =================
 Gọi Ollama /api/embeddings để sinh vector embedding từ văn bản.
 """
+
 from __future__ import annotations
 
 import json
