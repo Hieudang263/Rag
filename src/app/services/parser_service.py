@@ -15,6 +15,7 @@ Contract:
     tầng trên (``FolderReader``) skip file đó và ghi vào danh sách lỗi.
   - Đuôi file không hỗ trợ → ``UnsupportedFormatError``.
 """
+
 from __future__ import annotations
 
 import logging

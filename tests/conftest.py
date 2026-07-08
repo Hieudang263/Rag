@@ -2,6 +2,7 @@
 Pytest fixtures dùng chung: sinh file mẫu PDF/DOCX tại runtime để test parser mà không
 cần commit file nhị phân vào repo.
 """
+
 from __future__ import annotations
 
 from pathlib import Path
@@ -16,7 +17,6 @@ DOCX_PARAGRAPHS = [
     "Xin chào, đây là tài liệu DOCX dùng để test parser.",
     "This is the second paragraph in English.",
 ]
-
 
 
 def _build_text_pdf(text: str) -> bytes:

@@ -1,12 +1,10 @@
 """
 Pydantic schemas cho Chunking API.
 """
+
 from __future__ import annotations
 
-from typing import List, Optional
-
 from pydantic import BaseModel, Field, model_validator
-
 
 # ---------------------------------------------------------------------------
 # Request
@@ -22,12 +20,12 @@ class ChunkRequest(BaseModel):
         description="Nội dung văn bản cần chia nhỏ.",
         examples=["Đây là một đoạn văn bản mẫu để thử nghiệm chunking."],
     )
-    source: Optional[str] = Field(
+    source: str | None = Field(
         default="",
         description="Tên tài liệu hoặc đường dẫn gốc (tuỳ chọn, dùng cho metadata).",
         examples=["document.txt"],
     )
-    chunk_size: Optional[int] = Field(
+    chunk_size: int | None = Field(
         default=None,
         gt=0,
         description=(
@@ -36,7 +34,7 @@ class ChunkRequest(BaseModel):
         ),
         examples=[500],
     )
-    chunk_overlap: Optional[int] = Field(
+    chunk_overlap: int | None = Field(
         default=None,
         ge=0,
         description=(
@@ -47,7 +45,7 @@ class ChunkRequest(BaseModel):
     )
 
     @model_validator(mode="after")
-    def validate_overlap_lt_size(self) -> "ChunkRequest":
+    def validate_overlap_lt_size(self) -> ChunkRequest:
         size = self.chunk_size
         overlap = self.chunk_overlap
         # Chỉ validate nếu cả hai đều được cung cấp trong request
@@ -81,4 +79,4 @@ class ChunkResponse(BaseModel):
     chunk_size: int = Field(..., description="Kích thước chunk đã dùng.")
     chunk_overlap: int = Field(..., description="Overlap đã dùng.")
     total_chunks: int = Field(..., description="Tổng số chunk tạo ra.")
-    chunks: List[ChunkItem] = Field(..., description="Danh sách các chunk.")
+    chunks: list[ChunkItem] = Field(..., description="Danh sách các chunk.")

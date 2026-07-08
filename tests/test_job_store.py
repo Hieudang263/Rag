@@ -1,20 +1,22 @@
-import pytest
-import fakeredis
-from datetime import datetime, timezone
 from unittest.mock import patch
 
+import fakeredis
+import pytest
+
 from app.core.job_store import JobStore
+
 
 @pytest.fixture
 def fake_redis_client():
     return fakeredis.FakeRedis(decode_responses=False)
+
 
 @pytest.fixture
 def job_store(fake_redis_client):
     # Patch get_redis_client in job_store to return fake_redis_client
     with patch("app.core.job_store.get_redis_client", return_value=fake_redis_client):
         store = JobStore()
-        
+
         def mock_state_transition(keys, args):
             job_key = keys[0]
             target_status, timestamp = args[0], args[1]
@@ -23,13 +25,16 @@ def job_store(fake_redis_client):
                 return 0
             if isinstance(current_status, bytes):
                 current_status = current_status.decode("utf-8")
-                
+
             valid = False
             if current_status == "queued" and target_status in ("running", "failed"):
                 valid = True
-            elif current_status == "running" and target_status in ("succeeded", "failed"):
+            elif current_status == "running" and target_status in (
+                "succeeded",
+                "failed",
+            ):
                 valid = True
-                
+
             if valid:
                 fake_redis_client.hset(job_key, "status", target_status)
                 if target_status == "running":
@@ -38,7 +43,7 @@ def job_store(fake_redis_client):
                     fake_redis_client.hset(job_key, "finished_at", timestamp)
                 return 1
             return 0
-            
+
         def mock_release_lock(keys, args):
             job_key = keys[0]
             job_id = args[0]
@@ -50,11 +55,12 @@ def job_store(fake_redis_client):
                     fake_redis_client.delete(job_key)
                     return 1
             return 0
-            
+
         store._state_transition_script = mock_state_transition
         store._release_lock_script = mock_release_lock
-        
+
         yield store
+
 
 def test_create_and_get_job(job_store):
     job_id = "test-job-1"
@@ -70,6 +76,7 @@ def test_create_and_get_job(job_store):
 
     # Ensure get_job returns None for non-existent job
     assert job_store.get_job("missing-job") is None
+
 
 def test_update_job_status_valid_transitions(job_store):
     job_id = "test-transition"
@@ -90,6 +97,7 @@ def test_update_job_status_valid_transitions(job_store):
     assert job["finished_at"] != ""
     assert job["duration_seconds"] >= 0.0
 
+
 def test_update_job_status_invalid_transitions(job_store):
     job_id = "test-invalid-transition"
     job_store.create_job(job_id)
@@ -107,6 +115,7 @@ def test_update_job_status_invalid_transitions(job_store):
     success = job_store.update_job_status(job_id, "running")
     assert success is False
 
+
 def test_finalize_job(job_store):
     job_id = "test-finalize"
     job_store.create_job(job_id)
@@ -114,11 +123,7 @@ def test_finalize_job(job_store):
 
     # Finalize with metrics
     job_store.finalize_job(
-        job_id,
-        status="succeeded",
-        docs_processed=5,
-        docs_failed=1,
-        docs_skipped=2
+        job_id, status="succeeded", docs_processed=5, docs_failed=1, docs_skipped=2
     )
 
     job = job_store.get_job(job_id)
@@ -126,6 +131,7 @@ def test_finalize_job(job_store):
     assert job["docs_processed"] == 5
     assert job["docs_failed"] == 1
     assert job["docs_skipped"] == 2
+
 
 def test_folder_lock(job_store):
     folder_path = "/data/inbox"
@@ -142,6 +148,7 @@ def test_folder_lock(job_store):
 
     # Can acquire again after release
     assert job_store.acquire_folder_lock(folder_path, "lock-job-3") is True
+
 
 def test_list_jobs(job_store):
     job_store.create_job("job-1")

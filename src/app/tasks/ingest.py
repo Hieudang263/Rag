@@ -56,7 +56,12 @@ def ingest_file_subtask(self, file_dict: dict, job_id: str):
         for i in range(0, len(points), BATCH_SIZE):
             batch = points[i : i + BATCH_SIZE]
             worker_qdrant_client.upsert(batch)
-            logger.info(f"Upserted batch {i // BATCH_SIZE + 1} ({len(batch)} chunks) for {source}")
+            logger.info(
+                "Upserted batch %d (%d chunks) for %s",
+                i // BATCH_SIZE + 1,
+                len(batch),
+                source,
+            )
 
         return {"file": source, "status": "ok", "chunks": len(points)}
 
@@ -122,14 +127,18 @@ def finalize_ingest_job(results: list, job_id: str):
     Ngăn chặn double-count tuyệt đối.
     """
     # Khử trùng lặp Last-write-wins
-    deduped_results = {r["file"]: r for r in results if isinstance(r, dict) and "file" in r}
-    
+    deduped_results = {
+        r["file"]: r for r in results if isinstance(r, dict) and "file" in r
+    }
+
     job_info = job_store.get_job(job_id)
     docs_total = job_info.get("docs_total", 0) if job_info else 0
-    
+
     if len(deduped_results) < docs_total:
         missing_count = docs_total - len(deduped_results)
-        error_message = f"Missing results for {missing_count} files (possible chord desync)"
+        error_message = (
+            f"Missing results for {missing_count} files (possible chord desync)"
+        )
         job_store.finalize_job(
             job_id=job_id,
             status="failed",

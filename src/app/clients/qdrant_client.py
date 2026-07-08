@@ -4,6 +4,7 @@ Qdrant Client
 Quản lý collection và upsert điểm vector lên Qdrant qua REST API.
 Dùng urllib để không phụ thuộc thư viện ngoài.
 """
+
 from __future__ import annotations
 
 import json
@@ -71,8 +72,7 @@ class QdrantClient:
             return
         payload = {
             "points": [
-                {"id": p.id, "vector": p.vector, "payload": p.payload}
-                for p in points
+                {"id": p.id, "vector": p.vector, "payload": p.payload} for p in points
             ]
         }
         try:

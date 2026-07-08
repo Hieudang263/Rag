@@ -83,7 +83,9 @@ def test_parse_pdf_corrupt_raises_parsererror(corrupt_pdf: Path, caplog):
     assert any(record.levelno == logging.WARNING for record in caplog.records)
 
 
-def test_parse_file_dispatch(sample_pdf: Path, sample_docx: Path, sample_image: Path, monkeypatch):
+def test_parse_file_dispatch(
+    sample_pdf: Path, sample_docx: Path, sample_image: Path, monkeypatch
+):
     """parse_file route đúng theo đuôi file (pdf/docx/ảnh) và trả list[str]."""
     monkeypatch.setattr(ocr_service, "ocr_image", lambda p: "text từ ảnh")
     assert isinstance(parse_file(sample_pdf), list)

@@ -14,6 +14,7 @@ Quy tắc:
   - File **lỗi/parse fail** (``ParserError``) → ghi vào ``self.skipped`` để controller
     báo cho người dùng, không crash toàn luồng.
 """
+
 from __future__ import annotations
 
 import logging

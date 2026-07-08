@@ -59,7 +59,7 @@ def ingest_run() -> dict:
     if not job_store.acquire_folder_lock(settings.ingest_folder, job_id):
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
-            detail="A job is already running for this folder."
+            detail="A job is already running for this folder.",
         )
 
     job_store.create_job(job_id)

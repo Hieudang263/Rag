@@ -55,7 +55,9 @@ def test_ocr_image_missing_pillow_raises(sample_image: Path, monkeypatch):
 
 def test_ocr_image_returns_normalized_text(sample_image: Path, monkeypatch):
     monkeypatch.setattr(ocr_service, "Image", _FakeImageModule(_FakeImage()))
-    monkeypatch.setattr(ocr_service, "pytesseract", _fake_pytesseract("  Xin chào OCR  "))
+    monkeypatch.setattr(
+        ocr_service, "pytesseract", _fake_pytesseract("  Xin chào OCR  ")
+    )
     monkeypatch.setattr(ocr_service, "settings", _FAKE_SETTINGS)
 
     assert ocr_image(sample_image) == "Xin chào OCR"

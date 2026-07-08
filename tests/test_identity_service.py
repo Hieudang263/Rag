@@ -46,7 +46,9 @@ def test_metadata_fields_present_and_valid(tmp_path):
 
 
 def test_chunked_hash_matches_direct_hashlib(tmp_path):
-    """Đọc theo chunk 8KB phải cho hash giống hệt tính trực tiếp trên toàn bộ nội dung."""
+    """Đọc theo chunk 8KB phải cho hash giống hệt tính trực tiếp trên
+    toàn bộ nội dung.
+    """
     content = b"x" * (8192 * 3 + 123)  # vượt qua nhiều lần đọc chunk lẻ
     file_path = tmp_path / "large.bin"
     file_path.write_bytes(content)
