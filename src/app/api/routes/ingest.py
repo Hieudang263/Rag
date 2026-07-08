@@ -6,9 +6,9 @@ from __future__ import annotations
 
 import uuid
 
-from fastapi import APIRouter, status
+from fastapi import APIRouter, HTTPException, Query, status
 
-from app.controllers.ingest_controller import chunk_text
+from app.controllers.ingest_controller import chunk_text, preview_ingestion
 from app.core.config import settings
 from app.core.job_store import job_store
 from app.schemas.chunking import ChunkRequest, ChunkResponse
@@ -54,6 +54,14 @@ def chunk_document(body: ChunkRequest) -> ChunkResponse:
 )
 def ingest_run() -> dict:
     job_id = str(uuid.uuid4())
+
+    # Check lock before creating Job
+    if not job_store.acquire_folder_lock(settings.ingest_folder, job_id):
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="A job is already running for this folder."
+        )
+
     job_store.create_job(job_id)
 
     try:
@@ -61,9 +69,41 @@ def ingest_run() -> dict:
             kwargs={"job_id": job_id, "folder_path": settings.ingest_folder}
         )
     except Exception as exc:
+        job_store.release_folder_lock(settings.ingest_folder, job_id)
         job_store.update_job_status(
             job_id, "failed", error_message=f"failed to enqueue: {exc}"
         )
         return {"job_id": job_id, "status": "failed", "error": "Broker unavailable"}
 
     return {"job_id": job_id, "status": "queued"}
+
+
+@router.get(
+    "/preview",
+    status_code=status.HTTP_200_OK,
+    summary="Xem plain text sau khi parse",
+    description=(
+        "Xem trước nội dung plain text đã trích từ các file trong `INGEST_FOLDER` — "
+        "chính là text sẽ nạp vào chunk → embed → LLM. Không có `source` → liệt kê mọi "
+        "file kèm đoạn preview; có `source` → trả toàn bộ text của file đó."
+    ),
+)
+def ingest_preview(
+    source: str | None = Query(
+        default=None,
+        description="Đường dẫn tương đối của file cần xem full text (tuỳ chọn).",
+    ),
+    max_chars: int = Query(
+        default=500, gt=0, description="Độ dài đoạn preview khi liệt kê."
+    ),
+) -> dict:
+    try:
+        return preview_ingestion(source=source, max_chars=max_chars)
+    except LookupError:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=(
+                f"Không tìm thấy/đọc được file '{source}' trong INGEST_FOLDER. "
+                "Gọi /ingest/preview không kèm source để xem danh sách file hợp lệ."
+            ),
+        ) from None

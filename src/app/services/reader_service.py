@@ -1,20 +1,41 @@
 """
 Reader Service
 ==============
-Đọc file TXT/MD từ thư mục mount và trả về nội dung cùng metadata.
+Đọc file từ thư mục mount và trả về nội dung plain text.
+
+Hỗ trợ:
+  - TXT/MD: đọc text trực tiếp (UTF-8, chuẩn hóa NFC).
+  - PDF/DOCX: trích text qua ``parser_service`` (text-based; PDF scan fallback OCR).
+  - Ảnh (PNG/JPG/...): trích text qua ``parser_service`` bằng OCR.
+
+Quy tắc:
+  - File **rỗng** (không có text) → ghi ``warning`` log và **bỏ qua**, job tiếp tục
+    file kế tiếp.
+  - File **lỗi/parse fail** (``ParserError``) → ghi vào ``self.skipped`` để controller
+    báo cho người dùng, không crash toàn luồng.
 """
 from __future__ import annotations
 
+import logging
+import unicodedata
 from dataclasses import dataclass
 from pathlib import Path
 
-SUPPORTED_EXTENSIONS = {".txt", ".md"}
+from app.services.parser_service import ParserError, parse_file
+
+logger = logging.getLogger(__name__)
+
+TEXT_EXTENSIONS = {".txt", ".md"}
+IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".tiff", ".bmp"}
+# PDF/DOCX + ảnh (OCR): đều trích text qua parser_service → parse_file.
+PARSED_EXTENSIONS = {".pdf", ".docx"} | IMAGE_EXTENSIONS
+SUPPORTED_EXTENSIONS = TEXT_EXTENSIONS | PARSED_EXTENSIONS
 
 
 @dataclass
 class DocumentFile:
     source: str  # đường dẫn tương đối so với folder gốc
-    content: str
+    content: str  # plain text sẽ đưa vào chunk → embed
 
 
 class FolderReader:
@@ -22,21 +43,35 @@ class FolderReader:
 
     def __init__(self, folder: str) -> None:
         self.folder = Path(folder)
+        # Danh sách file bị bỏ qua do lỗi parse: {"source", "error"}.
+        self.skipped: list[dict] = []
 
     def read_all(self) -> list[DocumentFile]:
         docs: list[DocumentFile] = []
+        self.skipped = []
         if not self.folder.exists():
             return docs
         for path in sorted(self.folder.rglob("*")):
-            if path.is_file() and path.suffix.lower() in SUPPORTED_EXTENSIONS:
-                try:
-                    content = path.read_text(encoding="utf-8")
-                    docs.append(
-                        DocumentFile(
-                            source=str(path.relative_to(self.folder)),
-                            content=content,
-                        )
-                    )
-                except Exception:
-                    pass  # bỏ qua file không đọc được, không crash toàn bộ luồng
+            if not (path.is_file() and path.suffix.lower() in SUPPORTED_EXTENSIONS):
+                continue
+            source = str(path.relative_to(self.folder))
+            try:
+                content = self._read_content(path, source)
+            except (ParserError, OSError, UnicodeDecodeError) as exc:
+                self.skipped.append({"source": source, "error": str(exc)})
+                continue
+            if content:
+                docs.append(DocumentFile(source=source, content=content))
         return docs
+
+    def _read_content(self, path: Path, source: str) -> str:
+        """Trả plain text của 1 file; chuỗi rỗng nếu file không có nội dung."""
+        if path.suffix.lower() in TEXT_EXTENSIONS:
+            raw = path.read_text(encoding="utf-8")
+            text = unicodedata.normalize("NFC", raw).strip()
+            if not text:
+                logger.warning("'%s' rỗng → bỏ qua", source)
+            return text
+        # PDF/DOCX: parse_file trả list[str]; rỗng đã được parser ghi warning.
+        blocks = parse_file(path)
+        return "\n".join(blocks)

@@ -27,6 +27,15 @@ class Settings:
     # --- Ingestion ---
     ingest_folder: str = os.getenv("INGEST_FOLDER", "/app/data/inbox")
 
+    # --- OCR ---
+    ocr_enabled: bool = os.getenv("OCR_ENABLED", "true").lower() == "true"
+    ocr_languages: str = os.getenv("OCR_LANGUAGES", "vie+eng")
+    ocr_dpi: int = int(os.getenv("OCR_DPI", "400"))
+    ocr_preprocess: bool = os.getenv("OCR_PREPROCESS", "true").lower() == "true"
+    ocr_binarize: bool = os.getenv("OCR_BINARIZE", "false").lower() == "true"
+    ocr_psm: int = int(os.getenv("OCR_PSM", "3"))
+    ocr_oem: int = int(os.getenv("OCR_OEM", "1"))
+
     # --- API Server ---
     api_host: str = os.getenv("API_HOST", "0.0.0.0")
     api_port: int = int(os.getenv("API_PORT", "8000"))

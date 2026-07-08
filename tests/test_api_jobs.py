@@ -1,110 +1,141 @@
 from unittest.mock import patch
 
-import fakeredis
 import pytest
 from fastapi.testclient import TestClient
 
 from app.main import app
-from app.schemas.job import JobStatus
-from app.services.job_manager import JobManager
-
-
-# Override the get_job_manager dependency to use FakeRedis
-@pytest.fixture
-def fake_redis_client():
-    return fakeredis.FakeRedis(decode_responses=True)
 
 
 @pytest.fixture
-def fake_job_manager(fake_redis_client):
-    return JobManager(redis_client=fake_redis_client)
+def client():
+    with TestClient(app) as test_client:
+        yield test_client
 
 
-@pytest.fixture
-def client(fake_job_manager):
-    # Dependency override in FastAPI
-    from app.api.routes.jobs import get_job_manager
-
-    app.dependency_overrides[get_job_manager] = lambda: fake_job_manager
-    yield TestClient(app)
-    # Clear overrides after test
-    app.dependency_overrides.clear()
-
-
-def test_get_job_not_found(client):
+@patch("app.api.routes.jobs.job_store.get_job")
+def test_get_job_not_found(mock_get_job, client):
+    mock_get_job.return_value = None
     response = client.get("/jobs/non-existent-id")
     assert response.status_code == 404
     assert "Job non-existent-id not found" in response.json()["detail"]
 
 
-def test_get_job_success(client, fake_job_manager):
-    # 1. Create a dummy job
-    job_id = "test-api-job-1"
-    fake_job_manager.create_job(job_id)
+@patch("app.api.routes.jobs.job_store.get_job")
+def test_get_job_success(mock_get_job, client):
+    mock_get_job.return_value = {
+        "job_id": "test-api-job-1",
+        "status": "succeeded",
+        "created_at": "2026-07-07T10:00:00.000000+00:00",
+        "started_at": "2026-07-07T10:00:01.000000+00:00",
+        "finished_at": "2026-07-07T10:00:05.000000+00:00",
+        "duration_seconds": 4.0,
+        "docs_total": 10,
+        "docs_processed": 8,
+        "docs_failed": 2,
+    }
 
-    # 2. Update it to simulate running and completing
-    fake_job_manager.update_status(job_id, JobStatus.RUNNING)
-    fake_job_manager.update_status(
-        job_id,
-        JobStatus.SUCCEEDED,
-        result={"docs_total": 10, "docs_processed": 8, "docs_failed": 2},
-    )
-
-    # 3. Call API
-    response = client.get(f"/jobs/{job_id}")
+    response = client.get("/jobs/test-api-job-1")
     assert response.status_code == 200
 
-    # 4. Assert response payload
     data = response.json()
-    assert data["job_id"] == job_id
-    assert data["status"] == "SUCCEEDED"
+    assert data["job_id"] == "test-api-job-1"
+    assert data["status"] == "succeeded"
     assert data["docs_total"] == 10
     assert data["docs_processed"] == 8
     assert data["docs_failed"] == 2
     assert data["started_at"] is not None
     assert data["finished_at"] is not None
-    assert data["duration_seconds"] is not None
+    assert data["duration_seconds"] == 4.0
     assert data["error_message"] is None
 
 
-def test_retry_job_not_found(client):
+@patch("app.api.routes.jobs.job_store.get_job")
+def test_retry_job_not_found(mock_get_job, client):
+    mock_get_job.return_value = None
     response = client.post("/jobs/missing-id/retry")
     assert response.status_code == 404
     assert "Job missing-id not found" in response.json()["detail"]
 
 
-def test_retry_job_not_failed(client, fake_job_manager):
-    job_id = "test-api-job-not-failed"
-    fake_job_manager.create_job(job_id)
-    # Status is currently QUEUED
-    response = client.post(f"/jobs/{job_id}/retry")
+@patch("app.api.routes.jobs.job_store.get_job")
+def test_retry_job_conflict_running(mock_get_job, client):
+    mock_get_job.return_value = {"job_id": "test-api-job-running", "status": "running"}
+    response = client.post("/jobs/test-api-job-running/retry")
+    assert response.status_code == 409
+    assert "Cannot retry a job that is currently running" in response.json()["detail"]
+
+
+@patch("app.api.routes.jobs.job_store.get_job")
+def test_retry_job_conflict_queued(mock_get_job, client):
+    mock_get_job.return_value = {"job_id": "test-api-job-queued", "status": "queued"}
+    response = client.post("/jobs/test-api-job-queued/retry")
+    assert response.status_code == 409
+    assert "Cannot retry a job that is currently queued" in response.json()["detail"]
+
+
+@patch("app.api.routes.jobs.job_store.get_job")
+def test_retry_job_invalid_status_succeeded(mock_get_job, client):
+    mock_get_job.return_value = {
+        "job_id": "test-api-job-succeeded",
+        "status": "succeeded",
+    }
+    response = client.post("/jobs/test-api-job-succeeded/retry")
     assert response.status_code == 400
     assert "Only FAILED jobs can be retried" in response.json()["detail"]
 
 
 @patch("app.core.celery_app.celery_app.send_task")
-def test_retry_job_success(mock_send_task, client, fake_job_manager):
-    # Create a failed job
+@patch("app.api.routes.jobs.job_store.create_job")
+@patch("app.api.routes.jobs.job_store.get_job")
+def test_retry_job_success(mock_get_job, mock_create_job, mock_send_task, client):
     job_id = "test-failed-job"
-    fake_job_manager.create_job(job_id)
-    fake_job_manager.update_status(job_id, JobStatus.RUNNING)
-    fake_job_manager.update_status(job_id, JobStatus.FAILED, error="Some crash")
+    mock_get_job.return_value = {
+        "job_id": job_id,
+        "status": "failed",
+        "error_message": "Some crash",
+    }
 
-    # Call API to retry
     response = client.post(f"/jobs/{job_id}/retry")
 
-    # Assert
     assert response.status_code == 202
     data = response.json()
     assert "new_job_id" in data
     assert "retry-" in data["new_job_id"]
     assert data["message"] == "Job retried and enqueued successfully."
 
-    # Check that celery send_task was called correctly
-    mock_send_task.assert_called_once_with(
-        "app.tasks.ingest_task", args=[data["new_job_id"]]
-    )
+    # Verify celery task was sent
+    mock_send_task.assert_called_once()
+    assert mock_send_task.call_args[0][0] == "app.tasks.ingest.ingest_task"
+    assert "kwargs" in mock_send_task.call_args[1]
+    assert mock_send_task.call_args[1]["kwargs"]["job_id"] == data["new_job_id"]
 
-    # Check that the new job exists in redis
-    new_job = fake_job_manager.get_job(data["new_job_id"])
-    assert new_job.status == JobStatus.QUEUED
+    # Verify job was created in redis (via job_store)
+    mock_create_job.assert_called_once_with(data["new_job_id"], retry_of=job_id)
+
+
+@patch("app.api.routes.jobs.job_store.list_jobs")
+def test_list_jobs(mock_list_jobs, client):
+    mock_list_jobs.return_value = [
+        {
+            "job_id": "job1",
+            "status": "succeeded",
+            "created_at": "2026-07-07T10:00:00.000000+00:00",
+        },
+        {
+            "job_id": "job2",
+            "status": "running",
+            "created_at": "2026-07-07T10:05:00.000000+00:00",
+        },
+    ]
+
+    # Test without filter
+    response = client.get("/jobs")
+    assert response.status_code == 200
+    assert response.json()["total_count"] == 2
+    assert len(response.json()["items"]) == 2
+
+    # Test with status filter
+    response = client.get("/jobs?status=running")
+    assert response.status_code == 200
+    assert response.json()["total_count"] == 1
+    assert response.json()["items"][0]["job_id"] == "job2"

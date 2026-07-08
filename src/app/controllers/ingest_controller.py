@@ -63,6 +63,51 @@ def chunk_text(request: ChunkRequest) -> ChunkResponse:
     )
 
 
+def preview_ingestion(source: str | None = None, max_chars: int = 500) -> dict:
+    """
+    Xem trước plain text sau khi parse — nội dung sẽ nạp vào chunk → embed → LLM.
+
+    Không gọi Ollama/Qdrant, chỉ đọc/parse file (nhẹ, an toàn để gọi nhiều lần).
+
+    Parameters
+    ----------
+    source : Nếu có → trả FULL text của file đó. Nếu None → liệt kê mọi file.
+    max_chars : Độ dài đoạn preview khi liệt kê (mặc định 500).
+
+    Returns
+    -------
+    dict: có ``source`` → {source, chars, text}; None → {files: [...], skipped: [...]}.
+
+    Raises
+    ------
+    LookupError: ``source`` không đọc được trong INGEST_FOLDER.
+    """
+    reader = FolderReader(settings.ingest_folder)
+    files = reader.read_all()
+
+    if source is not None:
+        for doc in files:
+            if doc.source == source:
+                return {
+                    "source": doc.source,
+                    "chars": len(doc.content),
+                    "text": doc.content,
+                }
+        raise LookupError(source)
+
+    return {
+        "files": [
+            {
+                "source": doc.source,
+                "chars": len(doc.content),
+                "preview": doc.content[:max_chars],
+            }
+            for doc in files
+        ],
+        "skipped": reader.skipped,
+    }
+
+
 def run_ingestion() -> dict:
     t0 = time.monotonic()
 
@@ -74,7 +119,8 @@ def run_ingestion() -> dict:
     client.ensure_collection()
 
     total_chunks = 0
-    errors: list[dict] = []
+    # Gộp sẵn các file bị bỏ qua ở khâu đọc/parse (vd PDF bản scan cần OCR).
+    errors: list[dict] = list(reader.skipped)
 
     for doc_file in files:
         try:
@@ -122,10 +168,14 @@ def run_ingestion() -> dict:
     elapsed_ms = round((time.monotonic() - t0) * 1000, 2)
     status = "completed" if not errors else "partial"
 
+    skipped_count = len(reader.skipped)
+    processing_errors = len(errors) - skipped_count
+
     return {
         "status": status,
-        "files_found": len(files),
-        "files_processed": len(files) - len(errors),
+        # Tổng file tìm thấy = đọc được + bị bỏ qua ở khâu parse (vd PDF scan).
+        "files_found": len(files) + skipped_count,
+        "files_processed": len(files) - processing_errors,
         "total_chunks_upserted": total_chunks,
         "elapsed_ms": elapsed_ms,
         "errors": errors,
