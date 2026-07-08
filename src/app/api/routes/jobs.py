@@ -120,7 +120,12 @@ def retry_job(job_id: str) -> RetryJobResponse:
             status_code=status.HTTP_404_NOT_FOUND, detail=f"Job {job_id} not found."
         )
 
-    if old_job.get("status") != "failed":
+    if old_job.get("status") in ("running", "queued"):
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=f"Cannot retry a job that is currently {old_job.get('status')}.",
+        )
+    elif old_job.get("status") != "failed":
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail=(

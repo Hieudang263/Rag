@@ -58,12 +58,28 @@ def test_retry_job_not_found(mock_get_job, client):
 
 
 @patch("app.api.routes.jobs.job_store.get_job")
-def test_retry_job_not_failed(mock_get_job, client):
+def test_retry_job_conflict_running(mock_get_job, client):
+    mock_get_job.return_value = {"job_id": "test-api-job-running", "status": "running"}
+    response = client.post("/jobs/test-api-job-running/retry")
+    assert response.status_code == 409
+    assert "Cannot retry a job that is currently running" in response.json()["detail"]
+
+
+@patch("app.api.routes.jobs.job_store.get_job")
+def test_retry_job_conflict_queued(mock_get_job, client):
+    mock_get_job.return_value = {"job_id": "test-api-job-queued", "status": "queued"}
+    response = client.post("/jobs/test-api-job-queued/retry")
+    assert response.status_code == 409
+    assert "Cannot retry a job that is currently queued" in response.json()["detail"]
+
+
+@patch("app.api.routes.jobs.job_store.get_job")
+def test_retry_job_invalid_status_succeeded(mock_get_job, client):
     mock_get_job.return_value = {
         "job_id": "test-api-job-not-failed",
         "status": "running",
     }
-    response = client.post("/jobs/test-api-job-not-failed/retry")
+    response = client.post("/jobs/test-api-job-succeeded/retry")
     assert response.status_code == 400
     assert "Only FAILED jobs can be retried" in response.json()["detail"]
 
