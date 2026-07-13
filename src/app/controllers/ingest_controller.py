@@ -4,13 +4,12 @@ Ingest Controller – điều phối business logic tầng ingestion.
 
 from __future__ import annotations
 
-import time
-
-from app.clients.qdrant_client import QdrantClient, QdrantPoint, make_point_id
+from app.clients.qdrant_client import QdrantClient
 from app.core.config import settings
 from app.schemas.chunking import ChunkItem, ChunkRequest, ChunkResponse
 from app.services.chunking_service import LangChainMultiChunker as Chunker
 from app.services.embedding_service import OllamaEmbedder
+from app.services.ingest_pipeline import process_document_file
 from app.services.reader_service import FolderReader
 
 
@@ -108,75 +107,68 @@ def preview_ingestion(source: str | None = None, max_chars: int = 500) -> dict:
     }
 
 
-def run_ingestion() -> dict:
-    t0 = time.monotonic()
+def run_ingest_preview(dry_run: bool = True) -> dict:
+    """
+    Chạy toàn bộ pipeline ingestion đồng bộ (đọc → dedup check → chunk → embed
+    → upsert) qua ``process_document_file``, dùng cho ``POST /ingest/run?dry_run=true``.
 
+    Khi ``dry_run=True``: mọi bước đều chạy thật (kể cả gọi Ollama sinh
+    embedding) để ước tính chính xác, chỉ riêng bước ghi vào Qdrant
+    (delete/upsert) bị bỏ qua — không có side effect nào lên vector count.
+    """
     reader = FolderReader(settings.ingest_folder)
     embedder = OllamaEmbedder()
     client = QdrantClient()
-
-    files = reader.read_all()
     client.ensure_collection()
 
-    total_chunks = 0
+    files = reader.read_all()
+
+    estimated_chunks = 0
+    files_new = 0
+    files_skipped_duplicate = 0
+    files_to_update = 0
+    vectors_to_create = 0
+    vectors_to_delete = 0
     # Gộp sẵn các file bị bỏ qua ở khâu đọc/parse (vd PDF bản scan cần OCR).
     errors: list[dict] = list(reader.skipped)
 
     for doc_file in files:
         try:
-            chunker = Chunker(
+            result = process_document_file(
+                source=doc_file.source,
+                content=doc_file.content,
+                identity=doc_file.identity,
+                embedder=embedder,
+                qdrant_client=client,
                 chunk_size=settings.chunk_size,
                 chunk_overlap=settings.chunk_overlap,
-                strategy=settings.chunk_strategy,
+                chunk_strategy=settings.chunk_strategy,
+                dry_run=dry_run,
             )
-            documents = chunker.split(doc_file.content, source=doc_file.source)
-
-            points: list[QdrantPoint] = []
-            cursor = 0
-            for idx, doc in enumerate(documents):
-                chunk_text_str = doc.page_content
-                char_start = (
-                    doc_file.content.find(chunk_text_str[:20], cursor)
-                    if chunk_text_str
-                    else cursor
-                )
-                if char_start == -1:
-                    char_start = cursor
-                char_end = char_start + len(chunk_text_str)
-                cursor = max(cursor, char_end - settings.chunk_overlap)
-
-                vector = embedder.embed(chunk_text_str)
-                points.append(
-                    QdrantPoint(
-                        id=make_point_id(doc_file.source, idx),
-                        vector=vector,
-                        payload={
-                            "source": doc_file.source,
-                            "chunk_index": idx,
-                            "text": chunk_text_str,
-                            "char_start": char_start,
-                            "char_end": char_end,
-                        },
-                    )
-                )
-
-            client.upsert(points)
-            total_chunks += len(points)
         except Exception as exc:
             errors.append({"source": doc_file.source, "error": str(exc)})
+            continue
 
-    elapsed_ms = round((time.monotonic() - t0) * 1000, 2)
-    status = "completed" if not errors else "partial"
-
-    skipped_count = len(reader.skipped)
-    processing_errors = len(errors) - skipped_count
+        if result["action"] == "created":
+            files_new += 1
+            estimated_chunks += result["chunks_count"]
+            vectors_to_create += result["chunks_count"]
+        elif result["action"] == "updated":
+            files_to_update += 1
+            estimated_chunks += result["chunks_count"]
+            vectors_to_create += result["chunks_count"]
+            vectors_to_delete += result["old_vector_count"]
+        elif result["action"] == "skipped_duplicate":
+            files_skipped_duplicate += 1
+        # "skipped_empty": file rỗng sau chunk, không tính vào bucket nào.
 
     return {
-        "status": status,
-        # Tổng file tìm thấy = đọc được + bị bỏ qua ở khâu parse (vd PDF scan).
-        "files_found": len(files) + skipped_count,
-        "files_processed": len(files) - processing_errors,
-        "total_chunks_upserted": total_chunks,
-        "elapsed_ms": elapsed_ms,
+        "estimated_chunks": estimated_chunks,
+        "files_new": files_new,
+        "files_skipped_duplicate": files_skipped_duplicate,
+        "files_to_update": files_to_update,
+        "vectors_to_create": vectors_to_create,
+        "vectors_to_delete": vectors_to_delete,
+        "dry_run": dry_run,
         "errors": errors,
     }
