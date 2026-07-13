@@ -76,6 +76,39 @@ class QdrantClient:
             ]
         }
         try:
-            self._request("PUT", f"/collections/{self.collection}/points", payload)
+            self._request(
+                "PUT", f"/collections/{self.collection}/points?wait=true", payload
+            )
         except (HTTPError, URLError) as exc:
             raise RuntimeError(f"Qdrant upsert failed: {exc}") from exc
+
+    def search_by_source(self, source: str) -> dict | None:
+        """Lấy 1 point thuộc source để kiểm tra hash."""
+        payload = {
+            "filter": {"must": [{"key": "source", "match": {"value": source}}]},
+            "limit": 1,
+            "with_payload": True,
+            "with_vector": False,
+        }
+        try:
+            res = self._request(
+                "POST", f"/collections/{self.collection}/points/scroll", payload
+            )
+            points = res.get("result", {}).get("points", [])
+            if points:
+                return points[0].get("payload")
+            return None
+        except (HTTPError, URLError) as exc:
+            raise RuntimeError(f"Qdrant search_by_source failed: {exc}") from exc
+
+    def delete_by_source(self, source: str) -> None:
+        """Xóa toàn bộ points thuộc một source."""
+        payload = {"filter": {"must": [{"key": "source", "match": {"value": source}}]}}
+        try:
+            self._request(
+                "POST",
+                f"/collections/{self.collection}/points/delete?wait=true",
+                payload,
+            )
+        except (HTTPError, URLError) as exc:
+            raise RuntimeError(f"Qdrant delete_by_source failed: {exc}") from exc

@@ -116,10 +116,30 @@ services:
       timeout: 5s
       retries: 5
 
+  flower:
+    image: mher/flower:2.0.1
+    container_name: fpt-flower
+    restart: unless-stopped
+    environment:
+      CELERY_BROKER_URL: redis://redis:6379/0
+      CELERY_RESULT_BACKEND: redis://redis:6379/0
+      FLOWER_BASIC_AUTH: ${FLOWER_BASIC_AUTH:-admin:admin123}
+    command: celery flower --persistent=True --db=/data/flower_db
+    ports:
+      - "127.0.0.1:5555:5555"
+    volumes:
+      - flower_data:/data
+    networks:
+      - ragnet
+    depends_on:
+      redis:
+        condition: service_healthy
+
 volumes:
   qdrant_storage:
   ollama_models:
   redis_data:
+  flower_data:
 
 networks:
   frontend:
