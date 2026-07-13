@@ -142,6 +142,131 @@ Hệ thống cho phép phục hồi (retry) một Job bị thất bại (ví d�
    ```
    *Hệ thống sẽ trả về thông báo thành công kèm một ID tác vụ mới có tiền tố `retry-...`. Hãy dùng ID mới này để kiểm tra (bước 3), trạng thái sẽ là `"succeeded"`.*
 
+### Bước 6: Tìm kiếm ngữ nghĩa (Vector Search — Sprint 2, task 2.7)
+
+> **🎯 Đang demo tính năng:** Tìm kiếm **dense retrieval** — nhập một câu hỏi, hệ thống embed câu hỏi qua Ollama (cùng model đã index), tìm các đoạn (chunk) gần nghĩa nhất trong Qdrant và trả về **kèm trích dẫn** (source_file, score, excerpt).
+
+**Điều kiện:** đã ingest ít nhất 1 tài liệu ở Bước 3.
+
+1. **Tìm kiếm với một câu truy vấn** (đổi câu hỏi theo nội dung tài liệu bạn đã nạp):
+   ```bash
+   curl -s -G 'http://localhost:8000/search' \
+     --data-urlencode 'q=công ty làm về lĩnh vực gì' \
+     --data-urlencode 'top_k=3' | python3 -m json.tool
+   ```
+   *Kết quả mong đợi: một mảng JSON, sắp xếp **score giảm dần**, mỗi phần tử gồm `chunk_id`, `doc_id`, `source_file`, `score`, `excerpt` (trích đoạn ≤200 ký tự), `metadata`.*
+
+   > ⚠️ **Bắt buộc dùng `-G --data-urlencode`** khi câu hỏi có **dấu cách hoặc tiếng Việt**. Nếu nhét thẳng vào URL (`?q=câu có dấu cách`), curl báo lỗi *URL bad format* và trả rỗng → `json.tool` in `Expecting value: line 1 column 1 (char 0)`.
+
+2. **Chứng minh xử lý biên — kho rỗng trả mảng rỗng** (chạy khi collection chưa có vector):
+   ```bash
+   curl -s -G 'http://localhost:8000/search' --data-urlencode 'q=bất kỳ' | python3 -m json.tool
+   ```
+   *Kết quả mong đợi: `[]` (không lỗi 500).*
+
+### Bước 7: Nạp thông minh — Chống trùng & Cập nhật (Incremental / Dedup — Sprint 2, task 2.4 + 2.5)
+
+> **🎯 Đang demo tính năng:** Hệ thống nhận dạng file theo **nội dung (sha256)**, không theo tên. Nạp lại file **không đổi** → **bỏ qua** (skip); nạp file **đã sửa nội dung** → **xoá vector cũ, nạp lại** và **tăng version**. Không bao giờ tạo vector trùng.
+
+**Cách nhanh (script tự động):**
+```bash
+bash scripts/test_incremental_e2e.sh
+```
+
+**Cách thủ công (để quan sát từng bước):**
+1. **Tạo file & nạp lần đầu:**
+   ```bash
+   echo "Đây là tài liệu demo incremental, phiên bản 1." > data/inbox/demo_incremental.txt
+   curl -s -X POST http://localhost:8000/ingest/run      # copy lại job_id
+   ```
+   ```bash
+   curl -s http://localhost:8000/jobs/<job_id> | python3 -m json.tool
+   ```
+   *Kết quả mong đợi: `docs_processed` tăng 1.*
+
+2. **Nạp LẠI y nguyên (không sửa gì) → phải SKIP:**
+   ```bash
+   curl -s -X POST http://localhost:8000/ingest/run      # copy job_id mới
+   curl -s http://localhost:8000/jobs/<job_id_2> | python3 -m json.tool
+   ```
+   *Kết quả mong đợi: `docs_skipped` = 1, `docs_processed` = 0 (nội dung không đổi → không embed lại).*
+
+3. **Sửa nội dung → phải UPDATE (thay vector, tăng version):**
+   ```bash
+   echo "Đã sửa nội dung sang phiên bản 2 hoàn toàn khác." > data/inbox/demo_incremental.txt
+   curl -s -X POST http://localhost:8000/ingest/run      # copy job_id mới
+   curl -s http://localhost:8000/jobs/<job_id_3> | python3 -m json.tool
+   ```
+   *Kết quả mong đợi: `docs_updated` = 1. Kiểm tra payload thấy `version` = 2, vector cũ đã bị thay bằng vector mới.*
+
+4. **(Tuỳ chọn) Xem `version`/`content_hash` trong Qdrant của riêng file này:**
+   ```bash
+   curl -s -X POST http://localhost:6333/collections/documents/points/scroll \
+     -H 'Content-Type: application/json' \
+     -d '{"limit":1,"with_payload":true,"with_vector":false,
+          "filter":{"must":[{"key":"source_file","match":{"value":"demo_incremental.txt"}}]}}' \
+     | python3 -m json.tool
+   ```
+
+### Bước 8: Chạy thử không rủi ro (Dry-run Mode — Sprint 2, task 2.6)
+
+> **🎯 Đang demo tính năng:** `dry_run=true` chạy **đủ** pipeline (đọc → chunk → embed thật) để **ước tính** số liệu, nhưng **KHÔNG** ghi vào Qdrant — dùng để xem trước "nếu ingest thì sẽ tạo/xoá bao nhiêu vector" mà không gây tác dụng phụ.
+
+1. **Đếm số vector TRƯỚC khi dry-run:**
+   ```bash
+   curl -s -X POST http://localhost:6333/collections/documents/points/count \
+     -H 'Content-Type: application/json' -d '{"exact":true}'
+   ```
+   *(Ghi nhớ con số `count`.)*
+
+2. **Gọi dry-run:**
+   ```bash
+   curl -s -X POST 'http://localhost:8000/ingest/run?dry_run=true' | python3 -m json.tool
+   ```
+   *Kết quả mong đợi: JSON đủ **7 trường** — `estimated_chunks`, `files_new`, `files_skipped_duplicate`, `files_to_update`, `vectors_to_create`, `vectors_to_delete`, `dry_run: true`.*
+
+3. **Đếm lại số vector SAU khi dry-run → phải KHÔNG đổi:**
+   ```bash
+   curl -s -X POST http://localhost:6333/collections/documents/points/count \
+     -H 'Content-Type: application/json' -d '{"exact":true}'
+   ```
+   *Kết quả mong đợi: `count` **y hệt** bước 1 → chứng minh dry-run không có side-effect.*
+
+### Bước 9: Quản lý & lọc danh sách Job (Jobs API — Sprint 2, task 2.3.2)
+
+> **🎯 Đang demo tính năng:** API liệt kê tác vụ có **phân trang** (`limit`/`offset`) và **lọc theo trạng thái** (`status`).
+
+1. **Liệt kê job gần nhất (phân trang):**
+   ```bash
+   curl -s 'http://localhost:8000/jobs?limit=5&offset=0' | python3 -m json.tool
+   ```
+   *Kết quả mong đợi: JSON gồm `total_count`, `items[]`, `limit`, `offset`.*
+
+2. **Lọc theo trạng thái:**
+   ```bash
+   curl -s 'http://localhost:8000/jobs?status=succeeded&limit=5' | python3 -m json.tool
+   curl -s 'http://localhost:8000/jobs?status=failed' | python3 -m json.tool
+   ```
+   *Kết quả mong đợi: chỉ trả các job đúng `status` yêu cầu.*
+
+### Bước 10: Giám sát Worker theo thời gian thực (Flower Dashboard — Sprint 2, task 2.7b)
+
+> **🎯 Đang demo tính năng:** Bảng điều khiển **Flower** hiển thị số worker đang hoạt động, hàng đợi task, lịch sử task (succeeded/failed/retried) và **traceback** khi task lỗi.
+
+1. **Đảm bảo service Flower đang chạy:**
+   ```bash
+   docker compose up -d flower
+   docker compose ps flower        # trạng thái phải là Up
+   ```
+
+2. **Mở dashboard trên trình duyệt:**
+   ```
+   http://localhost:5555
+   ```
+   *Đăng nhập bằng tài khoản mặc định (biến `FLOWER_BASIC_AUTH`): **admin / admin123**.*
+
+3. **Quan sát:** số worker active, task queue, tab **Tasks** xem lịch sử. Bấm vào một task **failed** (ví dụ job đã ép lỗi ở Bước 5) → xem **traceback đầy đủ**.
+
 ---
 
 ## 4. Hướng Dẫn Kiểm Thử Tự Động (Unit Testing)
@@ -157,9 +282,10 @@ Toàn bộ logic từ Parser, OCR, Job Store, Lock đều được test độc l
 ## 5. Limitations & Next Steps (Hạn chế & Bước tiếp theo)
 
 ### Hạn chế hiện tại (Limitations)
-* **Chưa hỗ trợ Hỏi đáp & Tìm kiếm (RAG/Retrieval):** Hệ thống phiên bản v0.1 mới chỉ tập trung hoàn thành Pipeline nạp tài liệu (Ingestion). Toàn bộ dữ liệu tài liệu đã được chuyển đổi thành vector và lưu trữ trong Qdrant DB, nhưng **chưa thể hỏi đáp trực tiếp** do các API `/search` và `/rag/ask` chưa được xây dựng ở phase này.
+* **Đã có Tìm kiếm (Search), CHƯA có Hỏi đáp (RAG):** API `/search` (dense retrieval — tìm chunk gần nghĩa từ Qdrant, trả kèm citation) **đã hoàn thành** (xem Bước 6). Tuy nhiên **chưa có `/rag/ask`** — hệ thống mới trả về các đoạn liên quan chứ **chưa dùng LLM sinh câu trả lời** hoàn chỉnh từ ngữ cảnh.
+* **`/search` chưa chặn cứng `top_k` tối đa:** hiện chưa giới hạn `top_k ≤ 20` (query rỗng trả HTTP 422 do validation, thay vì 400); kho rỗng trả `[]` nhưng chưa kèm message gợi ý "hãy ingest".
 
 ### Bước tiếp theo (Next Steps)
-1. **Sprint 3 (Retrieval & RAG):** Xây dựng các API `/search` (tìm kiếm ngữ nghĩa tương đồng từ Qdrant) và `/rag/ask` (kết hợp prompt ngữ cảnh đưa cho Ollama để trả lời câu hỏi).
+1. **Sprint tiếp theo (RAG):** Xây dựng `/rag/ask` — ghép các chunk mà `/search` tìm được thành ngữ cảnh, đưa cho Ollama sinh câu trả lời kèm trích dẫn. Bổ sung cap `top_k ≤ 20` cho `/search`.
 2. **Bảo mật:** Bổ sung API Key cho các endpoint nhạy cảm để tránh truy cập trái phép.
 3. **Giao diện (UI):** Tích hợp giao diện Chat trực quan (như Open WebUI) để người dùng cuối dễ dàng tải file và trò chuyện thay vì dùng lệnh Terminal.

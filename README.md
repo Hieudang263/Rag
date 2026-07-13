@@ -249,7 +249,7 @@ curl http://localhost:8000/ready
 curl -X POST http://localhost:8000/ingest/run
 ```
 
-> 📘 **Test Chuyên Sâu:** Bộ test đầy đủ (unit test pytest, test OCR thực tế với ảnh/PDF scan, test cơ chế phân tán Folder Lock + Redis AOF) được trình bày chi tiết trong file **[docs/testing.md](docs/testing.md)**.
+> 📘 **Test Chuyên Sâu:** Cách chạy & kiểm thử từng module (unit test pytest, test OCR, smoke test API) được trình bày chi tiết trong file **[docs/how_to_run.md](docs/how_to_run.md)**. Phần lý thuyết các module ở **[docs/theory.md](docs/theory.md)**.
 
 ---
 
@@ -259,8 +259,12 @@ curl -X POST http://localhost:8000/ingest/run
 .
 ├── data/inbox/          # Thả file TXT/MD/PDF/DOCX vào đây để ingest
 ├── docs/
-│   ├── testing.md       # Bộ test đầy đủ: unit test, OCR, cơ chế phân tán
-│   └── parsing_changes.md
+│   ├── theory.md              # Tổng hợp lý thuyết các module
+│   ├── how_to_run.md          # Cách setup + chạy/test từng module
+│   ├── parsing_ocr_theory.md  # Cơ chế parsing & OCR (chuyên sâu)
+│   ├── async_jobs_celery_theory.md  # Celery/Redis async (chuyên sâu)
+│   ├── demo_guide.md          # Kịch bản demo
+│   └── parsing_changes.md     # Changelog phần parser
 ├── scripts/
 │   ├── bootstrap.sh     # Kiểm tra môi trường trước khi chạy
 │   ├── test_health.sh   # Test /health và /ready
