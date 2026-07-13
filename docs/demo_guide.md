@@ -142,6 +142,67 @@ Hệ thống cho phép phục hồi (retry) một Job bị thất bại (ví d�
    ```
    *Hệ thống sẽ trả về thông báo thành công kèm một ID tác vụ mới có tiền tố `retry-...`. Hãy dùng ID mới này để kiểm tra (bước 3), trạng thái sẽ là `"succeeded"`.*
 
+### Bước 6: Giám sát trạng thái & Kiểm thử nâng cao qua Flower (Celery Monitoring - Sprint 3)
+
+Hệ thống tích hợp bảng điều khiển Flower (`http://localhost:5555`) để giám sát các worker chạy ngầm. Dưới đây là quy trình kiểm thử nâng cao theo thứ tự logic để PO kiểm chứng tính toàn vẹn và cơ chế xử lý lỗi của hệ thống:
+
+#### A. Trường hợp nạp thành công & Khử trùng lặp (Normal Case & Deduplication)
+*Chứng minh hệ thống chạy thành công khi mọi thứ hoạt động bình thường, và khả năng tự động bỏ qua các file trùng lặp để tiết kiệm tài nguyên.*
+
+1. **Nạp lần 1 (Nạp thành công):** Đảm bảo cả Qdrant và Ollama đang bật. Bấm nạp tài liệu:
+   ```bash
+   curl -X POST http://localhost:8000/ingest/run
+   ```
+   *Kết quả trên API:* Trạng thái `"status": "succeeded"`, `"docs_processed": 6`.
+   *Kết quả trên Flower:* Tất cả task cha và con hiện màu **XANH (SUCCESS)**.
+2. **Nạp lần 2 (Khử trùng lặp):** Không thay đổi file, không xóa DB, tiếp tục bấm nạp tài liệu lần nữa:
+   ```bash
+   curl -X POST http://localhost:8000/ingest/run
+   ```
+   *Kết quả trên API:* Trạng thái vẫn là `"status": "succeeded"`, nhưng `"docs_processed": 0` và `"docs_skipped": 6`.
+   *Ý nghĩa:* Hệ thống phát hiện nội dung file trùng khớp hoàn toàn nên tự động bỏ qua toàn bộ bước vector hóa, tiết kiệm 100% thời gian xử lý.
+
+#### B. Lỗi nghiệp vụ (Graceful Error - Flower hiện màu XANH / SUCCESS)
+*Được thiết kế cho các lỗi cục bộ khi xử lý nội dung (ví dụ: mất kết nối Ollama). Worker tự xử lý lỗi và báo cáo về API mà không làm sập luồng công việc.*
+
+1. **Thực hiện:**
+   - Xóa dữ liệu cũ trong Qdrant để bắt buộc hệ thống phải nạp lại (không bị skip):
+     ```bash
+     curl -X DELETE http://localhost:6333/collections/documents
+     ```
+   - Tắt Ollama để giả lập mất kết nối AI:
+     ```bash
+     docker compose stop ollama
+     ```
+   - Bấm nạp tài liệu:
+     ```bash
+     curl -X POST http://localhost:8000/ingest/run
+     ```
+2. **Quan sát trên Flower:**
+   - Các task con `ingest_file_subtask` vẫn báo màu **XANH (SUCCESS)** vì tiến trình Python không bị crash đột ngột.
+   - Click vào task con bất kỳ $\rightarrow$ Xem mục **Result**, bạn sẽ thấy thông tin lỗi được trả về duyên dáng: `{"status": "failed", "error": "Ollama embedding failed..."}`.
+3. **Quan sát trên API:** API `GET /jobs/<job_id>` báo màu đỏ (FAILED) đúng thực tế do không nạp được vector.
+
+#### C. Lỗi hệ thống nghiêm trọng (System Crash - Flower hiện màu ĐỎ / FAILURE)
+*Áp dụng khi gặp sự cố nghiêm trọng về hạ tầng (ví dụ: Database Qdrant bị sập). Task cha (Master Task) sẽ ném lỗi thẳng ra ngoài để thông báo dừng toàn bộ hệ thống ngay lập tức.*
+
+1. **Thực hiện:**
+   - Bật lại Ollama để hệ thống không bị nhiễu lỗi AI:
+     ```bash
+     docker compose start ollama
+     ```
+   - Tắt Qdrant:
+     ```bash
+     docker compose stop qdrant
+     ```
+   - Bấm nạp tài liệu:
+     ```bash
+     curl -X POST http://localhost:8000/ingest/run
+     ```
+2. **Quan sát trên Flower:**
+   - Task cha `ingest_task` lập tức hiện màu **ĐỎ (FAILURE)**.
+   - Click vào task cha đó $\rightarrow$ Chọn tab **Traceback** để xem chi tiết vết lỗi hệ thống (Connection Error tới Qdrant).
+
 ---
 
 ## 4. Hướng Dẫn Kiểm Thử Tự Động (Unit Testing)
