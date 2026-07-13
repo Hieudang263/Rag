@@ -183,6 +183,20 @@ curl -s -G 'http://localhost:8000/search' --data-urlencode 'q=bất kỳ' | pyth
 # Mong đợi: []
 ```
 
+#### B. (Khuyên dùng) Giao diện terminal trực quan — Không dùng JSON thô
+
+Để in ra Tiếng Việt có dấu chuẩn xác và có thanh màu phần trăm độ liên quan trực quan (nhìn gọn giống Google, không bị rối mắt bởi các thẻ JSON thô của API), hãy sử dụng script:
+
+```bash
+# Cú pháp: bash scripts/test_search.sh "[câu hỏi]" [số kết quả top_k]
+bash scripts/test_search.sh "công ty làm về lĩnh vực gì" 3
+```
+
+**Cách hoạt động & Ý nghĩa đầu ra:**
+- **Thanh đo độ liên quan (████░░░░):** Quy đổi điểm tương đồng (Cosine Similarity Score) từ số thập phân sang phần trăm trực quan. Nếu `>= 70%` hiện màu xanh lá (`Rất liên quan`), `>= 45%` hiện màu vàng (`Liên quan`), và dưới đó hiện màu đỏ (`Ít liên quan`).
+- **Trích dẫn Tiếng Việt:** Chuyển đổi mã Unicode thô (`\uXXXX`) thành chữ Tiếng Việt có dấu chuẩn, tự động căn lề xuống dòng đẹp đẽ để Giám khảo dễ dàng đọc và đánh giá.
+
+
 ---
 
 ### Bước 6: Nạp thông minh — Chống trùng & Cập nhật (Incremental / Dedup — Sprint 2, task 2.5)
@@ -239,7 +253,15 @@ bash scripts/test_incremental_e2e.sh
 
 ### Bước 7: Phục hồi lỗi (Retry System — Sprint 6)
 
-> **🎯 Đang demo tính năng:** Khi job thất bại (ví dụ mất kết nối AI), API cho phép tạo lại job retry an toàn mà không cần nạp lại từ đầu.
+> **🎯 Đang demo tính năng:** Khi job thất bại (ví dụ mất kết nối AI), API cho phép tạo lại job retry an toàn mà không cần nạp lại từ đầu. Lịch sử job cũ vẫn được bảo toàn (Immutable Logs).
+
+**👉 Cách nhanh nhất — Script tự động (khuyên dùng):**
+```bash
+bash scripts/test_retry.sh
+```
+*Script sẽ tự động: tắt Ollama → ingest → chờ FAILED → bật lại Ollama → gọi retry → chờ SUCCEEDED → xác minh lịch sử. In đầy đủ lệnh curl, raw JSON response, kỳ vọng vs thực tế và giải thích từng bước. Ollama được đảm bảo bật lại khi script kết thúc (kể cả khi bị Ctrl+C).*
+
+**Cách thủ công (để quan sát từng bước):**
 
 **7.1 — Làm sập Ollama để giả lập lỗi kết nối:**
 ```bash
@@ -279,7 +301,17 @@ curl -s http://localhost:8000/jobs/<new_job_id> | python3 -m json.tool
 # Mong đợi: "status": "succeeded", docs_processed = số file trong inbox
 ```
 
+**7.7 — Xác minh Immutable Logs (cả 2 job vẫn tồn tại):**
+```bash
+curl -s 'http://localhost:8000/jobs?status=failed' | python3 -m json.tool
+# Job cũ vẫn ở status "failed" — không bị xóa hay ghi đè khi retry
+
+curl -s 'http://localhost:8000/jobs?status=succeeded' | python3 -m json.tool
+# Job retry mới với prefix "retry-" hiện status "succeeded"
+```
+
 ---
+
 
 ### Bước 8: Quản lý & Lọc danh sách Job (Jobs API — Sprint 2, task 2.3.2)
 
@@ -442,6 +474,11 @@ Toàn bộ logic từ Parser, OCR, Job Store, Lock đều được test độc l
 * **`/search` chưa chặn cứng `top_k` tối đa:** hiện chưa giới hạn `top_k ≤ 20` (query rỗng trả HTTP 422 do validation, thay vì 400); kho rỗng trả `[]` nhưng chưa kèm message gợi ý "hãy ingest".
 
 ### Bước tiếp theo (Next Steps)
-1. **Sprint tiếp theo (RAG):** Xây dựng `/rag/ask` — ghép các chunk mà `/search` tìm được thành ngữ cảnh, đưa cho Ollama sinh câu trả lời kèm trích dẫn. Bổ sung cap `top_k ≤ 20` cho `/search`.
-2. **Bảo mật:** Bổ sung API Key cho các endpoint nhạy cảm để tránh truy cập trái phép.
-3. **Giao diện (UI):** Tích hợp giao diện Chat trực quan (như Open WebUI) để người dùng cuối dễ dàng tải file và trò chuyện thay vì dùng lệnh Terminal.
+1. **Sprint tiếp theo (RAG & Rerank):**
+   * Xây dựng `/rag/ask` — ghép các chunk mà `/search` tìm được thành ngữ cảnh, đưa cho Ollama sinh câu trả lời kèm trích dẫn.
+   * **Cài đặt Celery Rerank Task:** Thêm một task chạy ngầm chuyên biệt sử dụng mô hình Cross-Encoder (như `BGE-Reranker`) để xếp hạng lại mức độ liên quan của các chunks tìm thấy từ Qdrant DB, đảm bảo đưa những đoạn ngữ cảnh chuẩn xác nhất cho AI trả lời.
+2. **Nâng cấp Tìm kiếm Lai (Hybrid Search):**
+   * Cấu hình thêm mô hình Sparse Vector (BM25/Sparse Embeddings) trong Qdrant để kết hợp ưu điểm của cả **tìm kiếm từ khóa chính xác** và **tìm kiếm ngữ nghĩa vector**.
+   * Sử dụng thuật toán RRF (Reciprocal Rank Fusion) để ghép điểm số của hai phương pháp trước khi đưa vào bước Rerank.
+3. **Bảo mật:** Bổ sung API Key cho các endpoint nhạy cảm để tránh truy cập trái phép.
+4. **Giao diện (UI):** Tích hợp giao diện Chat trực quan (như Open WebUI hoặc Custom SPA) để người dùng cuối dễ dàng tải file và trò chuyện thay vì dùng lệnh Terminal.
