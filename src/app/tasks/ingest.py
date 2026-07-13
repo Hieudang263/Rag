@@ -23,6 +23,27 @@ def ingest_file_subtask(self, file_dict: dict, job_id: str):
     content = file_dict["content"]
 
     try:
+        import hashlib
+
+        file_hash = hashlib.sha256(content.encode("utf-8")).hexdigest()
+
+        # Check existing
+        existing_payload = worker_qdrant_client.search_by_source(source)
+        status_to_return = "ok"
+
+        logger.info(f"existing_payload for {source}: {existing_payload}")
+
+        if existing_payload:
+            existing_hash = existing_payload.get("file_hash")
+            logger.info(f"existing_hash: {existing_hash}, file_hash: {file_hash}")
+            if existing_hash == file_hash:
+                return {"file": source, "status": "skipped", "reason": "hash_matched"}
+            else:
+                # Need to update: delete old vectors first
+                logger.info(f"Hash changed for {source}, deleting old points...")
+                worker_qdrant_client.delete_by_source(source)
+                status_to_return = "updated"
+
         chunker = Chunker(
             chunk_size=settings.chunk_size,
             chunk_overlap=settings.chunk_overlap,
@@ -47,6 +68,7 @@ def ingest_file_subtask(self, file_dict: dict, job_id: str):
                         "text": chunk.text,
                         "char_start": chunk.char_start,
                         "char_end": chunk.char_end,
+                        "file_hash": file_hash,
                     },
                 )
             )
@@ -63,7 +85,7 @@ def ingest_file_subtask(self, file_dict: dict, job_id: str):
                 source,
             )
 
-        return {"file": source, "status": "ok", "chunks": len(points)}
+        return {"file": source, "status": status_to_return, "chunks": len(points)}
 
     except Exception as exc:
         logger.error(f"Error processing {source}: {exc}")
@@ -157,6 +179,7 @@ def finalize_ingest_job(results: list, job_id: str):
     processed = 0
     failed = 0
     skipped = 0
+    updated = 0
     error_details = []
 
     for r in deduped_results.values():
@@ -168,6 +191,8 @@ def finalize_ingest_job(results: list, job_id: str):
             error_details.append({"file": r.get("file"), "error": r.get("error")})
         elif status == "skipped":
             skipped += 1
+        elif status == "updated":
+            updated += 1
 
     final_status = "succeeded" if failed == 0 else "failed"
 
@@ -182,6 +207,7 @@ def finalize_ingest_job(results: list, job_id: str):
         docs_processed=processed,
         docs_failed=failed,
         docs_skipped=skipped,
+        docs_updated=updated,
         error_message=error_message,
     )
 
@@ -192,4 +218,6 @@ def finalize_ingest_job(results: list, job_id: str):
         "status": final_status,
         "processed": processed,
         "failed": failed,
+        "skipped": skipped,
+        "updated": updated,
     }

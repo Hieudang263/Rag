@@ -123,7 +123,12 @@ def test_finalize_job(job_store):
 
     # Finalize with metrics
     job_store.finalize_job(
-        job_id, status="succeeded", docs_processed=5, docs_failed=1, docs_skipped=2
+        job_id,
+        status="succeeded",
+        docs_processed=5,
+        docs_failed=1,
+        docs_skipped=2,
+        docs_updated=3,
     )
 
     job = job_store.get_job(job_id)
@@ -131,6 +136,7 @@ def test_finalize_job(job_store):
     assert job["docs_processed"] == 5
     assert job["docs_failed"] == 1
     assert job["docs_skipped"] == 2
+    assert job["docs_updated"] == 3
 
 
 def test_folder_lock(job_store):
