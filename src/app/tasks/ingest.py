@@ -34,10 +34,21 @@ def ingest_file_subtask(self, file_dict: dict, job_id: str):
             chunk_strategy=settings.chunk_strategy,
             dry_run=False,
         )
+
+        # Map action -> status để finalizer phân biệt file mới ("ok") với file
+        # được cập nhật lại do đổi nội dung ("updated") và file bỏ qua ("skipped").
+        action = result["action"]
+        if action == "updated":
+            status = "updated"
+        elif action == "created":
+            status = "ok"
+        else:  # skipped_duplicate / skipped_empty
+            status = "skipped"
+
         return {
             "file": source,
-            "status": result["status"],
-            "action": result["action"],
+            "status": status,
+            "action": action,
             "chunks": result["chunks_count"],
         }
 
@@ -69,7 +80,12 @@ def ingest_task(self, job_id: str, folder_path: str):
         if not files:
             # Finish immediately
             job_store.finalize_job(
-                job_id, "succeeded", docs_processed=0, docs_failed=0, docs_skipped=0
+                job_id,
+                "succeeded",
+                docs_processed=0,
+                docs_failed=0,
+                docs_skipped=0,
+                docs_updated=0,
             )
             job_store.release_folder_lock(settings.ingest_folder, job_id)
             return {"job_id": job_id, "files_found": 0, "status": "empty_success"}
@@ -125,6 +141,7 @@ def finalize_ingest_job(results: list, job_id: str):
             docs_processed=0,
             docs_failed=missing_count,
             docs_skipped=0,
+            docs_updated=0,
             error_message=error_message,
         )
         job_store.release_folder_lock(settings.ingest_folder, job_id)
@@ -137,6 +154,7 @@ def finalize_ingest_job(results: list, job_id: str):
     processed = 0
     failed = 0
     skipped = 0
+    updated = 0
     error_details = []
 
     for r in deduped_results.values():
@@ -148,6 +166,8 @@ def finalize_ingest_job(results: list, job_id: str):
             error_details.append({"file": r.get("file"), "error": r.get("error")})
         elif status == "skipped":
             skipped += 1
+        elif status == "updated":
+            updated += 1
 
     final_status = "succeeded" if failed == 0 else "failed"
 
@@ -162,6 +182,7 @@ def finalize_ingest_job(results: list, job_id: str):
         docs_processed=processed,
         docs_failed=failed,
         docs_skipped=skipped,
+        docs_updated=updated,
         error_message=error_message,
     )
 
@@ -172,4 +193,6 @@ def finalize_ingest_job(results: list, job_id: str):
         "status": final_status,
         "processed": processed,
         "failed": failed,
+        "skipped": skipped,
+        "updated": updated,
     }

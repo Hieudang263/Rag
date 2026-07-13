@@ -29,8 +29,8 @@ logger = logging.getLogger(__name__)
 
 TEXT_EXTENSIONS = {".txt", ".md"}
 IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".tiff", ".bmp"}
-# PDF/DOCX + ảnh (OCR): đều trích text qua parser_service → parse_file.
-PARSED_EXTENSIONS = {".pdf", ".docx"} | IMAGE_EXTENSIONS
+# PDF/DOCX/CSV + ảnh (OCR): đều trích text qua parser_service → parse_file.
+PARSED_EXTENSIONS = {".pdf", ".docx", ".csv"} | IMAGE_EXTENSIONS
 SUPPORTED_EXTENSIONS = TEXT_EXTENSIONS | PARSED_EXTENSIONS
 
 

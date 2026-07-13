@@ -72,7 +72,7 @@ def test_delete_by_source_calls_delete_endpoint(mock_urlopen, client):
     client.delete_by_source("doc.txt")
 
     request_obj = mock_urlopen.call_args[0][0]
-    assert request_obj.full_url.endswith("/points/delete")
+    assert "/points/delete" in request_obj.full_url
     body = json.loads(request_obj.data.decode())
     assert body["filter"]["must"][0]["key"] == "source_file"
     assert body["filter"]["must"][0]["match"]["value"] == "doc.txt"

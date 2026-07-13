@@ -31,7 +31,7 @@ from app.core.config import settings
 logger = logging.getLogger(__name__)
 
 IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".tiff", ".bmp"}
-SUPPORTED_EXTENSIONS = {".pdf", ".docx"} | IMAGE_EXTENSIONS
+SUPPORTED_EXTENSIONS = {".pdf", ".docx", ".csv"} | IMAGE_EXTENSIONS
 
 
 class ParserError(Exception):
@@ -142,6 +142,36 @@ def parse_docx(path: str | Path) -> list[str]:
     return blocks
 
 
+def parse_csv(path: str | Path) -> list[str]:
+    """
+    Trích text từ CSV bằng csv.reader.
+
+    Returns
+    -------
+    list[str]: Mỗi phần tử là một dòng trong CSV (các cột ngăn cách bởi dấu phẩy).
+    """
+    import csv
+
+    path = Path(path)
+    blocks: list[str] = []
+    try:
+        with open(path, mode="r", encoding="utf-8-sig") as f:
+            reader = csv.reader(f)
+            for row in reader:
+                # Bỏ qua dòng rỗng hoặc chỉ có khoảng trắng
+                non_empty = [cell.strip() for cell in row if cell.strip()]
+                if non_empty:
+                    blocks.append(", ".join(non_empty))
+    except Exception as exc:
+        logger.warning("Không đọc được CSV '%s': %s → skip", path.name, exc)
+        raise ParserError(f"Không đọc được CSV '{path.name}': {exc}") from exc
+
+    if not blocks:
+        logger.warning("'%s' không chứa text → trả []", path.name)
+        return []
+    return blocks
+
+
 def parse_file(path: str | Path) -> list[str]:
     """
     Chọn parser theo đuôi file và trả về ``list[str]``.
@@ -157,8 +187,10 @@ def parse_file(path: str | Path) -> list[str]:
         return parse_pdf(path)
     if suffix == ".docx":
         return parse_docx(path)
+    if suffix == ".csv":
+        return parse_csv(path)
     if suffix in IMAGE_EXTENSIONS:
         return parse_image(path)
     raise UnsupportedFormatError(
-        f"Định dạng '{suffix}' không được hỗ trợ (chỉ .pdf, .docx, ảnh)."
+        f"Định dạng '{suffix}' không được hỗ trợ (chỉ .pdf, .docx, .csv, ảnh)."
     )

@@ -76,7 +76,8 @@ class QdrantClient:
 
     def upsert(self, points: list[QdrantPoint]) -> None:
         """Upsert điểm vector vào collection, tự động chia batch nhỏ để tránh lỗi
-        Broken pipe khi 1 file sinh ra quá nhiều chunk."""
+        Broken pipe khi 1 file sinh ra quá nhiều chunk. Dùng ``wait=true`` để đảm
+        bảo Qdrant commit xong trước khi trả về (quan trọng cho incremental)."""
         if not points:
             return
         try:
@@ -88,7 +89,11 @@ class QdrantClient:
                         for p in batch
                     ]
                 }
-                self._request("PUT", f"/collections/{self.collection}/points", payload)
+                self._request(
+                    "PUT",
+                    f"/collections/{self.collection}/points?wait=true",
+                    payload,
+                )
         except (HTTPError, URLError) as exc:
             raise RuntimeError(f"Qdrant upsert failed: {exc}") from exc
 
@@ -99,7 +104,9 @@ class QdrantClient:
         được index (hoặc collection chưa tồn tại).
         """
         body = {
-            "filter": {"must": [{"key": "source_file", "match": {"value": source_file}}]},
+            "filter": {
+                "must": [{"key": "source_file", "match": {"value": source_file}}]
+            },
             "limit": 1,
             "with_payload": True,
             "with_vector": False,
@@ -122,7 +129,9 @@ class QdrantClient:
         """Đếm số điểm vector hiện có của ``source_file`` (dùng để ước tính
         ``vectors_to_delete`` khi file bị thay đổi nội dung)."""
         body = {
-            "filter": {"must": [{"key": "source_file", "match": {"value": source_file}}]},
+            "filter": {
+                "must": [{"key": "source_file", "match": {"value": source_file}}]
+            },
             "exact": True,
         }
         try:
@@ -140,13 +149,18 @@ class QdrantClient:
 
     def delete_by_source(self, source_file: str) -> None:
         """Xoá toàn bộ điểm vector của ``source_file`` (dùng trước khi re-index
-        một file đã thay đổi nội dung, tránh vector cũ mồ côi)."""
+        một file đã thay đổi nội dung, tránh vector cũ mồ côi). Dùng ``wait=true``
+        để đảm bảo Qdrant xoá xong trước khi upsert bản mới."""
         body = {
-            "filter": {"must": [{"key": "source_file", "match": {"value": source_file}}]}
+            "filter": {
+                "must": [{"key": "source_file", "match": {"value": source_file}}]
+            }
         }
         try:
             self._request(
-                "POST", f"/collections/{self.collection}/points/delete", body
+                "POST",
+                f"/collections/{self.collection}/points/delete?wait=true",
+                body,
             )
         except HTTPError as exc:
             if exc.code == 404:
