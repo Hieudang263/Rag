@@ -2,11 +2,10 @@ import logging
 
 from celery import chord
 
-from app.clients.qdrant_client import QdrantPoint, make_point_id
 from app.core.celery_app import celery_app
 from app.core.config import settings
 from app.core.job_store import job_store
-from app.services.chunking_service import Chunker
+from app.services.ingest_pipeline import process_document_file
 from app.services.reader_service import FolderReader
 
 logger = logging.getLogger(__name__)
@@ -21,49 +20,37 @@ def ingest_file_subtask(self, file_dict: dict, job_id: str):
 
     source = file_dict["source"]
     content = file_dict["content"]
+    identity = file_dict["identity"]
 
     try:
-        chunker = Chunker(
+        result = process_document_file(
+            source=source,
+            content=content,
+            identity=identity,
+            embedder=worker_embedder,
+            qdrant_client=worker_qdrant_client,
             chunk_size=settings.chunk_size,
             chunk_overlap=settings.chunk_overlap,
-            strategy=settings.chunk_strategy,
+            chunk_strategy=settings.chunk_strategy,
+            dry_run=False,
         )
-        split_result = chunker.split(content, source=source)
 
-        # Nếu file rỗng (không chia được chunk nào)
-        if not split_result.chunks:
-            return {"file": source, "status": "skipped", "reason": "empty content"}
+        # Map action -> status để finalizer phân biệt file mới ("ok") với file
+        # được cập nhật lại do đổi nội dung ("updated") và file bỏ qua ("skipped").
+        action = result["action"]
+        if action == "updated":
+            status = "updated"
+        elif action == "created":
+            status = "ok"
+        else:  # skipped_duplicate / skipped_empty
+            status = "skipped"
 
-        points = []
-        for chunk in split_result.chunks:
-            vector = worker_embedder.embed(chunk.text)
-            points.append(
-                QdrantPoint(
-                    id=make_point_id(source, chunk.index),
-                    vector=vector,
-                    payload={
-                        "source": source,
-                        "chunk_index": chunk.index,
-                        "text": chunk.text,
-                        "char_start": chunk.char_start,
-                        "char_end": chunk.char_end,
-                    },
-                )
-            )
-
-        # Upsert theo batch nhỏ 50 chunk để tránh lỗi Broken pipe với file lớn
-        BATCH_SIZE = 50
-        for i in range(0, len(points), BATCH_SIZE):
-            batch = points[i : i + BATCH_SIZE]
-            worker_qdrant_client.upsert(batch)
-            logger.info(
-                "Upserted batch %d (%d chunks) for %s",
-                i // BATCH_SIZE + 1,
-                len(batch),
-                source,
-            )
-
-        return {"file": source, "status": "ok", "chunks": len(points)}
+        return {
+            "file": source,
+            "status": status,
+            "action": action,
+            "chunks": result["chunks_count"],
+        }
 
     except Exception as exc:
         logger.error(f"Error processing {source}: {exc}")
@@ -93,14 +80,23 @@ def ingest_task(self, job_id: str, folder_path: str):
         if not files:
             # Finish immediately
             job_store.finalize_job(
-                job_id, "succeeded", docs_processed=0, docs_failed=0, docs_skipped=0
+                job_id,
+                "succeeded",
+                docs_processed=0,
+                docs_failed=0,
+                docs_skipped=0,
+                docs_updated=0,
             )
             job_store.release_folder_lock(settings.ingest_folder, job_id)
             return {"job_id": job_id, "files_found": 0, "status": "empty_success"}
 
         subtasks = []
         for doc_file in files:
-            file_dict = {"source": doc_file.source, "content": doc_file.content}
+            file_dict = {
+                "source": doc_file.source,
+                "content": doc_file.content,
+                "identity": doc_file.identity,
+            }
             subtasks.append(ingest_file_subtask.s(file_dict, job_id))
 
         # chord pass list of results into the first arg of finalize_ingest_job
@@ -145,6 +141,7 @@ def finalize_ingest_job(results: list, job_id: str):
             docs_processed=0,
             docs_failed=missing_count,
             docs_skipped=0,
+            docs_updated=0,
             error_message=error_message,
         )
         job_store.release_folder_lock(settings.ingest_folder, job_id)
@@ -157,6 +154,7 @@ def finalize_ingest_job(results: list, job_id: str):
     processed = 0
     failed = 0
     skipped = 0
+    updated = 0
     error_details = []
 
     for r in deduped_results.values():
@@ -168,6 +166,8 @@ def finalize_ingest_job(results: list, job_id: str):
             error_details.append({"file": r.get("file"), "error": r.get("error")})
         elif status == "skipped":
             skipped += 1
+        elif status == "updated":
+            updated += 1
 
     final_status = "succeeded" if failed == 0 else "failed"
 
@@ -182,6 +182,7 @@ def finalize_ingest_job(results: list, job_id: str):
         docs_processed=processed,
         docs_failed=failed,
         docs_skipped=skipped,
+        docs_updated=updated,
         error_message=error_message,
     )
 
@@ -192,4 +193,6 @@ def finalize_ingest_job(results: list, job_id: str):
         "status": final_status,
         "processed": processed,
         "failed": failed,
+        "skipped": skipped,
+        "updated": updated,
     }

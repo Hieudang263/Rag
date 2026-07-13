@@ -1,75 +1,34 @@
-from fastapi import APIRouter, Query, HTTPException
-from pydantic import BaseModel
-from typing import List, Dict, Any, Optional
+"""
+Search Router – tìm kiếm dense retrieval trên các chunk đã index.
+"""
 
-from app.clients.qdrant_client import QdrantClient
-from app.services.embedding_service import OllamaEmbedder
+from __future__ import annotations
 
-router = APIRouter()
+from fastapi import APIRouter, Query, status
 
-MAX_TOP_K = 20
+from app.controllers.search_controller import search_documents
+from app.core.config import settings
+from app.schemas.search import SearchResultItem
 
-
-class SearchResultItem(BaseModel):
-    id: str | int
-    score: float
-    payload: Dict[str, Any]
+router = APIRouter(tags=["search"])
 
 
-class SearchResponse(BaseModel):
-    results: List[SearchResultItem]
-    message: Optional[str] = None
-
-
-@router.get("/search", response_model=SearchResponse)
-async def search_documents(
-    q: str = Query(..., description="Query string cần tìm kiếm ngữ nghĩa"),
-    top_k: int = Query(5, description="Số lượng kết quả tối đa muốn trả về"),
-):
-    if not q.strip():
-        raise HTTPException(status_code=400, detail="Query string cannot be empty")
-
-    if top_k > MAX_TOP_K:
-        raise HTTPException(
-            status_code=400,
-            detail=f"top_k must not exceed {MAX_TOP_K} (received {top_k})",
-        )
-
-    try:
-        # 1. Embed query bằng CÙNG model đã dùng để embed tài liệu
-        embedder = OllamaEmbedder()
-        query_vector = embedder.embed(q)
-
-        # 2. Query Qdrant lấy top_k điểm gần nhất
-        qdrant = QdrantClient()
-        hits = qdrant.search(query_vector=query_vector, limit=top_k)
-
-        # 3. DB rỗng / không có kết quả nào phù hợp
-        if not hits:
-            return SearchResponse(
-                results=[],
-                message=(
-                    "Không tìm thấy kết quả nào. Database có thể đang rỗng — "
-                    "hãy nạp dữ liệu trước bằng POST /ingest/run."
-                ),
-            )
-
-        # 4. Đảm bảo sort giảm dần theo score
-        hits_sorted = sorted(hits, key=lambda h: h["score"], reverse=True)
-
-        return SearchResponse(
-            results=[
-                SearchResultItem(
-                    id=hit["id"],
-                    score=hit["score"],
-                    payload=hit.get("payload") or {},
-                )
-                for hit in hits_sorted
-            ],
-            message=None,
-        )
-
-    except RuntimeError as exc:
-        raise HTTPException(status_code=500, detail=str(exc)) from exc
-    except Exception as exc:
-        raise HTTPException(status_code=500, detail=f"Internal Server Error: {exc}") from exc
+@router.get(
+    "/search",
+    response_model=list[SearchResultItem],
+    status_code=status.HTTP_200_OK,
+    summary="Tìm kiếm chunk liên quan (dense retrieval)",
+    description=(
+        "Embed câu truy vấn qua Ollama, tìm top-k chunk gần nhất trong Qdrant. "
+        "Kết quả sắp xếp theo score giảm dần; trả về mảng rỗng nếu chưa có "
+        "dữ liệu nào được index."
+    ),
+)
+def search(
+    q: str = Query(..., min_length=1, description="Câu truy vấn cần tìm kiếm."),
+    top_k: int | None = Query(
+        default=None, gt=0, le=20, description="Số kết quả tối đa (mặc định TOP_K, tối đa 20)."
+    ),
+) -> list[SearchResultItem]:
+    effective_top_k = top_k if top_k is not None else settings.top_k
+    return search_documents(query=q, top_k=effective_top_k)

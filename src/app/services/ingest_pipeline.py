@@ -1,0 +1,108 @@
+"""
+Ingest Pipeline
+===============
+Hàm xử lý 1 file dùng chung cho cả job Celery thật (dry_run=False) lẫn preview
+đồng bộ (dry_run=True). Luồng luôn giống nhau — FileReader → dedup check →
+Chunker → Embedder → Upserter — chỉ khác ở bước cuối: khi ``dry_run=True``,
+Upserter (delete/upsert vào Qdrant) bị bỏ qua nên không có side effect nào lên
+Qdrant, còn Embedder vẫn chạy thật để estimate chính xác số chunk sẽ tạo ra.
+"""
+
+from __future__ import annotations
+
+from datetime import datetime, timezone
+from typing import Any
+
+from app.clients.qdrant_client import QdrantPoint, make_doc_id, make_point_id
+from app.services.chunking_service import Chunker
+
+
+def process_document_file(
+    source: str,
+    content: str,
+    identity: dict,
+    embedder: Any,
+    qdrant_client: Any,
+    chunk_size: int,
+    chunk_overlap: int,
+    chunk_strategy: str,
+    dry_run: bool = False,
+) -> dict:
+    """
+    Xử lý 1 file qua toàn bộ pipeline.
+
+    Returns
+    -------
+    dict với các khoá:
+        file (str), status ("ok"|"skipped"), action
+        ("created"|"updated"|"skipped_duplicate"|"skipped_empty"),
+        chunks_count (int), old_vector_count (int).
+    """
+    existing = qdrant_client.find_by_source(source)
+
+    if existing and existing.get("content_hash") == identity["content_hash"]:
+        return {
+            "file": source,
+            "status": "skipped",
+            "action": "skipped_duplicate",
+            "chunks_count": 0,
+            "old_vector_count": 0,
+        }
+
+    chunker = Chunker(
+        chunk_size=chunk_size, chunk_overlap=chunk_overlap, strategy=chunk_strategy
+    )
+    split_result = chunker.split(content, source=source)
+
+    if not split_result.chunks:
+        return {
+            "file": source,
+            "status": "skipped",
+            "action": "skipped_empty",
+            "chunks_count": 0,
+            "old_vector_count": 0,
+        }
+
+    action = "updated" if existing else "created"
+    old_vector_count = qdrant_client.count_by_source(source) if existing else 0
+    doc_id = existing.get("doc_id") if existing else make_doc_id(source)
+    version = int(existing.get("version", 0)) + 1 if existing else 1
+    ingest_date = datetime.now(timezone.utc).isoformat()
+
+    points: list[QdrantPoint] = []
+    for chunk in split_result.chunks:
+        point_id = make_point_id(source, chunk.index)
+        vector = embedder.embed(chunk.text)  # luôn embed thật, kể cả dry_run
+        points.append(
+            QdrantPoint(
+                id=point_id,
+                vector=vector,
+                payload={
+                    "source_file": source,
+                    "chunk_index": chunk.index,
+                    "chunk_id": point_id,
+                    "text": chunk.text,
+                    "char_start": chunk.char_start,
+                    "char_end": chunk.char_end,
+                    "content_hash": identity["content_hash"],
+                    "doc_id": doc_id,
+                    "file_size_bytes": identity["file_size_bytes"],
+                    "ingest_date": ingest_date,
+                    "version": version,
+                },
+            )
+        )
+
+    if not dry_run:
+        # Upserter: bước duy nhất bị bỏ qua khi dry_run=True.
+        if action == "updated" and old_vector_count:
+            qdrant_client.delete_by_source(source)
+        qdrant_client.upsert(points)
+
+    return {
+        "file": source,
+        "status": "ok",
+        "action": action,
+        "chunks_count": len(points),
+        "old_vector_count": old_vector_count,
+    }

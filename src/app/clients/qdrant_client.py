@@ -24,9 +24,17 @@ class QdrantPoint:
     payload: dict[str, Any] = field(default_factory=dict)
 
 
+_UPSERT_BATCH_SIZE = 50  # tránh Broken pipe khi 1 file sinh quá nhiều chunk
+
+
 def make_point_id(source: str, chunk_index: int) -> str:
     """Tạo UUID deterministic từ source + chunk_index để upsert có tính idempotent."""
     return str(uuid.uuid5(uuid.NAMESPACE_URL, f"{source}:{chunk_index}"))
+
+
+def make_doc_id(source: str) -> str:
+    """Tạo UUID deterministic ở cấp document, ổn định qua các lần re-index."""
+    return str(uuid.uuid5(uuid.NAMESPACE_URL, f"doc:{source}"))
 
 
 class QdrantClient:
@@ -67,15 +75,112 @@ class QdrantClient:
             raise RuntimeError(f"Qdrant unreachable: {exc.reason}") from exc
 
     def upsert(self, points: list[QdrantPoint]) -> None:
-        """Upsert một batch điểm vector vào collection."""
+        """Upsert điểm vector vào collection, tự động chia batch nhỏ để tránh lỗi
+        Broken pipe khi 1 file sinh ra quá nhiều chunk. Dùng ``wait=true`` để đảm
+        bảo Qdrant commit xong trước khi trả về (quan trọng cho incremental)."""
         if not points:
             return
-        payload = {
-            "points": [
-                {"id": p.id, "vector": p.vector, "payload": p.payload} for p in points
-            ]
-        }
         try:
-            self._request("PUT", f"/collections/{self.collection}/points", payload)
+            for i in range(0, len(points), _UPSERT_BATCH_SIZE):
+                batch = points[i : i + _UPSERT_BATCH_SIZE]
+                payload = {
+                    "points": [
+                        {"id": p.id, "vector": p.vector, "payload": p.payload}
+                        for p in batch
+                    ]
+                }
+                self._request(
+                    "PUT",
+                    f"/collections/{self.collection}/points?wait=true",
+                    payload,
+                )
         except (HTTPError, URLError) as exc:
             raise RuntimeError(f"Qdrant upsert failed: {exc}") from exc
+
+    def find_by_source(self, source_file: str) -> dict | None:
+        """
+        Trả về payload của 1 điểm đại diện cho ``source_file`` (dùng để so sánh
+        ``content_hash``/``version`` hiện có), hoặc ``None`` nếu file chưa từng
+        được index (hoặc collection chưa tồn tại).
+        """
+        body = {
+            "filter": {
+                "must": [{"key": "source_file", "match": {"value": source_file}}]
+            },
+            "limit": 1,
+            "with_payload": True,
+            "with_vector": False,
+        }
+        try:
+            resp = self._request(
+                "POST", f"/collections/{self.collection}/points/scroll", body
+            )
+        except HTTPError as exc:
+            if exc.code == 404:
+                return None
+            raise RuntimeError(f"Qdrant scroll failed: {exc}") from exc
+        except URLError as exc:
+            raise RuntimeError(f"Qdrant unreachable: {exc.reason}") from exc
+
+        points = resp.get("result", {}).get("points", [])
+        return points[0]["payload"] if points else None
+
+    def count_by_source(self, source_file: str) -> int:
+        """Đếm số điểm vector hiện có của ``source_file`` (dùng để ước tính
+        ``vectors_to_delete`` khi file bị thay đổi nội dung)."""
+        body = {
+            "filter": {
+                "must": [{"key": "source_file", "match": {"value": source_file}}]
+            },
+            "exact": True,
+        }
+        try:
+            resp = self._request(
+                "POST", f"/collections/{self.collection}/points/count", body
+            )
+        except HTTPError as exc:
+            if exc.code == 404:
+                return 0
+            raise RuntimeError(f"Qdrant count failed: {exc}") from exc
+        except URLError as exc:
+            raise RuntimeError(f"Qdrant unreachable: {exc.reason}") from exc
+
+        return resp.get("result", {}).get("count", 0)
+
+    def delete_by_source(self, source_file: str) -> None:
+        """Xoá toàn bộ điểm vector của ``source_file`` (dùng trước khi re-index
+        một file đã thay đổi nội dung, tránh vector cũ mồ côi). Dùng ``wait=true``
+        để đảm bảo Qdrant xoá xong trước khi upsert bản mới."""
+        body = {
+            "filter": {
+                "must": [{"key": "source_file", "match": {"value": source_file}}]
+            }
+        }
+        try:
+            self._request(
+                "POST",
+                f"/collections/{self.collection}/points/delete?wait=true",
+                body,
+            )
+        except HTTPError as exc:
+            if exc.code == 404:
+                return
+            raise RuntimeError(f"Qdrant delete failed: {exc}") from exc
+        except URLError as exc:
+            raise RuntimeError(f"Qdrant unreachable: {exc.reason}") from exc
+
+    def search(self, vector: list[float], top_k: int) -> list[dict]:
+        """Tìm kiếm top-k điểm gần nhất; trả về ``[]`` nếu collection chưa tồn tại."""
+        body = {"vector": vector, "limit": top_k, "with_payload": True}
+        try:
+            resp = self._request(
+                "POST", f"/collections/{self.collection}/points/search", body
+            )
+        except HTTPError as exc:
+            if exc.code == 404:
+                return []
+            raise RuntimeError(f"Qdrant search failed: {exc}") from exc
+        except URLError as exc:
+            raise RuntimeError(f"Qdrant unreachable: {exc.reason}") from exc
+
+        return resp.get("result", [])

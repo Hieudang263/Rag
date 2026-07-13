@@ -22,14 +22,15 @@ import unicodedata
 from dataclasses import dataclass
 from pathlib import Path
 
+from app.services.identity_service import compute_file_identity
 from app.services.parser_service import ParserError, parse_file
 
 logger = logging.getLogger(__name__)
 
 TEXT_EXTENSIONS = {".txt", ".md"}
 IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".tiff", ".bmp"}
-# PDF/DOCX + ảnh (OCR): đều trích text qua parser_service → parse_file.
-PARSED_EXTENSIONS = {".pdf", ".docx"} | IMAGE_EXTENSIONS
+# PDF/DOCX/CSV + ảnh (OCR): đều trích text qua parser_service → parse_file.
+PARSED_EXTENSIONS = {".pdf", ".docx", ".csv"} | IMAGE_EXTENSIONS
 SUPPORTED_EXTENSIONS = TEXT_EXTENSIONS | PARSED_EXTENSIONS
 
 
@@ -37,6 +38,7 @@ SUPPORTED_EXTENSIONS = TEXT_EXTENSIONS | PARSED_EXTENSIONS
 class DocumentFile:
     source: str  # đường dẫn tương đối so với folder gốc
     content: str  # plain text sẽ đưa vào chunk → embed
+    identity: dict  # content_hash, original_filename, file_size_bytes, last_modified
 
 
 class FolderReader:
@@ -58,11 +60,14 @@ class FolderReader:
             source = str(path.relative_to(self.folder))
             try:
                 content = self._read_content(path, source)
+                identity = compute_file_identity(path)
             except (ParserError, OSError, UnicodeDecodeError) as exc:
                 self.skipped.append({"source": source, "error": str(exc)})
                 continue
             if content:
-                docs.append(DocumentFile(source=source, content=content))
+                docs.append(
+                    DocumentFile(source=source, content=content, identity=identity)
+                )
         return docs
 
     def _read_content(self, path: Path, source: str) -> str:

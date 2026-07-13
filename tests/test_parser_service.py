@@ -100,3 +100,16 @@ def test_parse_file_unsupported_extension(tmp_path: Path):
 
     with pytest.raises(UnsupportedFormatError):
         parse_file(bad)
+
+
+def test_parse_csv_extracts_rows(tmp_path: Path):
+    """CSV trả list[str] từng dòng, bỏ qua dòng rỗng."""
+    csv_file = tmp_path / "test.csv"
+    csv_file.write_text("Name,Age,Role\nJohn,30,Developer\n\nJane,25,Designer\n", encoding="utf-8")
+
+    blocks = parse_file(csv_file)
+    assert blocks == [
+        "Name, Age, Role",
+        "John, 30, Developer",
+        "Jane, 25, Designer"
+    ]

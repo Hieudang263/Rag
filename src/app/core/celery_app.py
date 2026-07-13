@@ -23,6 +23,8 @@ celery_app.conf.update(
     worker_prefetch_multiplier=1,
     task_acks_late=True,
     broker_transport_options={"visibility_timeout": 3600},
+    worker_send_task_events=True,
+    task_send_sent_event=True,
 )
 
 # Global variables for singletons per worker process

@@ -8,7 +8,11 @@ import uuid
 
 from fastapi import APIRouter, HTTPException, Query, status
 
-from app.controllers.ingest_controller import chunk_text, preview_ingestion
+from app.controllers.ingest_controller import (
+    chunk_text,
+    preview_ingestion,
+    run_ingest_preview,
+)
 from app.core.config import settings
 from app.core.job_store import job_store
 from app.schemas.chunking import ChunkRequest, ChunkResponse
@@ -49,10 +53,23 @@ def chunk_document(body: ChunkRequest) -> ChunkResponse:
     description=(
         "Đọc toàn bộ file TXT/MD từ thư mục `INGEST_FOLDER`, "
         "chunk, sinh embedding qua Ollama và upsert vào Qdrant. "
-        "Xử lý bất đồng bộ (Celery Fan-out), trả về job_id dưới 500ms."
+        "Xử lý bất đồng bộ (Celery Fan-out), trả về job_id dưới 500ms. "
+        "Với `dry_run=true`: chạy đồng bộ toàn bộ pipeline (đọc, chunk, embed) "
+        "nhưng KHÔNG ghi vào Qdrant, trả về ước tính ngay lập tức."
     ),
 )
-def ingest_run() -> dict:
+def ingest_run(
+    dry_run: bool = Query(
+        default=False,
+        description=(
+            "Nếu true, ước tính những gì sẽ xảy ra (files mới/thay đổi/trùng, "
+            "số chunk/vector) mà không ghi gì vào Qdrant."
+        ),
+    ),
+) -> dict:
+    if dry_run:
+        return run_ingest_preview(dry_run=True)
+
     job_id = str(uuid.uuid4())
 
     # Check lock before creating Job

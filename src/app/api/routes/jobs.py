@@ -18,6 +18,8 @@ class JobDetailResponse(BaseModel):
     docs_total: int = 0
     docs_processed: int = 0
     docs_failed: int = 0
+    docs_skipped: int = 0
+    docs_updated: int = 0
     error_message: str | None = None
 
 
@@ -48,6 +50,8 @@ def map_job_info(job_info: dict) -> JobDetailResponse:
         docs_total=job_info.get("docs_total", 0),
         docs_processed=job_info.get("docs_processed", 0),
         docs_failed=job_info.get("docs_failed", 0),
+        docs_skipped=job_info.get("docs_skipped", 0),
+        docs_updated=job_info.get("docs_updated", 0),
         error_message=job_info.get("error_message") or None,
     )
 

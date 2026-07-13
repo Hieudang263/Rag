@@ -144,6 +144,7 @@ class JobStore:
         docs_processed: int,
         docs_failed: int,
         docs_skipped: int,
+        docs_updated: int,
         error_message: str = "",
     ):
         """
@@ -157,6 +158,7 @@ class JobStore:
                     "docs_processed": docs_processed,
                     "docs_failed": docs_failed,
                     "docs_skipped": docs_skipped,
+                    "docs_updated": docs_updated,
                 },
             )
             self.update_job_status(job_id, status, error_message)
@@ -180,6 +182,7 @@ class JobStore:
             "docs_processed",
             "docs_failed",
             "docs_skipped",
+            "docs_updated",
         ]:
             if int_field in job_info:
                 job_info[int_field] = int(job_info[int_field])
