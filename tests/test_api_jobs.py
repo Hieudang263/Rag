@@ -79,7 +79,13 @@ def test_retry_job_invalid_status_succeeded(mock_get_job, client):
         "job_id": "test-api-job-succeeded",
         "status": "succeeded",
     }
-    response = client.post("/jobs/test-api-job-succeeded/retry")
+    response = client.post("/jobs/test-api-job-not-failed/retry")
+    
+    # In ra để user thấy tận mắt
+    print(f"\n[OUTPUT] Mã lỗi thực tế: {response.status_code}")
+    print(f"[OUTPUT] Dữ liệu JSON thực tế: {response.json()}")
+    print("[EXPECT] Kỳ vọng mã lỗi là 400 và có chữ 'Only FAILED jobs can be retried'")
+    
     assert response.status_code == 400
     assert "Only FAILED jobs can be retried" in response.json()["detail"]
 
