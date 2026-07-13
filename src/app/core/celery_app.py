@@ -25,6 +25,7 @@ celery_app.conf.update(
     broker_transport_options={"visibility_timeout": 3600},
     worker_send_task_events=True,
     task_send_sent_event=True,
+    task_track_started=True,  # Gợi ý nâng cấp: Giúp Flower hiện rõ trạng thái STARTED
 )
 
 # Global variables for singletons per worker process
