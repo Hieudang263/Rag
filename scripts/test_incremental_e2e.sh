@@ -24,10 +24,10 @@ restore_inbox() {
     echo -e "\n${YELLOW}=== TEARDOWN: Trả lại hiện trạng hệ thống ===${NC}"
     rm -f "$TEST_FILE"
 
-    # Dọn dẹp Qdrant (Cô lập theo doc_id/source) để không làm rác kết quả /search của team
+    # Dọn dẹp Qdrant (Cô lập theo doc_id/source_file) để không làm rác kết quả /search của team
     curl -s -X POST "http://localhost:6333/collections/$COLLECTION_NAME/points/delete" \
       -H 'Content-Type: application/json' \
-      -d '{"filter": {"must": [{"key": "source", "match": {"value": "incremental_test.txt"}}]}}' > /dev/null
+      -d '{"filter": {"must": [{"key": "source_file", "match": {"value": "incremental_test.txt"}}]}}' > /dev/null
 
     if [ -d "$BACKUP_DIR" ]; then
         # Trả lại file cho đồng đội
@@ -72,10 +72,10 @@ setup_env() {
     mv "$INBOX_DIR"/* "$BACKUP_DIR"/ 2>/dev/null || true
     echo -e "${GREEN}   [OK] Đã backup và làm trống $INBOX_DIR để test cô lập.${NC}"
 
-    # Dọn dẹp Qdrant (Cô lập theo doc_id/source)
+    # Dọn dẹp Qdrant (Cô lập theo doc_id/source_file)
     curl -s -X POST "http://localhost:6333/collections/$COLLECTION_NAME/points/delete" \
       -H 'Content-Type: application/json' \
-      -d '{"filter": {"must": [{"key": "source", "match": {"value": "incremental_test.txt"}}]}}' > /dev/null
+      -d '{"filter": {"must": [{"key": "source_file", "match": {"value": "incremental_test.txt"}}]}}' > /dev/null
     sleep 1
     echo -e "${GREEN}   [OK] Đã dọn dẹp Qdrant vector cũ.${NC}\n"
 }
@@ -83,7 +83,7 @@ setup_env() {
 get_vector_count() {
     local res=$(curl -s -X POST "http://localhost:6333/collections/$COLLECTION_NAME/points/count" \
       -H 'Content-Type: application/json' \
-      -d '{"filter": {"must": [{"key": "source", "match": {"value": "incremental_test.txt"}}]}}')
+      -d '{"filter": {"must": [{"key": "source_file", "match": {"value": "incremental_test.txt"}}]}}')
     echo "$res" | grep -o '"count":[^,}]*' | grep -o '[0-9]*' || echo "0"
 }
 
