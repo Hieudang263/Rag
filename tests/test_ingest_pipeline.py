@@ -1,0 +1,191 @@
+"""
+Unit test cho process_document_file: dedup theo content_hash, payload đầy đủ,
+và dry_run chỉ bỏ qua bước Upserter (không có side effect lên Qdrant).
+"""
+
+from __future__ import annotations
+
+import pytest
+
+from app.services.ingest_pipeline import process_document_file
+
+IDENTITY_V1 = {
+    "content_hash": "hash-v1",
+    "original_filename": "doc.txt",
+    "file_size_bytes": 42,
+    "last_modified": "2026-01-01T00:00:00+00:00",
+}
+IDENTITY_V2 = {**IDENTITY_V1, "content_hash": "hash-v2"}
+
+
+class FakeEmbedder:
+    def __init__(self):
+        self.calls = 0
+
+    def embed(self, text: str) -> list[float]:
+        self.calls += 1
+        return [0.1, 0.2, 0.3]
+
+
+class FakeQdrantClient:
+    """In-memory giả lập tối thiểu các method QdrantClient mà pipeline cần."""
+
+    def __init__(self, existing: dict | None = None, existing_count: int = 0):
+        self._existing = existing
+        self._existing_count = existing_count
+        self.deleted_sources: list[str] = []
+        self.upserted_points: list = []
+
+    def find_by_source(self, source_file: str):
+        return self._existing
+
+    def count_by_source(self, source_file: str) -> int:
+        return self._existing_count
+
+    def delete_by_source(self, source_file: str) -> None:
+        self.deleted_sources.append(source_file)
+
+    def upsert(self, points) -> None:
+        self.upserted_points.extend(points)
+
+
+COMMON_KWARGS = dict(chunk_size=50, chunk_overlap=10, chunk_strategy="recursive")
+
+
+def test_new_file_creates_points_with_full_payload():
+    embedder = FakeEmbedder()
+    qdrant = FakeQdrantClient(existing=None)
+    content = "Nội dung đủ dài để tạo ít nhất một chunk cho bài test." * 3
+
+    result = process_document_file(
+        source="a.txt",
+        content=content,
+        identity=IDENTITY_V1,
+        embedder=embedder,
+        qdrant_client=qdrant,
+        **COMMON_KWARGS,
+    )
+
+    assert result["status"] == "ok"
+    assert result["action"] == "created"
+    assert result["chunks_count"] > 0
+    assert len(qdrant.upserted_points) == result["chunks_count"]
+    assert embedder.calls == result["chunks_count"]
+
+    payload = qdrant.upserted_points[0].payload
+    assert payload["source_file"] == "a.txt"
+    assert payload["content_hash"] == "hash-v1"
+    assert payload["file_size_bytes"] == 42
+    assert payload["version"] == 1
+    assert "ingest_date" in payload
+    assert "doc_id" in payload
+    assert payload["chunk_id"] == qdrant.upserted_points[0].id
+
+
+def test_unchanged_file_is_skipped_as_duplicate_without_embedding():
+    embedder = FakeEmbedder()
+    qdrant = FakeQdrantClient(existing={"content_hash": "hash-v1", "doc_id": "d1", "version": 1})
+
+    result = process_document_file(
+        source="a.txt",
+        content="conteudo qualquer",
+        identity=IDENTITY_V1,
+        embedder=embedder,
+        qdrant_client=qdrant,
+        **COMMON_KWARGS,
+    )
+
+    assert result["action"] == "skipped_duplicate"
+    assert result["chunks_count"] == 0
+    assert embedder.calls == 0
+    assert qdrant.upserted_points == []
+
+
+def test_changed_file_deletes_old_vectors_and_bumps_version():
+    embedder = FakeEmbedder()
+    qdrant = FakeQdrantClient(
+        existing={"content_hash": "hash-v1", "doc_id": "doc-123", "version": 1},
+        existing_count=15,
+    )
+    content = "Nội dung mới đã bị thay đổi hoàn toàn so với bản gốc trước đó." * 3
+
+    result = process_document_file(
+        source="a.txt",
+        content=content,
+        identity=IDENTITY_V2,
+        embedder=embedder,
+        qdrant_client=qdrant,
+        **COMMON_KWARGS,
+    )
+
+    assert result["action"] == "updated"
+    assert result["old_vector_count"] == 15
+    assert qdrant.deleted_sources == ["a.txt"]
+    assert qdrant.upserted_points[0].payload["doc_id"] == "doc-123"
+    assert qdrant.upserted_points[0].payload["version"] == 2
+
+
+def test_dry_run_never_writes_to_qdrant_but_still_embeds():
+    embedder = FakeEmbedder()
+    qdrant = FakeQdrantClient(existing=None)
+    content = "Nội dung đủ dài để tạo ít nhất một chunk cho bài test dry-run." * 3
+
+    result = process_document_file(
+        source="a.txt",
+        content=content,
+        identity=IDENTITY_V1,
+        embedder=embedder,
+        qdrant_client=qdrant,
+        dry_run=True,
+        **COMMON_KWARGS,
+    )
+
+    assert result["action"] == "created"
+    assert result["chunks_count"] > 0
+    # Embedder vẫn chạy thật (để ước tính chính xác)...
+    assert embedder.calls == result["chunks_count"]
+    # ...nhưng KHÔNG có side effect nào lên Qdrant.
+    assert qdrant.upserted_points == []
+    assert qdrant.deleted_sources == []
+
+
+def test_dry_run_update_case_does_not_delete_old_vectors():
+    embedder = FakeEmbedder()
+    qdrant = FakeQdrantClient(
+        existing={"content_hash": "hash-v1", "doc_id": "doc-123", "version": 1},
+        existing_count=15,
+    )
+    content = "Nội dung mới đã bị thay đổi hoàn toàn, dùng để test dry-run update." * 3
+
+    result = process_document_file(
+        source="a.txt",
+        content=content,
+        identity=IDENTITY_V2,
+        embedder=embedder,
+        qdrant_client=qdrant,
+        dry_run=True,
+        **COMMON_KWARGS,
+    )
+
+    assert result["action"] == "updated"
+    assert result["old_vector_count"] == 15
+    assert qdrant.deleted_sources == []
+    assert qdrant.upserted_points == []
+
+
+def test_empty_content_after_chunking_is_skipped():
+    embedder = FakeEmbedder()
+    qdrant = FakeQdrantClient(existing=None)
+
+    result = process_document_file(
+        source="empty.txt",
+        content="   ",
+        identity=IDENTITY_V1,
+        embedder=embedder,
+        qdrant_client=qdrant,
+        **COMMON_KWARGS,
+    )
+
+    assert result["action"] == "skipped_empty"
+    assert result["chunks_count"] == 0
+    assert embedder.calls == 0
