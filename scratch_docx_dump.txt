@@ -1,0 +1,184 @@
+P0:
+P1:
+P2:
+P3:
+P4: Document Ingestion Pipeline with Monitoring
+P5:
+P6:
+P7:
+P8:
+P9: 0) Constraints & Working Model
+P10: Duration: 3 months (6 sprints × 2 weeks)
+P11: Team-based delivery
+P12: End of each sprint: live demo of working software or research summary + applied notes
+P13: Mandatory learning output: theory recap per topic + how it was applied in the project
+P14: Target environment: Windows + WSL2 + Docker Desktop
+P15:
+P16: 1) Project Goal
+P17: Build a containerized document ingestion + RAG retrieval system with batch indexing, incremental updates, and operability features (healthchecks, readiness, metrics, structured logs). The system runs locally via Docker Compose and integrates:
+P18: FastAPI (orchestrator API)
+P19: Ollama (local LLM server)
+P20: LangChain (RAG pipeline)
+P21: Qdrant (vector database)
+P22: Optional: Open WebUI for chat UI
+P23:
+P24: 2) Mandatory Learning Topics (Students must recap + apply)
+P25: Git workflow + Command line + WSL2 lab environment
+P26: HTTP fundamentals + REST + curl testing
+P27: Docker core (image/container/volume/network)
+P28: Docker Compose (multi-service stack + healthchecks)
+P29: Python + FastAPI (API design, middleware, background tasks)
+P30: Ollama (local LLM serving, model management)
+P31: LangChain (retrieval chain, prompt templates, RAG patterns)
+P32: Embeddings + Vector DB + Qdrant (collections, payload, filters, upserts)
+P33: Observability basics (logs, metrics, health/readiness, troubleshooting)
+P34: Optional: Open WebUI integration basics
+P35:
+P36: 3) Functional Requirements (System Features)
+P37: A. Document Ingestion (Batch + Incremental)
+P38: Supported inputs (minimum):
+P39: Folder-based ingestion (mounted volume, e.g., ./data/inbox)
+P40: Optional: upload via REST API Processing steps (minimum):
+P41: Parse documents (at least TXT/MD; PDF optional but recommended)
+P42: Chunking with configurable:
+P43: CHUNK_SIZE, CHUNK_OVERLAP
+P44: Embedding generation
+P45: Upsert to Qdrant with metadata payload Incremental + idempotent behavior (mandatory):
+P46: Track document identity using:
+P47: sha256 (content hash) and/or (filename + last_modified)
+P48: If unchanged: skip indexing
+P49: If changed: re-index and update metadata with versioning fields:
+P50: doc_id, doc_version, indexed_at, source_path Deduplication requirement (mandatory):
+P51: No duplicate vectors for identical content across multiple runs (unless versioned intentionally)
+P52:
+P53: B. Job System (Asynchronous Ingestion)
+P54: POST /ingest/run creates an ingestion job (returns job_id)
+P55: Ingestion is executed asynchronously:
+P56: either by a worker service in Compose (recommended)
+P57: or FastAPI background tasks (acceptable for PoC) Job states (mandatory):
+P58: queued → running → succeeded / failed (with error summary)
+P59: Track: start/end time, processed docs, skipped docs, failed docs list Job APIs (mandatory):
+P60: GET /jobs/{job_id}
+P61: GET /jobs?status=...
+P62: POST /jobs/{job_id}/retry Dry-run mode (mandatory):
+P63: POST /ingest/run?dry_run=true returns “what would happen” (docs count, estimated chunks, planned skips)
+P64:
+P65: C. Retrieval & RAG (Search + Answer with Citations)
+P66: Search (mandatory):
+P67: GET /search?q=...&top_k=...
+P68: Returns top-k chunks with scores and metadata RAG (mandatory):
+P69: POST /rag/ask with question
+P70: Pipeline: retrieve → build context → call Ollama → answer
+P71: Citations (mandatory):
+P72: Provide citations in response:
+P73: filename, doc_id, chunk_id, score, excerpt
+P74: Ensure the answer references retrieved context, not just free-form text Retrieval quality improvements (mandatory): choose at least 1
+P75: “multi-query retrieval” to increase recall
+P76: dense retrieval + metadata/keyword filtering
+P77: simple context compression (truncate by token budget or summarize retrieved chunks)
+P78: Graceful empty-index behavior (mandatory):
+P79: If no vectors exist: return helpful message + how to ingest
+P80:
+P81: D. Operability: Healthchecks, Readiness, Metrics, Logs
+P82: Health endpoints (mandatory):
+P83: GET /health (liveness): API process is running
+P84: GET /ready (readiness): verifies dependencies:
+P85: Qdrant reachable + collection exists
+P86: Ollama reachable + required model available Docker Compose healthchecks (mandatory):
+P87: Compose must use healthcheck probes aligned with /ready for API and built-in checks for DB
+P88: Metrics endpoint (mandatory):
+P89: GET /metrics/basic returning JSON:
+P90: uptime
+P91: total_requests, error_requests, error_rate
+P92: last_ingest_job_status
+P93:
+P94: vectors_count (from Qdrant collection) Structured logging (mandatory):
+P95: Consistent log format (JSON recommended)
+P96: Add X-Request-ID correlation id:
+P97: accept from client or generate server-side
+P98: include in logs and responses
+P99:
+P100: E. Reliability: Failure Injection Drill (Mandatory Demo)
+P101: Students must demonstrate and document how the system behaves when:
+P102: Qdrant stops during ingest → job fails with reason, retry works
+P103: Service restart → recovery without corrupted job state
+P104: Volume/permission issue → logs reveal root cause
+P105: Ollama model missing → readiness fails with actionable message (e.g., “pull model”)
+P106:
+P107: F. Configuration Management (Mandatory)
+P108: All non-secret configs via .env (Compose + API)
+P109: Required env vars (minimum):
+P110: MODEL_NAME, QDRANT_URL, COLLECTION_NAME
+P111: CHUNK_SIZE, CHUNK_OVERLAP, TOP_K
+P112: INGEST_FOLDER
+P113: GET /config/effective returns runtime config without secrets
+P114:
+P115: G. Basic Security (Recommended, but should be included if possible)
+P116: Simple API key for sensitive endpoints (/ingest/*, job retry)
+P117: Upload validation:
+P118: allowlist extensions
+P119: max file size
+P120: Optional: rate limit or concurrency limit on /rag/ask
+P121:
+P122: H. Developer Experience & Testing (Mandatory)
+P123: Git workflow: branching + meaningful commits + PR/MR review (even internal)
+P124: Provide scripts:
+P125: scripts/bootstrap.sh or equivalent
+P126: scripts/test_health.sh
+P127: scripts/test_ingest.sh
+P128: scripts/test_rag.sh
+P129: Use curl for contract testing; document expected outputs and failure cases
+P130: FastAPI must expose OpenAPI docs (Swagger)
+P131:
+P132: I. Optional UI (Nice-to-have)
+P133: Integrate Open WebUI connected to Ollama and/or backend
+P134: Or minimal internal UI to:
+P135: trigger ingestion job
+P136: view latest job statuses
+P137: quick chat/search
+P138:
+P139: 4) Non-Functional Requirements (Quality Bar)
+P140: Reproducibility: “one command up” runs the system • 	Documentation: clear setup steps on Windows + WSL2
+P141: Performance baseline: handle at least:
+P142: 50–200 small documents (team-defined dataset) without crashing
+P143: Observability: when something fails, logs + status endpoints must allow diagnosis in <10 minutes
+P144:
+P145: 5) Sprint Plan (6 sprints / 3 months)
+P146: Sprint 1 (Week 1–2): Foundations + Compose Bootstrap
+P147: Repo structure, Git workflow
+P148: Compose stack: Qdrant + Ollama + FastAPI
+P149: /health + initial healthchecks
+P150: Demo: up/down + curl tests
+P151: Sprint 2 (Week 3–4): Ingestion MVP (Batch Indexing)
+P152: Folder ingestion, chunking, embeddings, upsert Qdrant
+P153: POST /ingest/run (sync allowed in this sprint), GET /ingest/status basic
+P154: Demo: index sample docs, verify vectors count
+P155: Sprint 3 (Week 5–6): Async Jobs + Incremental Indexing
+P156: Convert ingestion to async job system + job APIs
+P157: Incremental + idempotency + dedup
+P158: Add dry-run mode
+P159: Demo: job lifecycle + skip unchanged docs
+P160: Sprint 4 (Week 7–8): Retrieval + RAG + Citations
+P161: /search + /rag/ask
+P162: citations, empty-index behavior
+P163: retrieval improvement (choose at least 1)
+P164: Demo: Q&A grounded in ingested docs
+P165:
+P166: Sprint 5 (Week 9–10): Observability & Readiness
+P167: /ready, Compose readiness healthchecks
+P168: structured logs + request id
+P169: /metrics/basic + vectors_count
+P170: Demo: show metrics/log correlation for a request
+P171: Sprint 6 (Week 11–12): Reliability Drill + Hardening + Finalization
+P172: Failure injection drill + retry flows
+P173: Config management polishing + effective config endpoint
+P174: Security basics (API key, upload validation) if feasible
+P175: Final documentation + final demo script
+P176:
+P177: 6) Final Deliverables (What the team must submit)
+P178: Working Docker Compose stack + source code
+P179: API documentation (OpenAPI) + curl scripts
+P180: Sprint notes (theory recap + how applied)
+P181: Operational playbook:
+P182: • 	how to debug common failures (WSL2/Docker volumes/network/model) 5. Final demo checklist and dataset used for demo
+P183:

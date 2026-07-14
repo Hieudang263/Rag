@@ -54,9 +54,12 @@ class QdrantClient:
             return json.loads(resp.read().decode())
 
     def ensure_collection(self) -> None:
-        """Tạo collection nếu chưa tồn tại; bỏ qua nếu đã có."""
+        """Tạo collection nếu chưa tồn tại; bỏ qua nếu đã có.
+
+        Sau đó đảm bảo có index.
+        """
         try:
-            self._request("GET", f"/collections/{self.collection}")
+            resp = self._request("GET", f"/collections/{self.collection}")
         except HTTPError as exc:
             if exc.code == 404:
                 self._request(
@@ -69,10 +72,30 @@ class QdrantClient:
                         }
                     },
                 )
+                # Lấy lại thông tin sau khi tạo thành công
+                resp = self._request("GET", f"/collections/{self.collection}")
             else:
                 raise
         except URLError as exc:
             raise RuntimeError(f"Qdrant unreachable: {exc.reason}") from exc
+
+        # Kiểm tra và tạo index nếu chưa có (Idempotent)
+        collection_info = resp.get("result", {})
+        payload_schema = collection_info.get("payload_schema", {})
+
+        fields_to_index = ["source_file", "content_hash", "doc_id"]
+        for field_name in fields_to_index:
+            if field_name not in payload_schema:
+                try:
+                    self._request(
+                        "PUT",
+                        f"/collections/{self.collection}/index",
+                        {"field_name": field_name, "field_schema": "keyword"},
+                    )
+                except Exception as index_exc:
+                    raise RuntimeError(
+                        f"Qdrant failed to create index {field_name}: {index_exc}"
+                    ) from index_exc
 
     def upsert(self, points: list[QdrantPoint]) -> None:
         """Upsert điểm vector vào collection, tự động chia batch nhỏ để tránh lỗi

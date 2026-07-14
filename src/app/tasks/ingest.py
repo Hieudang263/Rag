@@ -97,10 +97,10 @@ def ingest_task(self, job_id: str, folder_path: str):
                 "content": doc_file.content,
                 "identity": doc_file.identity,
             }
-            subtasks.append(ingest_file_subtask.s(file_dict, job_id))
+            subtasks.append(ingest_file_subtask.s(file_dict, job_id=job_id))
 
         # chord pass list of results into the first arg of finalize_ingest_job
-        callback = finalize_ingest_job.s(job_id)
+        callback = finalize_ingest_job.s(job_id=job_id)
         chord(subtasks)(callback)
 
         return {

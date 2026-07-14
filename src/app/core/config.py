@@ -40,5 +40,12 @@ class Settings:
     api_host: str = os.getenv("API_HOST", "0.0.0.0")
     api_port: int = int(os.getenv("API_PORT", "8000"))
 
+    def __post_init__(self):
+        if self.chunk_overlap >= self.chunk_size:
+            raise ValueError(
+                f"chunk_overlap ({self.chunk_overlap}) must be "
+                f"strictly less than chunk_size ({self.chunk_size})"
+            )
+
 
 settings = Settings()
