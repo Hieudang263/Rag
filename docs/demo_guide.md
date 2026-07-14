@@ -183,6 +183,20 @@ curl -s -G 'http://localhost:8000/search' --data-urlencode 'q=bất kỳ' | pyth
 # Mong đợi: []
 ```
 
+#### B. (Khuyên dùng) Giao diện terminal trực quan — Không dùng JSON thô
+
+Để in ra Tiếng Việt có dấu chuẩn xác và có thanh màu phần trăm độ liên quan trực quan (nhìn gọn giống Google, không bị rối mắt bởi các thẻ JSON thô của API), hãy sử dụng script:
+
+```bash
+# Cú pháp: bash scripts/test_search.sh "[câu hỏi]" [số kết quả top_k]
+bash scripts/test_search.sh "công ty làm về lĩnh vực gì" 3
+```
+
+**Cách hoạt động & Ý nghĩa đầu ra:**
+- **Thanh đo độ liên quan (████░░░░):** Quy đổi điểm tương đồng (Cosine Similarity Score) từ số thập phân sang phần trăm trực quan. Nếu `>= 70%` hiện màu xanh lá (`Rất liên quan`), `>= 45%` hiện màu vàng (`Liên quan`), và dưới đó hiện màu đỏ (`Ít liên quan`).
+- **Trích dẫn Tiếng Việt:** Chuyển đổi mã Unicode thô (`\uXXXX`) thành chữ Tiếng Việt có dấu chuẩn, tự động căn lề xuống dòng đẹp đẽ để Giám khảo dễ dàng đọc và đánh giá.
+
+
 ---
 
 ### Bước 6: Nạp thông minh — Chống trùng & Cập nhật (Incremental / Dedup — Sprint 2, task 2.5)
@@ -239,7 +253,17 @@ bash scripts/test_incremental_e2e.sh
 
 ### Bước 7: Phục hồi lỗi (Retry System — Sprint 6)
 
-> **🎯 Đang demo tính năng:** Khi job thất bại (ví dụ mất kết nối AI), API cho phép tạo lại job retry an toàn mà không cần nạp lại từ đầu.
+> **🎯 Đang demo tính năng:** Khi job thất bại (ví dụ mất kết nối AI), API cho phép tạo lại job retry an toàn mà không cần nạp lại từ đầu. Lịch sử job cũ vẫn được bảo toàn (Immutable Logs).
+
+**👉 Cách nhanh nhất — Script tự động (khuyên dùng):**
+```bash
+bash scripts/test_retry.sh
+```
+*Script sẽ tự động: tắt Ollama → ingest → chờ FAILED → bật lại Ollama → gọi retry → chờ SUCCEEDED → xác minh lịch sử. In đầy đủ lệnh curl, raw JSON response, kỳ vọng vs thực tế và giải thích từng bước.*
+
+> 💡 **Điểm hay của Script này:** Kể cả khi lỡ tay bấm `Ctrl+C` để thoát ngang script, nó vẫn có một cơ chế "bảo hiểm" (`trap EXIT`) đảm bảo Ollama sẽ **luôn luôn được tự động bật lại** để không làm hỏng hay treo các bài test phía sau của hệ thống.
+
+**Cách thủ công (để quan sát từng bước):**
 
 **7.1 — Làm sập Ollama để giả lập lỗi kết nối:**
 ```bash
@@ -279,7 +303,17 @@ curl -s http://localhost:8000/jobs/<new_job_id> | python3 -m json.tool
 # Mong đợi: "status": "succeeded", docs_processed = số file trong inbox
 ```
 
+**7.7 — Xác minh Immutable Logs (cả 2 job vẫn tồn tại):**
+```bash
+curl -s 'http://localhost:8000/jobs?status=failed' | python3 -m json.tool
+# Job cũ vẫn ở status "failed" — không bị xóa hay ghi đè khi retry
+
+curl -s 'http://localhost:8000/jobs?status=succeeded' | python3 -m json.tool
+# Job retry mới với prefix "retry-" hiện status "succeeded"
+```
+
 ---
+
 
 ### Bước 8: Quản lý & Lọc danh sách Job (Jobs API — Sprint 2, task 2.3.2)
 
@@ -424,14 +458,93 @@ docker compose start qdrant
 
 ---
 
-## 4. Hướng Dẫn Kiểm Thử Tự Động (Unit Testing)
+## 4. Kiểm Thử Độ Bền (Hardening E2E Test Suite)
 
-Hệ thống được thiết kế cực kỳ dễ test (Testability). Chạy bộ test giả lập (Mocking) không cần mở mạng:
+> **Phần này dành cho ai?** Dành cho Giám khảo muốn kiểm tra các tính năng **cấp hệ thống** nằm sâu trong kiến trúc, **không xuất hiện trực tiếp trong kịch bản demo bình thường** ở các Bước 1-9. Đây là bộ test chứng minh hệ thống hoạt động đúng kể cả ở các điều kiện biên và tình huống phi thường.
+
+**Chạy toàn bộ 4 kịch bản chỉ bằng 1 lệnh:**
 ```bash
-source .venv/bin/activate
+bash scripts/test_hardening_e2e.sh
+```
+
+> 💡 **Lưu ý thứ tự:** Script này phải chạy **sau** khi hệ thống đã `docker compose up` đầy đủ. Vì nó sẽ tắt/bật Ollama nên hãy đảm bảo không có bài demo tay nào đang chạy song song.
+
+---
+
+#### Hardening Test 1: Fail-Fast Config Validation
+
+> **So sánh với Demo Bước 1-9:** Các bước đó đều test trên hệ thống đang chạy đúng. Test này giả lập một **Sysadmin cài sai biến môi trường** và kiểm tra hệ thống có từ chối khởi động hay không.
+
+**Kịch bản:** Đặt `CHUNK_SIZE=100` nhưng `CHUNK_OVERLAP=200` (overlap > size — vô lý về mặt toán học).
+
+**Kỳ vọng:** Container phải báo lỗi `ValueError: chunk_overlap must be strictly less than chunk_size` và từ chối khởi động ngay tức thì, không im lặng chạy với cấu hình lỗi.
+
+**Ý nghĩa:** Đây là nguyên tắc **Fail-Fast** — phát hiện cấu hình sai càng sớm càng tốt, thay vì để lỗi âm ỉ và sinh ra dữ liệu chunk lỗi trong database mà không ai hay biết.
+
+---
+
+#### Hardening Test 2: Qdrant Payload Indexing (Auto Migration)
+
+> **So sánh với Demo Bước 3 (Dry-run) / Bước 4 (Ingest):** Các bước đó test luồng dữ liệu. Test này kiểm tra **tối ưu hiệu năng bên trong Qdrant** — thứ Giám khảo không nhìn thấy bằng mắt thường.
+
+**Kịch bản:** Nạp 1 file vào Qdrant trống, sau đó truy vấn trực tiếp Qdrant API xem schema database.
+
+**Kỳ vọng:** Code phải tự động tạo ra `payload_schema` với 3 index: `doc_id`, `content_hash`, `source_file`.
+
+**Ý nghĩa:** Không có index, mỗi lần kiểm tra trùng lặp (dedup) hệ thống phải quét toàn bộ kho vector — chậm như `O(n)`. Có index thì tìm kiếm nhanh như tra từ điển — `O(log n)`. Đây là việc database tự động migrate khi khởi động lần đầu.
+
+---
+
+#### Hardening Test 3: Log Context UUID Tracking
+
+> **So sánh với Demo Bước 8 (Jobs API):** Bước 8 nhìn từ phía API (Client side). Test này nhìn từ **phía Server — Worker log** — thứ mà Devops/SRE dùng để dò tìm bug.
+
+**Kịch bản:** Sau khi Job từ Test 2 hoàn thành, truy vấn thẳng log của Docker container `fpt-worker` và tìm kiếm các dòng có gắn UUID của Job đó.
+
+**Kỳ vọng:** Phải tìm thấy ít nhất 1 dòng log dạng `[job_id: xxxx-xxxx] INFO Task succeeded in 0.002s`.
+
+**Ý nghĩa:** Trong hệ thống chạy nhiều Job song song, nếu log không có UUID thì khi có lỗi sẽ không biết dòng log nào thuộc về Job nào. Kỹ thuật này gọi là **Structured Logging / Correlation ID** — tiêu chuẩn của hệ thống phân tán cấp doanh nghiệp.
+
+---
+
+#### Hardening Test 4: Tenacity Auto-Recovery (Chập chờn mạng ngắn hạn)
+
+> **So sánh với Demo Bước 7 (Retry API):** Đây là điểm khác biệt quan trọng nhất!
+>
+> | | Bước 7 (Demo) | Test 4 (Hardening) |
+> |---|---|---|
+> | **Ollama tắt bao lâu?** | Lâu (> 1 phút), đủ để Job báo `failed` | Ngắn (15 giây), Job vẫn đang chờ |
+> | **Job cuối cùng là gì?** | Mã job mới `retry-xxxx-...` | Cùng mã job ban đầu |
+> | **Ai xử lý?** | Con người gọi API `/retry` | Thư viện Tenacity tự xử lý ngầm |
+> | **Mục đích chứng minh?** | Cơ chế phục hồi cấp hệ thống | Khả năng tự phục hồi cấp mạng |
+
+**Kịch bản:** Tắt Ollama → Bắn Job → Chờ 15s (Tenacity đang retry ngầm, in log `Retrying...`) → Bật Ollama lại → Chờ Job tự hoàn thành.
+
+**Kỳ vọng:** Job vẫn báo `succeeded` với cùng `job_id` ban đầu — không cần gọi API retry, không cần tạo job mới.
+
+**Ý nghĩa:** Hệ thống phân biệt rõ **2 tầng lỗi**: lỗi chớp nhoáng (mạng chập chờn 15s) thì tự xử lý im lặng; lỗi kéo dài (server sập 1 tiếng) mới leo thang lên cấp Retry API. Đây là kiến trúc **Defense in Depth** — có lớp trong lớp ngoài.
+
+---
+
+## 5. Hướng Dẫn Kiểm Thử Đơn Vị (Unit Testing)
+
+Hệ thống được thiết kế cực kỳ dễ kiểm thử (Testability). Chạy bộ test giả lập (Mocking) không cần kết nối mạng bằng 2 cách:
+
+**Cách 1: Chạy trực tiếp qua Docker (Khuyên dùng — Không cần setup môi trường máy thật):**
+```bash
+docker compose run --rm -v $(pwd)/tests:/app/tests api pytest tests/ -v
+```
+
+**Cách 2: Chạy Local (Yêu cầu đã kích hoạt Virtual Environment):**
+```bash
+# 1. Kích hoạt môi trường venv
+source venv/bin/activate
+
+# 2. Chạy pytest với PYTHONPATH
 PYTHONPATH=src pytest tests/ -v
 ```
-Toàn bộ logic từ Parser, OCR, Job Store, Lock đều được test độc lập (đảm bảo độ phủ mã nguồn cao).
+
+Toàn bộ logic từ Parser, OCR, Job Store, Lock đều được test độc lập với Mocking (đảm bảo độ phủ mã nguồn cao, an toàn tuyệt đối).
 
 ---
 
@@ -442,6 +555,11 @@ Toàn bộ logic từ Parser, OCR, Job Store, Lock đều được test độc l
 * **`/search` chưa chặn cứng `top_k` tối đa:** hiện chưa giới hạn `top_k ≤ 20` (query rỗng trả HTTP 422 do validation, thay vì 400); kho rỗng trả `[]` nhưng chưa kèm message gợi ý "hãy ingest".
 
 ### Bước tiếp theo (Next Steps)
-1. **Sprint tiếp theo (RAG):** Xây dựng `/rag/ask` — ghép các chunk mà `/search` tìm được thành ngữ cảnh, đưa cho Ollama sinh câu trả lời kèm trích dẫn. Bổ sung cap `top_k ≤ 20` cho `/search`.
-2. **Bảo mật:** Bổ sung API Key cho các endpoint nhạy cảm để tránh truy cập trái phép.
-3. **Giao diện (UI):** Tích hợp giao diện Chat trực quan (như Open WebUI) để người dùng cuối dễ dàng tải file và trò chuyện thay vì dùng lệnh Terminal.
+1. **Sprint tiếp theo (RAG & Rerank):**
+   * Xây dựng `/rag/ask` — ghép các chunk mà `/search` tìm được thành ngữ cảnh, đưa cho Ollama sinh câu trả lời kèm trích dẫn.
+   * **Cài đặt Celery Rerank Task:** Thêm một task chạy ngầm chuyên biệt sử dụng mô hình Cross-Encoder (như `BGE-Reranker`) để xếp hạng lại mức độ liên quan của các chunks tìm thấy từ Qdrant DB, đảm bảo đưa những đoạn ngữ cảnh chuẩn xác nhất cho AI trả lời.
+2. **Nâng cấp Tìm kiếm Lai (Hybrid Search):**
+   * Cấu hình thêm mô hình Sparse Vector (BM25/Sparse Embeddings) trong Qdrant để kết hợp ưu điểm của cả **tìm kiếm từ khóa chính xác** và **tìm kiếm ngữ nghĩa vector**.
+   * Sử dụng thuật toán RRF (Reciprocal Rank Fusion) để ghép điểm số của hai phương pháp trước khi đưa vào bước Rerank.
+3. **Bảo mật:** Bổ sung API Key cho các endpoint nhạy cảm để tránh truy cập trái phép.
+4. **Giao diện (UI):** Tích hợp giao diện Chat trực quan (như Open WebUI hoặc Custom SPA) để người dùng cuối dễ dàng tải file và trò chuyện thay vì dùng lệnh Terminal.

@@ -1,0 +1,141 @@
+<div id="flower-welcome" class="flower-welcome-shell" aria-hidden="false">
+  <div class="flower-welcome-backdrop"></div>
+  <div class="flower-welcome-orb flower-welcome-orb-a" aria-hidden="true"></div>
+  <div class="flower-welcome-orb flower-welcome-orb-b" aria-hidden="true"></div>
+
+  <!-- Floating background tech icons -->
+  <div class="flower-welcome-bg-icon flower-welcome-bg-icon-1" aria-hidden="true">
+    <svg xmlns="http://www.w3.org/2000/svg" width="48" height="48" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="2" width="20" height="8" rx="2" ry="2"></rect><rect x="2" y="14" width="20" height="8" rx="2" ry="2"></rect><line x1="6" y1="6" x2="6.01" y2="6"></line><line x1="6" y1="18" x2="6.01" y2="18"></line></svg>
+  </div>
+  <div class="flower-welcome-bg-icon flower-welcome-bg-icon-2" aria-hidden="true">
+    <svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2L2 7l10 5 10-5-10-5zM2 17l10 5 10-5M2 12l10 5 10-5"/></svg>
+  </div>
+  <div class="flower-welcome-bg-icon flower-welcome-bg-icon-3" aria-hidden="true">
+    <svg xmlns="http://www.w3.org/2000/svg" width="56" height="56" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="18" rx="2" ry="2"></rect><line x1="9" y1="3" x2="9" y2="21"></line></svg>
+  </div>
+  <div class="flower-welcome-bg-icon flower-welcome-bg-icon-4" aria-hidden="true">
+    <svg xmlns="http://www.w3.org/2000/svg" width="44" height="44" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><polyline points="16 18 22 12 16 6"></polyline><polyline points="8 6 2 12 8 18"></polyline></svg>
+  </div>
+
+  <div class="flower-welcome-hero" aria-hidden="true">
+    <img src="/static/img/duong-hero.jpg" alt="">
+  </div>
+  <div class="flower-welcome-panel">
+    <p class="flower-welcome-kicker">Welcome</p>
+    <h1>Chào mừng đến với Flower Dashboard</h1>
+    <p class="flower-welcome-copy">Theo dõi workers, tasks và broker trong một giao diện gọn gàng, rõ ràng.</p>
+    <div class="flower-welcome-icons" aria-hidden="true">
+      <span>
+        <svg xmlns="http://www.w3.org/2000/svg" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" class="feather feather-activity"><polyline points="22 12 18 12 15 21 9 3 6 12 2 12"></polyline></svg>
+        Live
+      </span>
+      <span>
+        <svg xmlns="http://www.w3.org/2000/svg" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" class="feather feather-cpu"><rect x="4" y="4" width="16" height="16" rx="2" ry="2"></rect><rect x="9" y="9" width="6" height="6"></rect><line x1="9" y1="1" x2="9" y2="4"></line><line x1="15" y1="1" x2="15" y2="4"></line><line x1="9" y1="20" x2="9" y2="23"></line><line x1="15" y1="20" x2="15" y2="23"></line><line x1="20" y1="9" x2="23" y2="9"></line><line x1="20" y1="15" x2="23" y2="15"></line><line x1="1" y1="9" x2="4" y2="9"></line><line x1="1" y1="15" x2="4" y2="15"></line></svg>
+        Celery
+      </span>
+      <span>
+        <svg xmlns="http://www.w3.org/2000/svg" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" class="feather feather-trello"><rect x="3" y="3" width="18" height="18" rx="2" ry="2"></rect><rect x="7" y="7" width="3" height="9" rx="1"></rect><rect x="14" y="7" width="3" height="5" rx="1"></rect></svg>
+        Monitoring
+      </span>
+    </div>
+    <button type="button" class="flower-welcome-button" id="flower-welcome-continue">
+      Tiếp tục
+      <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" class="feather-arrow-right" style="vertical-align: middle; margin-left: 4px; display: inline-block;"><line x1="5" y1="12" x2="19" y2="12"></line><polyline points="12 5 19 12 12 19"></polyline></svg>
+    </button>
+  </div>
+</div>
+
+<nav class="navbar navbar-expand-lg mx-2">
+  <a class="navbar-brand" href="{{ reverse_url('main') }}">
+    <img src="/static/img/z4698628008160_404f0a405ae01814bc4a830897bc13c0.jpg" width="32" height="32" alt="avatar">
+    Hội Bàn Tròn
+  </a>
+  <button class="navbar-toggler" type="button" data-bs-toggle="collapse" data-bs-target="#navbarSupportedContent"
+    aria-controls="navbarSupportedContent" aria-expanded="false" aria-label="Toggle navigation">
+    <span class="navbar-toggler-icon"></span>
+  </button>
+
+  <div class="collapse navbar-collapse" id="navbarSupportedContent">
+    <ul class="navbar-nav mr-auto">
+      <li class="nav-item">
+        <a class="nav-link" href="{{ reverse_url('workers') }}">Workers</a>
+      </li>
+      <li class="nav-item">
+        <a class="nav-link" href="{{ reverse_url('tasks') }}">Tasks</a>
+      </li>
+      <li class="nav-item">
+        <a class="nav-link" href="{{ reverse_url('broker') }}">Broker</a>
+      </li>
+      <li class="nav-item">
+        <a class="nav-link" href="http://localhost:8000/docs" target="_blank" rel="noopener">API Docs</a>
+      </li>
+    </ul>
+
+    <ul class="navbar-nav flex-row flex-wrap ms-md-auto">
+      <li class="nav-item col-6 col-lg-auto">
+        <button type="button" class="nav-link welcome-toggle-btn py-2 px-0 px-lg-2" id="flower-welcome-back" aria-label="Mở lại màn chào mừng">
+          <small class="d-lg-inline ms-2">Quay lại</small>
+        </button>
+      </li>
+      <li class="nav-item col-6 col-lg-auto">
+        <a class="nav-link instagram-link py-2 px-0 px-lg-2" href="https://www.instagram.com/hieudan_gg/" target="_blank" rel="noopener" title="Instagram @hieudan_gg">
+          <img class="instagram-avatar" src="/static/img/z4698628008160_404f0a405ae01814bc4a830897bc13c0.jpg" width="30" height="30" alt="@hieudan_gg">
+          <span class="d-none d-lg-inline ms-2">Instagram</span>
+          <small class="d-lg-none ms-2">Instagram</small>
+        </a>
+      </li>
+    </ul>
+  </div>
+</nav>
+
+<script>
+  (function () {
+    var storageKey = 'flowerWelcomeDismissed';
+    var overlay = document.getElementById('flower-welcome');
+    var button = document.getElementById('flower-welcome-continue');
+    var backButton = document.getElementById('flower-welcome-back');
+
+    if (!overlay || !button || !backButton) {
+      return;
+    }
+
+    function showOverlay() {
+      window.sessionStorage.removeItem(storageKey);
+      overlay.classList.remove('is-hidden');
+      overlay.setAttribute('aria-hidden', 'false');
+    }
+
+    function hideOverlay() {
+      window.sessionStorage.setItem(storageKey, '1');
+      overlay.classList.add('is-hidden');
+      overlay.setAttribute('aria-hidden', 'true');
+    }
+
+    if (window.sessionStorage.getItem(storageKey) === '1') {
+      overlay.classList.add('is-hidden');
+      overlay.setAttribute('aria-hidden', 'true');
+    }
+
+    button.addEventListener('click', function () {
+      hideOverlay();
+    });
+
+    backButton.addEventListener('click', function () {
+      showOverlay();
+    });
+
+    // Tự động tô sáng tab active dựa vào URL hiện tại của trình duyệt
+    var path = window.location.pathname;
+    var links = document.querySelectorAll('.navbar-nav .nav-link');
+    links.forEach(function (link) {
+      var href = link.getAttribute('href');
+      // Nếu path trùng với href, hoặc đang ở trang chủ '/' và href chứa 'workers'
+      if (href && (path === href || (path === '/' && href.indexOf('workers') !== -1))) {
+        var navItem = link.closest('.nav-item');
+        if (navItem) {
+          navItem.classList.add('active');
+        }
+      }
+    });
+  })();
+</script>

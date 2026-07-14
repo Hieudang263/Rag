@@ -1,7 +1,32 @@
+import contextvars
+import logging
 import os
 
 from celery import Celery
-from celery.signals import worker_process_init
+from celery.signals import (
+    task_prerun,
+    worker_process_init,
+)
+
+job_id_var = contextvars.ContextVar("job_id", default="-")
+
+old_factory = logging.getLogRecordFactory()
+
+
+def record_factory(*args, **kwargs):
+    record = old_factory(*args, **kwargs)
+    record.job_id = getattr(record, "job_id", job_id_var.get())
+    return record
+
+
+logging.setLogRecordFactory(record_factory)
+
+
+@task_prerun.connect
+def task_prerun_handler(task_id, task, *args, kwargs, **kw):
+    job_id = kwargs.get("job_id", "-")
+    job_id_var.set(job_id)
+
 
 # Use the CELERY_BROKER_URL from environment or default to the redis service
 broker_url = os.environ.get("CELERY_BROKER_URL", "redis://redis:6379/0")
@@ -25,7 +50,15 @@ celery_app.conf.update(
     broker_transport_options={"visibility_timeout": 3600},
     worker_send_task_events=True,
     task_send_sent_event=True,
-    task_track_started=True,  # Gợi ý nâng cấp: Giúp Flower hiện rõ trạng thái STARTED
+    task_track_started=True,
+    worker_task_log_format=(
+        "[job_id: %(job_id)s] [%(asctime)s: %(levelname)s/%(processName)s] "
+        "%(task_name)s[%(task_id)s]: %(message)s"
+    ),
+    worker_log_format=(
+        "[job_id: %(job_id)s] [%(asctime)s: %(levelname)s/%(processName)s] "
+        "%(message)s"
+    ),
 )
 
 # Global variables for singletons per worker process
