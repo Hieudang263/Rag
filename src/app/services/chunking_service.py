@@ -16,6 +16,8 @@ from langchain_text_splitters import (
     RecursiveCharacterTextSplitter,
 )
 
+from app.services.text_processor import clean_extracted_text
+
 
 class LangChainMultiChunker:
     """
@@ -155,6 +157,7 @@ class Chunker:
         self.chunk_overlap = chunk_overlap
 
     def split(self, text: str, source: str = "") -> SplitResult:
+        text = clean_extracted_text(text)
         docs = self._inner.split(text, source)
         stripped = text.strip()
         chunks: list[ChunkData] = []

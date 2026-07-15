@@ -14,8 +14,8 @@ class Settings:
     collection_name: str = os.getenv("COLLECTION_NAME", "documents")
 
     # --- Chunking ---
-    chunk_size: int = int(os.getenv("CHUNK_SIZE", "500"))
-    chunk_overlap: int = int(os.getenv("CHUNK_OVERLAP", "50"))
+    chunk_size: int = int(os.getenv("CHUNK_SIZE", "1000"))
+    chunk_overlap: int = int(os.getenv("CHUNK_OVERLAP", "150"))
     chunk_strategy: str = os.getenv("CHUNK_STRATEGY", "recursive")
 
     # --- Vector ---
