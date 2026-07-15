@@ -18,7 +18,7 @@ def search_documents(query: str, top_k: int) -> list[SearchResultItem]:
     embedder = OllamaEmbedder()
     client = QdrantClient()
 
-    vector = embedder.embed(query)
+    vector = embedder.embed(query, is_query=True)
     hits = client.search(vector, top_k)
 
     results: list[SearchResultItem] = []

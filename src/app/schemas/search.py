@@ -8,7 +8,7 @@ from typing import Any
 
 from pydantic import BaseModel, Field
 
-MAX_EXCERPT_CHARS = 200
+MAX_EXCERPT_CHARS = 2000
 
 
 class SearchResultItem(BaseModel):

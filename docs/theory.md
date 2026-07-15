@@ -150,4 +150,5 @@ Thay vì liên tục tạo/đóng HTTP Client khiến Bridge Network của WSL b
 **4. Kiến trúc Dual-Model (Tách biệt LLM và Embedding):**
 Thay vì dùng chung một mô hình ngôn ngữ lớn (Generative LLM) cho cả 2 tác vụ, hệ thống cấu hình tách biệt:
 - **Embedding Model (`OLLAMA_EMBED_MODEL`):** Thường sử dụng `nomic-embed-text` (768 chiều). Mô hình này chuyên dụng cho Contrastive Learning, biến văn bản thành vector có mật độ ngữ nghĩa rất cô đặc (high semantic density), tránh tình trạng Asymmetric Semantic Search.
+  > **⚠️ Nomic Embed Task Prefixes:** Kiến trúc của Nomic bắt buộc phải có tiền tố (prefix) để phân biệt ngữ cảnh: `"search_document: "` khi nạp dữ liệu vào DB và `"search_query: "` khi người dùng tìm kiếm. Nếu thiếu prefix, mô hình sẽ bị "lost-in-the-middle" và sinh ra vector mất định hướng, gây sai lệch khi tìm kiếm các đoạn văn ở giữa chunk. Hệ thống đã tự động chèn các tiền tố này ngầm bên dưới `embedding_service`.
 - **Generative Model (`OLLAMA_LLM_MODEL`):** Thường sử dụng `llama3.2` để chuyên đọc prompt và sinh văn bản tự nhiên, không bị vướng bận chuyện phải tính toán vector.
