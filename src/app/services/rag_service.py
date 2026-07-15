@@ -19,14 +19,19 @@ class RagService:
         self.top_k = settings.top_k
         self.timeout = 60.0
 
+        self.system_prompt = (
+            "Bạn là một trợ lý ảo chuyên gia. Hãy trả lời câu hỏi của người dùng "
+            "CHỈ DỰA VÀO các ngữ cảnh (context) được cung cấp bên dưới. "
+            "Nếu ngữ cảnh không chứa thông tin để trả lời, "
+            "hãy nói rõ là bạn không biết, "
+            "tuyệt đối KHÔNG ĐƯỢC bịa đặt thông tin (no hallucination)."
+        )
+
     async def _search_chunks(self, question: str) -> list[dict[str, Any]]:
         """
         Giao tiếp với Vector DB (Qdrant) để lấy top-k chunks liên quan nhất.
         Thực hiện chạy trong threadpool vì embedding_service và qdrant_client
         hiện tại là synchronous.
-        Giả định/để lại comment: Hàm này thay thế hoặc gọi đến logic search_chunks
-        đã làm từ sprint trước, nhưng giữ lại full 'text' của chunk thay vì
-        chỉ lấy excerpt.
         """
 
         def _sync_search() -> list[dict[str, Any]]:
@@ -52,66 +57,125 @@ class RagService:
 
         return await asyncio.to_thread(_sync_search)
 
-    async def ask(
-        self, question: str
-    ) -> tuple[str, list[dict[str, Any]], float, str, dict[str, int]]:
+    def _estimate_token_count(self, text: str) -> int:
         """
-        Xử lý logic RAG: Tìm kiếm chunks, ghép prompt và gọi Ollama.
-        Trả về (answer, sources, latency_ms, model_name, token_usage).
+        Ước lượng số lượng token cho một đoạn văn bản.
+        Sử dụng công thức tính nhanh: trung bình mỗi token tương đương
+        4 ký tự (char_count / 4).
         """
-        start_time = time.perf_counter()
+        if not text:
+            return 0
+        return len(text) // 4
 
-        # 1. Lấy top-k chunks
-        chunks = await self._search_chunks(question)
+    def truncate_context(
+        self, chunks: list[dict[str, Any]], question: str, max_tokens: int = 3000
+    ) -> tuple[list[dict[str, Any]], int]:
+        """
+        Duyệt qua danh sách chunk theo thứ tự (đã được sắp xếp độ liên quan giảm dần).
+        Nếu thêm một chunk làm tổng số token vượt quá `max_tokens`, hệ thống sẽ cắt bỏ
+        chunk đó và các chunk tiếp theo ở cuối danh sách.
+        Trả về danh sách các chunk đã được giữ lại và tổng token ước tính.
+        """
+        # Ước tính trước số lượng token của System Prompt và User Question
+        base_prompt = (
+            f"[System Prompt]\n{self.system_prompt}\n\n"
+            f"[Context]\n\n\n"
+            f"[User Question]\n{question}"
+        )
+        current_tokens = self._estimate_token_count(base_prompt)
 
-        # Chuẩn bị sources cho response
-        sources = [
-            {
-                "chunk_id": c["chunk_id"],
-                "source_file": c["source_file"],
-                "score": c["score"],
-            }
-            for c in chunks
-        ]
+        truncated_chunks = []
+        for i, chunk in enumerate(chunks, 1):
+            chunk_text = f"--- Nguồn {i} [{chunk['source_file']}] ---\n{chunk['text']}"
+            # Cộng thêm token của kí tự nối '\n\n' nếu có nhiều hơn 1 chunk
+            delimiter_tokens = (
+                self._estimate_token_count("\n\n") if truncated_chunks else 0
+            )
+            chunk_tokens = self._estimate_token_count(chunk_text) + delimiter_tokens
 
-        # 2. Ghép nối Prompt
+            if current_tokens + chunk_tokens > max_tokens:
+                logger.info(
+                    "Context window limit reached. "
+                    f"Truncating {len(chunks) - len(truncated_chunks)} chunks."
+                )
+                break
+
+            truncated_chunks.append(chunk)
+            current_tokens += chunk_tokens
+
+        return truncated_chunks, current_tokens
+
+    def build_prompt(self, chunks: list[dict[str, Any]], question: str) -> str:
+        """
+        Ghép System prompt + Context sau khi đã cắt tỉa + Question
+        một cách có cấu trúc rõ ràng.
+        """
         context_texts = []
         for i, c in enumerate(chunks, 1):
             context_texts.append(f"--- Nguồn {i} [{c['source_file']}] ---\n{c['text']}")
 
         context_str = "\n\n".join(context_texts)
 
-        system_prompt = (
-            "Bạn là một trợ lý ảo chuyên gia. Hãy trả lời câu hỏi của người dùng "
-            "CHỈ DỰA VÀO các ngữ cảnh (context) được cung cấp bên dưới. "
-            "Nếu ngữ cảnh không chứa thông tin để trả lời, "
-            "hãy nói rõ là bạn không biết, "
-            "tuyệt đối KHÔNG ĐƯỢC bịa đặt thông tin (no hallucination)."
-        )
-
         prompt = (
-            f"[System Prompt]\n{system_prompt}\n\n"
+            f"[System Prompt]\n{self.system_prompt}\n\n"
             f"[Context]\n{context_str}\n\n"
             f"[User Question]\n{question}"
         )
+        return prompt
 
-        # 3. Gọi Ollama API bằng httpx.AsyncClient với timeout 60s
+    async def ask(
+        self, question: str
+    ) -> tuple[str, list[dict[str, Any]], float, str, dict[str, int]]:
+        """
+        Xử lý logic RAG: Tìm kiếm chunks, cắt bớt context chống tràn,
+        ghép prompt và gọi Ollama.
+        Trả về (answer, sources, latency_ms, model_name, token_usage).
+        """
+        # 1. Lấy top-k chunks
+        chunks = await self._search_chunks(question)
+
+        # 2. Xử lý giới hạn Context (Truncation Logic) giới hạn ở 3000 tokens
+        truncated_chunks, estimated_tokens = self.truncate_context(
+            chunks, question, max_tokens=3000
+        )
+
+        # Chuẩn bị sources cho response từ các chunk đã được giữ lại
+        sources = [
+            {
+                "chunk_id": c["chunk_id"],
+                "source_file": c["source_file"],
+                "score": c["score"],
+            }
+            for c in truncated_chunks
+        ]
+
+        # 3. Ghép nối Prompt hoàn chỉnh
+        prompt = self.build_prompt(truncated_chunks, question)
+
+        # 4. Gọi Ollama API & Đo Latency
         answer = ""
         token_usage = {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}
-
         payload = {"model": self.model_name, "prompt": prompt, "stream": False}
 
         try:
             async with httpx.AsyncClient(timeout=self.timeout) as client:
+                # Đo thời gian thực tế từ trước khi gửi request đến Ollama
+                # cho đến khi nhận response hoàn chỉnh
+                api_start_time = time.perf_counter()
+
                 response = await client.post(
                     f"{self.ollama_url}/api/generate", json=payload
                 )
                 response.raise_for_status()
+
+                api_end_time = time.perf_counter()
+
                 data = response.json()
 
+                # Parse Response từ Ollama
                 answer = data.get("response", "")
 
-                # Trích xuất token usage theo format của Ollama
+                # Trích xuất chính xác token tiêu thụ từ payload response
                 prompt_eval_count = data.get("prompt_eval_count", 0)
                 eval_count = data.get("eval_count", 0)
 
@@ -124,7 +188,7 @@ class RagService:
             logger.error(f"Error calling Ollama API: {e}")
             raise RuntimeError(f"Ollama generation failed: {e}") from e
 
-        end_time = time.perf_counter()
-        latency_ms = (end_time - start_time) * 1000.0
+        # Tính toán latency_ms từ perf_counter
+        latency_ms = (api_end_time - api_start_time) * 1000.0
 
         return answer, sources, latency_ms, self.model_name, token_usage
