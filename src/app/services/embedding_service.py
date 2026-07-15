@@ -40,7 +40,7 @@ class OllamaEmbedder:
 
     def __init__(self) -> None:
         self.base_url = settings.ollama_url
-        self.model = settings.model_name
+        self.model = settings.ollama_embed_model
 
     @retry(
         retry=retry_if_exception(is_transient_error),

@@ -10,7 +10,8 @@ class Settings:
     redis_url: str = os.getenv("REDIS_URL", "redis://localhost:6379/0")
 
     # --- Model & Collection ---
-    model_name: str = os.getenv("MODEL_NAME", "llama3.2")
+    ollama_llm_model: str = os.getenv("OLLAMA_LLM_MODEL", "llama3.2")
+    ollama_embed_model: str = os.getenv("OLLAMA_EMBED_MODEL", "nomic-embed-text")
     collection_name: str = os.getenv("COLLECTION_NAME", "documents")
 
     # --- Chunking ---
@@ -19,7 +20,7 @@ class Settings:
     chunk_strategy: str = os.getenv("CHUNK_STRATEGY", "recursive")
 
     # --- Vector ---
-    vector_size: int = int(os.getenv("VECTOR_SIZE", "3072"))
+    vector_size: int = int(os.getenv("VECTOR_SIZE", "768"))
 
     # --- Retrieval ---
     top_k: int = int(os.getenv("TOP_K", "5"))

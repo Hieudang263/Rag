@@ -58,9 +58,11 @@ cp .env.example .env                 # tạo .env (giá trị mặc định dùn
 docker compose up --build -d         # build + chạy qdrant, ollama, redis, worker, api
 docker compose ps                    # đợi qdrant/ollama healthy
 
-# Pull model (chỉ 1 lần, ~2GB)
-docker exec fpt-ollama ollama pull llama3.2
-docker exec fpt-ollama ollama list   # phải thấy llama3.2:latest
+# Pull model (chỉ 1 lần)
+docker exec -it fpt-ollama ollama pull llama3.2
+docker exec -it fpt-ollama ollama pull nomic-embed-text
+
+docker exec fpt-ollama ollama list   # phải thấy cả hai model
 
 curl http://localhost:8000/ready     # cả 3 dependency ok → sẵn sàng
 ```
@@ -175,4 +177,4 @@ Script tự động có sẵn trong `scripts/`: `test_health.sh`, `test_ingest.s
 | `ModuleNotFoundError: No module named 'app'` | Thiếu pythonpath khi chạy pytest | Chạy từ gốc (pyproject đã có `pythonpath`), hoặc `PYTHONPATH=src pytest ...` |
 | `exec format error` khi chạy `.sh` | File lưu CRLF của Windows | `dos2unix <file>` |
 | OCR không ra text sau khi đổi code | Chưa rebuild image (thiếu tesseract/poppler) | `docker compose up --build -d` |
-| `/ready` báo model lỗi | Chưa pull model Ollama | `docker exec fpt-ollama ollama pull llama3.2` |
+| `/ready` báo model lỗi | Chưa pull model Ollama | `docker exec fpt-ollama ollama pull <model-name>` |

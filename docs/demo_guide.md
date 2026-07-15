@@ -66,7 +66,7 @@ curl http://localhost:6333/healthz
 
 # Kiểm tra AI Model Ollama (cổng 11434 không map ra ngoài để bảo mật)
 docker exec fpt-ollama ollama list
-# Mong đợi: thấy llama3.2:latest hoặc model tương đương
+# Mong đợi: thấy llama3.2:latest và nomic-embed-text:latest
 
 # Kiểm tra Redis Broker
 docker exec fpt-redis redis-cli ping

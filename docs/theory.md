@@ -42,8 +42,8 @@ separators = ["\n\n", "\n", ". ", " "]
 Thuật toán đệ quy: thử tách theo đoạn (`\n\n`) trước; đoạn nào vẫn dài hơn `chunk_size` thì tách theo dòng (`\n`), rồi câu (`. `), rồi từ (` `). Sau đó gộp lại sao cho mỗi chunk gần sát `chunk_size`, với **overlap** ở ranh giới để giữ ngữ cảnh chuyển tiếp.
 
 Hai tham số chính (đọc từ `.env` qua `Settings`):
-- **`CHUNK_SIZE`** — số ký tự tối đa mỗi chunk (mặc định `500`).
-- **`CHUNK_OVERLAP`** — số ký tự trùng giữa 2 chunk liền kề (mặc định `50`).
+- **`CHUNK_SIZE`** — số ký tự tối đa mỗi chunk (mặc định `1000`).
+- **`CHUNK_OVERLAP`** — số ký tự trùng giữa 2 chunk liền kề (mặc định `150`).
 
 > [!NOTE]
 > Ngoài `recursive`, module còn hỗ trợ `strategy="fixed"` (`CharacterTextSplitter`, cắt cứng theo ký tự) và `strategy="semantic"` (`NLTKTextSplitter`, cắt theo câu; lỗi NLTK thì tự fallback về recursive). Chọn qua biến `CHUNK_STRATEGY`.
@@ -52,11 +52,17 @@ Hai tham số chính (đọc từ `.env` qua `Settings`):
 
 Module: [`src/app/services/chunking_service.py`](../src/app/services/chunking_service.py)
 
-- **`LangChainMultiChunker`** — chọn splitter theo `strategy`; validate tham số (`chunk_size > 0`, `chunk_overlap >= 0`, `chunk_overlap < chunk_size`).
+- **`LangChainMultiChunker`** — chọn splitter theo `strategy`; validate tham số (`chunk_size > 0`, `chunk_overlap >= 0`, `chunk_overlap < chunk_size`). Tích hợp sẵn bộ lọc `clean_extracted_text` để dọn dẹp văn bản thô (chuẩn hóa xuống dòng, loại bỏ khoảng trắng rác) trước khi băm.
 - **`Chunker`** — wrapper trả kết quả có cấu trúc; sau khi tách còn **tracking toạ độ** `char_start`/`char_end` của mỗi chunk trong văn bản gốc (phục vụ highlight trên UI sau này).
 - **`ChunkData`** (dataclass) — `index`, `text`, `size`, `char_start`, `char_end`.
 - **`SplitResult`** (dataclass) — `source`, `chunk_size`, `chunk_overlap`, `total_chunks`, `chunks[]`.
 - **`make_chunker_from_settings()`** — khởi tạo `Chunker` từ cấu hình `.env`.
+
+### 1.4 Text Normalization (Làm sạch văn bản)
+Bản thân việc Parsing PDF thường để lại nhiều "rác" (ví dụ: chuỗi bị ngắt bởi nhiều ký tự `\n` riêng lẻ, dư khoảng trắng giữa các dấu câu, hoặc tab lẫn lộn). Hệ thống tích hợp một hàm Text Normalization bằng Regex (trong `src/app/services/text_processor.py`) chạy ngay trước Chunking để:
+- Hợp nhất các từ bị gãy dòng không mong muốn.
+- Chỉ giữ lại các ngắt đoạn lớn (`\n\n`) thực sự có ý nghĩa phân chia ngữ cảnh.
+- Cải thiện mật độ ngữ nghĩa (semantic density) của vector nhúng.
 
 ➡️ Chạy test module này: xem [how_to_run.md → Chunking](how_to_run.md#chunking).
 
@@ -140,3 +146,8 @@ Hệ thống sử dụng thuật toán cắt tỉa (Truncation) duyệt qua các
 
 **3. Connection Pooling (Chống cạn kiệt cổng trên WSL):**
 Thay vì liên tục tạo/đóng HTTP Client khiến Bridge Network của WSL bị tràn cổng (Port exhaustion), hệ thống sử dụng **Singleton `HttpClientManager`** (giới hạn max 100 connections). Client này được quản lý qua **FastAPI Lifespan** (Startup/Shutdown events) để đảm bảo mạng luôn ổn định ngay cả dưới tải cao (Stress test).
+
+**4. Kiến trúc Dual-Model (Tách biệt LLM và Embedding):**
+Thay vì dùng chung một mô hình ngôn ngữ lớn (Generative LLM) cho cả 2 tác vụ, hệ thống cấu hình tách biệt:
+- **Embedding Model (`OLLAMA_EMBED_MODEL`):** Thường sử dụng `nomic-embed-text` (768 chiều). Mô hình này chuyên dụng cho Contrastive Learning, biến văn bản thành vector có mật độ ngữ nghĩa rất cô đặc (high semantic density), tránh tình trạng Asymmetric Semantic Search.
+- **Generative Model (`OLLAMA_LLM_MODEL`):** Thường sử dụng `llama3.2` để chuyên đọc prompt và sinh văn bản tự nhiên, không bị vướng bận chuyện phải tính toán vector.

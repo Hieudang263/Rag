@@ -14,7 +14,7 @@ logger = logging.getLogger(__name__)
 class RagService:
     def __init__(self):
         self.ollama_url = settings.ollama_url
-        self.model_name = settings.model_name
+        self.model_name = settings.ollama_llm_model
         self.top_k = settings.top_k
         self.timeout = 60.0
 

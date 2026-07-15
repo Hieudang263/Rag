@@ -118,7 +118,7 @@ routes/health.py :: health()
 
 ## Luồng 4 — Readiness Check (`GET /ready`)
 
-**Mục đích:** kiểm tra xem Qdrant + Ollama + model đã sẵn sàng chưa.  
+**Mục đích:** kiểm tra xem Qdrant + Ollama + model đã sẵn sàng chưa.
 Docker dùng endpoint này để biết container có thể nhận traffic chưa.
 
 ```
@@ -137,10 +137,13 @@ routes/health.py :: ready()
               │       └── urllib.urlopen(url, timeout=3)
               │           trả về (ok, message, payload_json)
               │
-              ├── _ollama_model_available(payload, model_name)
-              │       └── parse JSON → duyệt danh sách models
-              │           kiểm tra model_name có trong list không
+              ├── _ollama_model_available(payload, settings.ollama_llm_model)
+              │           kiểm tra model sinh text có trong list không
               │           ví dụ: "llama3.2" khớp "llama3.2:latest"
+              │
+              ├── _ollama_model_available(payload, settings.ollama_embed_model)
+              │           kiểm tra model nhúng có trong list không
+              │           ví dụ: "nomic-embed-text" khớp "nomic-embed-text:latest"
               │
               └── trả về dict:
                   {
@@ -156,7 +159,7 @@ Nếu status != "ok" → route trả về HTTP 503
 
 ## Luồng 5 — Chunking API (`POST /ingest/chunk`)
 
-**Mục đích:** client gửi 1 đoạn văn bản, server trả về danh sách chunk.  
+**Mục đích:** client gửi 1 đoạn văn bản, server trả về danh sách chunk.
 Không gọi Ollama hay Qdrant — thuần xử lý text.
 
 ```
@@ -222,7 +225,7 @@ Response:
 
 ## Luồng 6 — Ingestion đầy đủ (`POST /ingest/run`)
 
-**Mục đích:** đọc toàn bộ file từ thư mục, chunk, tạo embedding, lưu vào Qdrant.  
+**Mục đích:** đọc toàn bộ file từ thư mục, chunk, tạo embedding, lưu vào Qdrant.
 Đây là luồng chính và phức tạp nhất của dự án.
 
 ```
@@ -251,7 +254,7 @@ routes/ingest.py :: ingest_run()
               │   client.ensure_collection()
               │     └── _request("GET", "/collections/documents")
               │           nếu HTTP 404 → _request("PUT", "/collections/documents",
-              │                            { vectors: { size: 3072, distance: "Cosine" } })
+              │                            { vectors: { size: 768, distance: "Cosine" } })
               │           nếu đã tồn tại → không làm gì (idempotent)
               │
               ├── ── BƯỚC 3: XỬ LÝ TỪNG FILE (vòng lặp) ───────────────
@@ -266,9 +269,9 @@ routes/ingest.py :: ingest_run()
               │     │   for chunk in split_result.chunks:
               │     │     vector = embedder.embed(chunk.text)
               │     │       └── OllamaEmbedder.embed(text)
-              │     │             ├── json.dumps({"model": "llama3.2", "prompt": text})
-              │     │             ├── urllib.urlopen(POST ollama_url/api/embeddings, timeout=60)
-              │     │             └── trả về data["embedding"]  →  list[float] (3072 chiều)
+              │     │             ├── json.dumps({"model": "nomic-embed-text", "prompt": text})
+              │     │             │
+              │     │             └── trả về data["embedding"]  →  list[float] (768 chiều)
               │     │
               │     │     points.append(QdrantPoint(
               │     │       id      = make_point_id(source, chunk.index),
