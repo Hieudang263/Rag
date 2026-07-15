@@ -546,6 +546,16 @@ PYTHONPATH=src pytest tests/ -v
 
 Toàn bộ logic từ Parser, OCR, Job Store, Lock đều được test độc lập với Mocking (đảm bảo độ phủ mã nguồn cao, an toàn tuyệt đối).
 
+### Kiểm thử RAG Guardrail & Service
+Hệ thống RAG được cô lập hoàn toàn nhờ công cụ `pytest-mock` và cấu trúc `pytest-asyncio`, giúp chạy trên môi trường Linux/WSL mà không cần bật LLM hay Qdrant:
+```bash
+# Kiểm thử logic cắt tỉa token và RAG Pipeline
+pytest tests/test_rag_service.py -v
+
+# Kiểm thử các trường hợp của Confidence Guardrail (Low score, Normal flow, Boundary)
+pytest tests/test_rag_guardrail.py -v
+```
+
 ---
 
 ## 5. Limitations & Next Steps (Hạn chế & Bước tiếp theo)

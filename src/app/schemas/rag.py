@@ -24,3 +24,9 @@ class RagAskResponse(BaseModel):
             "completion_tokens, total_tokens)"
         ),
     )
+    confidence: str = Field(
+        ..., description="Confidence level of the response (e.g., high, medium, low)"
+    )
+    top_score: float = Field(
+        ..., description="The highest relevance score found in the retrieved documents"
+    )

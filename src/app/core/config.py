@@ -23,6 +23,7 @@ class Settings:
 
     # --- Retrieval ---
     top_k: int = int(os.getenv("TOP_K", "5"))
+    rag_min_score: float = float(os.getenv("RAG_MIN_SCORE", "0.65"))
 
     # --- Ingestion ---
     ingest_folder: str = os.getenv("INGEST_FOLDER", "/app/data/inbox")

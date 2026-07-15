@@ -17,7 +17,7 @@ class RagController:
         Nhận request, điều hướng qua service và chuẩn bị response.
         """
         try:
-            answer, sources, latency_ms, model, token_usage = (
+            answer, sources, latency_ms, model, token_usage, confidence, top_score = (
                 await self.rag_service.ask(request.question)
             )
 
@@ -27,6 +27,8 @@ class RagController:
                 latency_ms=latency_ms,
                 model=model,
                 token_usage=token_usage,
+                confidence=confidence,
+                top_score=top_score,
             )
         except Exception as e:
             logger.error(f"Error in RagController.ask: {e}", exc_info=True)

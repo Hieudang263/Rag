@@ -119,9 +119,12 @@ async def test_ask_success(rag_service):
     mock_client.__aenter__.return_value = mock_client
     mock_client.__aexit__.return_value = None
 
-    with patch("httpx.AsyncClient", return_value=mock_client):
-        answer, sources, latency_ms, model_name, token_usage = await rag_service.ask(
-            question
+    with patch(
+        "app.services.rag_service.HttpClientManager"
+    ) as mock_http_client_manager:
+        mock_http_client_manager.get_client.return_value = mock_client
+        answer, sources, latency_ms, model_name, token_usage, confidence, top_score = (
+            await rag_service.ask(question)
         )
 
         assert answer == "This is the answer."
@@ -132,6 +135,8 @@ async def test_ask_success(rag_service):
         assert token_usage["prompt_tokens"] == 26
         assert token_usage["completion_tokens"] == 290
         assert token_usage["total_tokens"] == 316
+        assert confidence == "high"
+        assert top_score == 0.95
 
         # Verify httpx client was called correctly
         mock_client.post.assert_called_once()
@@ -161,6 +166,9 @@ async def test_ask_api_error(rag_service):
     mock_client.__aenter__.return_value = mock_client
     mock_client.__aexit__.return_value = None
 
-    with patch("httpx.AsyncClient", return_value=mock_client):
+    with patch(
+        "app.services.rag_service.HttpClientManager"
+    ) as mock_http_client_manager:
+        mock_http_client_manager.get_client.return_value = mock_client
         with pytest.raises(RuntimeError, match="Ollama generation failed: Timeout"):
             await rag_service.ask(question)

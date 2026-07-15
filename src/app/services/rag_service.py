@@ -3,10 +3,9 @@ import logging
 import time
 from typing import Any
 
-import httpx
-
 from app.clients.qdrant_client import QdrantClient
 from app.core.config import settings
+from app.core.http_client import HttpClientManager
 from app.services.embedding_service import OllamaEmbedder
 
 logger = logging.getLogger(__name__)
@@ -125,16 +124,37 @@ class RagService:
 
     async def ask(
         self, question: str
-    ) -> tuple[str, list[dict[str, Any]], float, str, dict[str, int]]:
+    ) -> tuple[str, list[dict[str, Any]], float, str, dict[str, int], str, float]:
         """
         Xử lý logic RAG: Tìm kiếm chunks, cắt bớt context chống tràn,
         ghép prompt và gọi Ollama.
-        Trả về (answer, sources, latency_ms, model_name, token_usage).
+        Trả về (answer, sources, latency_ms, model_name, token_usage,
+        confidence, top_score).
         """
+        guardrail_start_time = time.perf_counter()
+
         # 1. Lấy top-k chunks
         chunks = await self._search_chunks(question)
 
-        # 2. Xử lý giới hạn Context (Truncation Logic) giới hạn ở 3000 tokens
+        # 2. Guardrail Logic: Chặn nếu điểm số thấp
+        top_score = chunks[0]["score"] if chunks else 0.0
+        if top_score < settings.rag_min_score:
+            logger.info(
+                f"Guardrail triggered: top_score={top_score} < {settings.rag_min_score}"
+            )
+            latency_ms = (time.perf_counter() - guardrail_start_time) * 1000.0
+            return (
+                "Không tìm thấy thông tin đủ tin cậy trong tài liệu "
+                "để trả lời câu hỏi của bạn.",
+                [],
+                latency_ms,
+                self.model_name,
+                {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0},
+                "low",
+                top_score,
+            )
+
+        # 3. Xử lý giới hạn Context (Truncation Logic) giới hạn ở 3000 tokens
         truncated_chunks, estimated_tokens = self.truncate_context(
             chunks, question, max_tokens=3000
         )
@@ -158,37 +178,47 @@ class RagService:
         payload = {"model": self.model_name, "prompt": prompt, "stream": False}
 
         try:
-            async with httpx.AsyncClient(timeout=self.timeout) as client:
-                # Đo thời gian thực tế từ trước khi gửi request đến Ollama
-                # cho đến khi nhận response hoàn chỉnh
-                api_start_time = time.perf_counter()
+            client = HttpClientManager.get_client()
 
-                response = await client.post(
-                    f"{self.ollama_url}/api/generate", json=payload
-                )
-                response.raise_for_status()
+            # Đo thời gian thực tế từ trước khi gửi request đến Ollama
+            # cho đến khi nhận response hoàn chỉnh
+            api_start_time = time.perf_counter()
 
-                api_end_time = time.perf_counter()
+            response = await client.post(
+                f"{self.ollama_url}/api/generate", json=payload, timeout=self.timeout
+            )
+            response.raise_for_status()
 
-                data = response.json()
+            api_end_time = time.perf_counter()
 
-                # Parse Response từ Ollama
-                answer = data.get("response", "")
+            data = response.json()
 
-                # Trích xuất chính xác token tiêu thụ từ payload response
-                prompt_eval_count = data.get("prompt_eval_count", 0)
-                eval_count = data.get("eval_count", 0)
+            # Parse Response từ Ollama
+            answer = data.get("response", "")
 
-                token_usage = {
-                    "prompt_tokens": prompt_eval_count,
-                    "completion_tokens": eval_count,
-                    "total_tokens": prompt_eval_count + eval_count,
-                }
+            # Trích xuất chính xác token tiêu thụ từ payload response
+            prompt_eval_count = data.get("prompt_eval_count", 0)
+            eval_count = data.get("eval_count", 0)
+
+            token_usage = {
+                "prompt_tokens": prompt_eval_count,
+                "completion_tokens": eval_count,
+                "total_tokens": prompt_eval_count + eval_count,
+            }
         except Exception as e:
             logger.error(f"Error calling Ollama API: {e}")
             raise RuntimeError(f"Ollama generation failed: {e}") from e
 
         # Tính toán latency_ms từ perf_counter
         latency_ms = (api_end_time - api_start_time) * 1000.0
+        confidence = "high" if top_score >= 0.8 else "medium"
 
-        return answer, sources, latency_ms, self.model_name, token_usage
+        return (
+            answer,
+            sources,
+            latency_ms,
+            self.model_name,
+            token_usage,
+            confidence,
+            top_score,
+        )

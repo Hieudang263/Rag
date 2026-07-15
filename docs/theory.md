@@ -118,7 +118,25 @@ Bước `parse` trích **plain text** từ nhiều định dạng, tất cả qu
 - **DOCX** — `python-docx` đọc XML trong ZIP (paragraph + cell bảng).
 - **Ảnh** — OCR qua Tesseract (tiền xử lý → segmentation → LSTM/CTC → mô hình ngôn ngữ).
 
-Chi tiết đầy đủ **cơ chế** từng định dạng và pipeline OCR đã có ở tài liệu chuyên sâu:
+chi tiết đầy đủ **cơ chế** từng định dạng và pipeline OCR đã có ở tài liệu chuyên sâu:
 
 ➡️ **[parsing_ocr_theory.md](parsing_ocr_theory.md)**
 ➡️ Chạy test Parsing/OCR: xem [how_to_run.md → Parsing & OCR](how_to_run.md#parsing--ocr).
+
+---
+
+## 5. RAG Module & Confidence Guardrail (tóm tắt)
+
+RAG (Retrieval-Augmented Generation) là bước cuối cùng, nơi người dùng đặt câu hỏi và hệ thống dùng Context (từ Qdrant) để hỏi LLM (Ollama).
+
+**1. Context Truncation (Chống tràn Context Window):**
+Hệ thống sử dụng thuật toán cắt tỉa (Truncation) duyệt qua các chunk theo thứ tự điểm liên quan. Nó ước tính số lượng token bằng heuristic (`char_count // 4`) để giữ ngữ cảnh gửi đi luôn `<= 3000 tokens`. Việc này tránh lỗi tràn bộ nhớ (Context Overflow) và giảm thời gian xử lý vô ích cho mô hình ngôn ngữ.
+
+**2. Confidence Guardrail (Chốt chặn độ tin cậy):**
+Để chống hiện tượng ảo giác (Hallucination) từ mô hình:
+- Trích xuất `top_score` từ các chunk.
+- Nếu `top_score < RAG_MIN_SCORE` (mặc định `0.65`), hệ thống **chặn đứng** truy vấn, không gọi sang Ollama và lập tức trả về: `"Không tìm thấy thông tin đủ tin cậy..."` kèm `confidence="low"`.
+- Việc này giúp tiết kiệm tài nguyên GPU và tăng tốc độ xử lý cho các câu hỏi vô nghĩa.
+
+**3. Connection Pooling (Chống cạn kiệt cổng trên WSL):**
+Thay vì liên tục tạo/đóng HTTP Client khiến Bridge Network của WSL bị tràn cổng (Port exhaustion), hệ thống sử dụng **Singleton `HttpClientManager`** (giới hạn max 100 connections). Client này được quản lý qua **FastAPI Lifespan** (Startup/Shutdown events) để đảm bảo mạng luôn ổn định ngay cả dưới tải cao (Stress test).
