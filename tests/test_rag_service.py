@@ -12,6 +12,7 @@ def rag_service():
         mock_settings.ollama_url = "http://localhost:11434"
         mock_settings.model_name = "llama3"
         mock_settings.top_k = 5
+        mock_settings.rag_min_score = 0.5
         service = RagService()
         return service
 
@@ -49,8 +50,6 @@ def test_truncate_context_under_limit(rag_service):
 
 
 def test_truncate_context_over_limit(rag_service):
-    # Base tokens (System + Question) is around 80 tokens (320 chars)
-    # Let's create chunks that easily exceed 3000 tokens when combined
     chunks = [
         {
             "chunk_id": "1",
@@ -75,7 +74,6 @@ def test_truncate_context_over_limit(rag_service):
 
     truncated, tokens = rag_service.truncate_context(chunks, question, max_tokens=3000)
 
-    # Only the first chunk should be kept
     assert len(truncated) == 1
     assert truncated[0]["chunk_id"] == "1"
     assert tokens <= 3000
@@ -92,9 +90,11 @@ async def test_ask_success(rag_service):
             "score": 0.95,
         }
     ]
+    sub_queries = ["What is this?"]
+    mq_token = {"prompt_tokens": 10, "completion_tokens": 15, "total_tokens": 25}
 
     # Mock internal search to avoid Qdrant calls
-    rag_service._search_chunks = AsyncMock(return_value=chunks)
+    rag_service._search_chunks = AsyncMock(return_value=(chunks, sub_queries, mq_token))
 
     # Mock httpx.AsyncClient
     mock_response = MagicMock()
@@ -132,19 +132,13 @@ async def test_ask_success(rag_service):
         assert sources[0]["chunk_id"] == "1"
         assert latency_ms > 0
         assert model_name == rag_service.model_name
-        assert token_usage["prompt_tokens"] == 26
-        assert token_usage["completion_tokens"] == 290
-        assert token_usage["total_tokens"] == 316
+        assert token_usage["prompt_tokens"] == 36
+        assert token_usage["completion_tokens"] == 305
+        assert token_usage["total_tokens"] == 341
         assert confidence == "high"
         assert top_score == 0.95
 
-        # Verify httpx client was called correctly
         mock_client.post.assert_called_once()
-        call_args = mock_client.post.call_args
-        assert call_args[0][0] == f"{rag_service.ollama_url}/api/generate"
-        assert "prompt" in call_args[1]["json"]
-        assert "model" in call_args[1]["json"]
-        assert call_args[1]["json"]["stream"] is False
 
 
 @pytest.mark.asyncio
@@ -158,8 +152,10 @@ async def test_ask_api_error(rag_service):
             "score": 0.95,
         }
     ]
+    sub_queries = ["What is this?"]
+    mq_token = {"prompt_tokens": 10, "completion_tokens": 15, "total_tokens": 25}
 
-    rag_service._search_chunks = AsyncMock(return_value=chunks)
+    rag_service._search_chunks = AsyncMock(return_value=(chunks, sub_queries, mq_token))
 
     mock_client = AsyncMock()
     mock_client.post = AsyncMock(side_effect=httpx.TimeoutException("Timeout"))

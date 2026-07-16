@@ -42,6 +42,17 @@ class Settings:
     api_host: str = os.getenv("API_HOST", "0.0.0.0")
     api_port: int = int(os.getenv("API_PORT", "8000"))
 
+    # --- Conversational RAG ---
+    rag_min_score: float = float(
+        os.getenv("RAG_MIN_SCORE", "0.5")
+    )  # RAG Guardrail threshold
+    multi_query_word_threshold: int = int(os.getenv("MULTI_QUERY_WORD_THRESHOLD", "15"))
+    chat_session_ttl: int = int(os.getenv("CHAT_SESSION_TTL", "1800"))  # 30 minutes
+    chat_max_turns: int = int(os.getenv("CHAT_MAX_TURNS", "10"))  # Keep 10 turns max
+    chat_window_size: int = int(
+        os.getenv("CHAT_WINDOW_SIZE", "5")
+    )  # Use last 5 turns for LLM prompt
+
     def __post_init__(self):
         if self.chunk_overlap >= self.chunk_size:
             raise ValueError(

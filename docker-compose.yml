@@ -30,13 +30,13 @@ services:
     networks:
       - backend
       - frontend # Cho phép Ollama kết nối Internet để tải mô hình
-    deploy:
-      resources:
-        reservations:
-          devices:
-            - driver: nvidia
-              count: all
-              capabilities: [gpu]
+#    deploy:
+#      resources:
+#        reservations:
+#          devices:
+#            - driver: nvidia
+#              count: all
+#              capabilities: [gpu]
     healthcheck:
       test: ["CMD-SHELL", "bash -c 'cat < /dev/null > /dev/tcp/127.0.0.1/11434'"]
       interval: 20s
@@ -95,6 +95,8 @@ services:
       - "8000:8000"
     volumes:
       - ./data/inbox:/app/data/inbox
+      - ./tests:/app/tests
+      - ./src/app:/app/app
     depends_on:
       qdrant:
         condition: service_healthy
