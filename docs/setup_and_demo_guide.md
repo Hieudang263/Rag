@@ -23,10 +23,8 @@ Môi trường mục tiêu: **Windows + WSL2 + Docker Desktop** (bật WSL Integ
 - **Port**: Ollama `11434`, Qdrant `6333/6334`, API `8000`, Redis `6379`, Flower `5555` — đừng chạy song song bản Windows và container cùng cổng.
 - **Virtualenv**: KHÔNG dùng `.venv` của Windows (`Scripts/python.exe`) trên WSL. Tạo venv riêng cho Linux:
   ```bash
-  python3 -m venv .venv-wsl
-  source .venv-wsl/bin/activate
-  pip install --upgrade pip
-  pip install -r requirements.txt          # requirements.txt ở THƯ MỤC GỐC
+  poetry env use python3
+  poetry install
   ```
 - **CRLF vs LF**: file `.sh` lưu CRLF sẽ lỗi trên WSL. Xử lý:
   ```bash
@@ -86,8 +84,7 @@ Test viết bằng **pytest**, dùng **`fakeredis`** giả lập Redis nên **kh
 `pyproject.toml` đã khai báo `[tool.pytest.ini_options] pythonpath = ["src"]` → chạy pytest từ **thư mục gốc** là đủ.
 
 ```bash
-source .venv-wsl/bin/activate
-pytest tests/ -v                     # chạy toàn bộ test
+poetry run pytest tests/ -v                     # chạy toàn bộ test
 ```
 
 Chi tiết theo từng module (Chạy độc lập để debug nhanh):

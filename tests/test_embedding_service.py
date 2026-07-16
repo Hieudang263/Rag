@@ -27,4 +27,5 @@ def test_ollama_embedder_uses_embed_model(mock_urlopen):
     payload = json.loads(req.data.decode())
 
     assert payload["model"] == expected_model
-    assert payload["prompt"] == text
+    expected_prompt = f"search_document: {text}" if "nomic" in expected_model else text
+    assert payload["prompt"] == expected_prompt

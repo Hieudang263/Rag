@@ -132,7 +132,7 @@ python-docx==1.1.2
 ```
 
 > Sau khi sửa code, phải **rebuild image** (`docker compose up --build`) vì `Dockerfile`
-> `COPY src/app` và `pip install` diễn ra lúc build; compose chỉ mount `data/inbox`.
+> `COPY src/app` và `poetry install` diễn ra lúc build; compose chỉ mount `data/inbox`.
 
 ---
 
