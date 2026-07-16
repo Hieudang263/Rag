@@ -112,7 +112,7 @@ echo -e "${BOLD}▶ Polling: GET /jobs/$JOB_ID${NC}"
 print_cmd "curl -s http://localhost:8000/jobs/$JOB_ID"
 echo -e "${DIM}  (Script tự động gọi mỗi 2 giây — bạn không cần nhập job_id tay.)${NC}\n"
 
-max_retries=60   # 120 giây timeout
+max_retries=120   # 240 giây timeout
 attempt=1
 JOB_RES=""
 

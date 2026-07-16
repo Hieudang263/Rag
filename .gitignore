@@ -35,3 +35,9 @@ WBS_Hội Bàn Tròn.xlsx
 # Runtime ingestion inputs
 data/inbox/*
 !data/inbox/.gitkeep
+
+# Agent files and temporary workspace logs
+.agents/
+git_diff_*.txt
+output.json
+docs/Hieu code/
