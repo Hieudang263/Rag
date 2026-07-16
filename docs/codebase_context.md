@@ -3,10 +3,10 @@
 This document provides a highly detailed, technical overview of the Document Ingestion Pipeline. It goes beyond the high-level architecture to explain *how* the system is implemented, highlighting crucial design patterns, code snippets, and edge cases to give Large Language Models (like Claude) a complete understanding of the codebase without needing to read every file.
 
 ## 1. High-Level Architecture
-- **API (FastAPI):** Exposes REST endpoints (`/ingest/run`, `/ingest/preview`, `/jobs/{job_id}`).
+- **API (FastAPI):** Exposes REST endpoints (`/ingest/run`, `/ingest/preview`, `/jobs/{job_id}`, `/search`, `/rag/chat`).
 - **Worker (Celery):** Handles heavy tasks (Parsing, OCR, Chunking, Embedding).
-- **Redis:** Serves as the message broker for Celery AND a distributed state/lock manager.
-- **Ollama:** Local LLM Server (GPU-accelerated) providing the `llama3.2` embedding model.
+- **Redis:** Serves as the message broker for Celery, a distributed state/lock manager, AND a fast in-memory store for Chat History (Sliding Window).
+- **Ollama:** Local LLM Server (GPU-accelerated) providing the `llama3.2` model for generating answers and vectors.
 - **Qdrant:** Vector database storing `3072`-dimensional vectors.
 
 ## 2. Crucial Design Patterns & Mechanisms
@@ -89,6 +89,46 @@ Because ingestion relies on heavy LLM computations via Ollama, the API avoids sy
 - `POST /ingest/run` triggers the Celery job and immediately returns `{"job_id": "...", "status": "queued"}`.
 - The client must poll `GET /jobs/{job_id}` to check the actual status and get the final `docs_processed` and `docs_failed` counts.
 - **E2E Automation:** A bash script (`scripts/test_e2e_async.sh`) is implemented to automate this entire flow. It automatically extracts the `job_id`, implements a while-loop to poll the `/jobs` endpoint every 2 seconds, parses the JSON status, and outputs a satisfying `[PASS]` / `[FAIL]` trace to the terminal.
+
+### H. Immutable Retry Mechanism & Fault Tolerance
+**File:** `src/app/api/routes/jobs.py` & `scripts/test_retry.sh`
+- If an external dependency like Ollama or Qdrant fails, the worker gracefully catches the exception, marks the specific file as `failed`, updates the job store, and releases the folder lock to prevent deadlocking.
+- The system exposes a `POST /jobs/{failed_job_id}/retry` endpoint. It extracts only the files that failed in the original job and spawns a new Celery task.
+- **Immutable Logs:** The retried job receives a new ID (`retry-<original_uuid>`). The original failed job's history and traceback remain intact in the database for auditing and SRE troubleshooting.
+
+### I. Identity-Based Deduplication
+**File:** `src/app/services/ingest_pipeline.py` & `src/app/services/reader_service.py`
+- Before a file is chunked and embedded (which is extremely expensive), the system calculates an identity hash based on file properties (filename, size, modification time).
+- It queries Qdrant to check if vectors for this file already exist.
+- If they exist AND the `content_hash` matches, it skips processing (`action: skipped_duplicate`), saving massive GPU/CPU resources.
+
+### J. Real-time Monitoring with Celery Flower & Custom UI
+**File:** `docker-compose.yml` & `src/app/core/celery_app.py`
+- The pipeline uses Celery Flower for real-time task monitoring.
+- **Configuration:** Celery is configured with `worker_send_task_events=True`, `task_send_sent_event=True`, and `task_track_started=True` to provide fine-grained, real-time status updates in Flower.
+- **Custom UI:** Flower's standard UI is overhauled using `--inspect-css` to inject modern, dark-mode CSS directly via Docker volumes without altering Flower's core code.
+
+### K. Conversational RAG & Multi-Query Architecture
+**Files:** `src/app/api/routes/chat.py`, `src/app/services/rag_service.py`, `src/app/services/multi_query_service.py`, `src/app/services/memory_service.py`, `src/app/core/ollama_client.py`
+To support intelligent AI chat functionality (`POST /rag/chat`), the system uses a highly resilient 3-pillar design:
+1. **Multi-Query Retrieval:** `MultiQueryService` rewrites complex queries into sub-queries.
+   - **NFC Deduplication:** Normalizes sub-queries to Unicode NFC to strip out semantically identical variations before querying.
+   - **Isolated Concurrency:** Uses `ThreadPoolExecutor` to query Qdrant in parallel. Individual thread failures (e.g., network timeouts) are caught per-future and do not crash the main thread.
+2. **Context Memory (Sliding Window):** `MemoryService` stores history in Redis with atomic Pipeline operations and a strict 30-minute TTL.
+   - **Singleton Pool:** Implements a strict Singleton Redis connection pool, preventing connection exhaustion attacks.
+   - **Leakage Prevention:** Ignores storing sessions if `session_id` is None, and explicitly drops system error responses (via `is_error=True` flags).
+3. **RAG Orchestration & Guardrails:** `RAGService` acts as the orchestrator.
+   - **Dynamic Context Budget:** Measures history length (up to 800 chars) and allocates the massive remaining budget to document chunks.
+   - **RAG Confidence Guardrail:** Enforces `RAG_MIN_SCORE`. If Qdrant returns chunks with scores below this threshold, the pipeline short-circuits to "Tôi không tìm thấy thông tin" and completely skips LLM generation. This drastically cuts LLM hallucination and saves massive compute tokens.
+   - **Centralized HTTP Resilience:** All LLM interactions (embedding and generating) are routed through the new `OllamaClient` singleton. This eliminates `urllib` blocking issues, implements HTTPX connection pooling, and features a robust Exponential Backoff retry mechanism to survive 429/502/503 errors and timeouts gracefully.
+   - **Non-blocking API:** The `/rag/chat` route is designed as a synchronous `def` route, running in Starlette's threadpool to prevent `time.sleep` or `.result()` calls from blocking the main FastAPI event loop.
+
+### L. Distributed Tracing & Log Context UUID
+**Files:** `src/app/core/celery_app.py`
+In a highly concurrent Celery worker environment, debugging specific jobs is difficult without Correlation IDs. The system implements a robust context-tracking mechanism:
+1. **ContextVars Injection:** A `contextvars.ContextVar("job_id")` is utilized in tandem with `logging.setLogRecordFactory` to prepend `[job_id: <UUID>]` to every log emitted by the worker (including Celery's native tracing logs).
+2. **Signal-based Extraction:** Hooks into Celery's `@task_prerun` signal. Crucially, it leverages `inspect.signature` to accurately bind and extract the `job_id` from either positional `args` or keyword `kwargs`. It also includes a **`bind=True` defense mechanism** that automatically strips the `self` parameter from the signature before binding, preventing argument-shifting bugs where `job_id` accidentally assumes the value of an adjacent argument.
+3. **Anti-Leakage Cleanup:** Hooks into `@task_postrun` to explicitly reset the context variable, strictly preventing UUID leakage (Log Pollution) between tasks due to Celery's worker-process reuse.
 
 ## 3. Directory Layout Deep-Dive
 - `src/app/api/`: FastAPI routes (`/ingest/run` triggers Celery; `/ingest/preview` runs `parser_service` synchronously).
