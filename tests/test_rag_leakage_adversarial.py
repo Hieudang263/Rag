@@ -1,5 +1,5 @@
 import json
-from unittest.mock import MagicMock
+from unittest.mock import AsyncMock, MagicMock
 
 import fakeredis
 import pytest
@@ -40,13 +40,18 @@ def mock_rag_dependencies(mocker):
         "app.services.rag_service.MultiQueryService.retrieve_and_merge",
         return_value=([mock_chunk], ["query_1"], {}),
     )
+    mock_response = MagicMock()
+    mock_response.json.return_value = {
+        "response": "The policy is standard.",
+        "prompt_eval_count": 5,
+        "eval_count": 8,
+    }
+    mock_response.raise_for_status = MagicMock()
+    mock_client = AsyncMock()
+    mock_client.post = AsyncMock(return_value=mock_response)
     mocker.patch(
-        "app.services.rag_service.OllamaClient.call_with_retry",
-        return_value={
-            "response": "The policy is standard.",
-            "prompt_eval_count": 5,
-            "eval_count": 8,
-        },
+        "app.services.rag_service.HttpClientManager.get_client",
+        return_value=mock_client,
     )
 
 

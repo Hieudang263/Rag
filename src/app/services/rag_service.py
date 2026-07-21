@@ -42,6 +42,7 @@ class RagService:
                 chunks.append(
                     {
                         "chunk_id": r.chunk_id,
+                        "doc_id": r.doc_id,
                         "source_file": r.source_file,
                         "text": r.excerpt,
                         "score": r.score,
@@ -128,7 +129,9 @@ class RagService:
 
     async def ask(
         self, question: str, history: list[dict] | None = None, top_k: int = 5
-    ) -> tuple[str, list[dict[str, Any]], float, str, dict[str, int], str, float]:
+    ) -> tuple[
+        str, list[dict[str, Any]], float, str, dict[str, int], str, float, list[str]
+    ]:
         guardrail_start_time = time.perf_counter()
 
         chunks, sub_queries, mq_token_usage = await self._search_chunks(question, top_k)
@@ -148,20 +151,26 @@ class RagService:
                 mq_token_usage,
                 "low",
                 top_score,
+                sub_queries,
             )
 
         truncated_chunks, estimated_tokens = self.truncate_context(
             chunks, question, history, max_tokens=3000
         )
 
+        # 3.2.1: mỗi source đủ 5 trường, excerpt là text GỐC của chunk (≤200),
+        # KHÔNG do LLM sinh. 3.2.2: sắp xếp giảm dần theo score.
         sources = [
             {
-                "chunk_id": c["chunk_id"],
                 "source_file": c["source_file"],
-                "score": c["score"],
+                "doc_id": c.get("doc_id", ""),
+                "chunk_id": c["chunk_id"],
+                "score": round(c["score"], 4),
+                "excerpt": c.get("text", "")[:200],
             }
             for c in truncated_chunks
         ]
+        sources.sort(key=lambda s: s["score"], reverse=True)
 
         prompt = self.build_prompt(truncated_chunks, question, history)
 
@@ -213,4 +222,5 @@ class RagService:
             token_usage,
             confidence,
             top_score,
+            sub_queries,
         )
