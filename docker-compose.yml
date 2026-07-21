@@ -96,7 +96,20 @@ services:
     depends_on:
       redis:
         condition: service_healthy
-    command: python -m celery -A app.core.celery_app beat --loglevel=info
+    # rm pidfile cũ (tránh lỗi "pidfile exists" khi restart trong cùng container),
+    # rồi exec beat để nó thành PID chính, ghi pidfile phục vụ healthcheck.
+    command: >
+      sh -c "rm -f /tmp/celerybeat.pid &&
+      exec python -m celery -A app.core.celery_app beat --loglevel=info
+      --pidfile=/tmp/celerybeat.pid"
+    healthcheck:
+      # Liveness: pidfile tồn tại (test -f, guard sạch) + PID beat còn sống
+      # (kill -0, builtin của sh — không cần procps). Nhẹ, chạy ~1ms.
+      test: ["CMD-SHELL", "test -f /tmp/celerybeat.pid && kill -0 $$(cat /tmp/celerybeat.pid)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
     networks:
       - ragnet
 

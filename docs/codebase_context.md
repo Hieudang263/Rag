@@ -157,11 +157,12 @@ In a highly concurrent Celery worker environment, debugging specific jobs is dif
   - `NullReranker` (Pass-through): Returns raw Hybrid RRF ordering when `RERANKER_TYPE=none`.
 - **Graceful Fallback:** `RerankerFactory` automatically falls back to `NullReranker` if network or API errors occur, preventing service outages.
 
-### Q. One-Command Bootstrapper & Makefile Automation
-**Files:** `Makefile` & `run_project.sh`
+### Q. One-Command Bootstrapper & Celery Beat Liveness Healthcheck
+**Files:** `Makefile`, `run_project.sh`, `docker-compose.yml`
 - Provides an enterprise-grade `Makefile` with targets (`make up`, `make check`, `make models`, `make ingest`, `make wait-health`, `make test`, `make clean`).
 - `run_project.sh` provides a single-command wrapper executing `make up` for users unfamiliar with `make`.
 - Automatically checks environment (WSL2, Docker daemon, memory), launches the stack (`docker compose up -d`), waits for `/ready`, verifies and pulls required Ollama models (`llama3.2` & `nomic-embed-text`), and triggers initial document ingestion.
+- **Celery Beat Liveness Probe:** Uses a lightweight shell-builtin healthcheck (`test -f /tmp/celerybeat.pid && kill -0 $$(cat /tmp/celerybeat.pid)`) to verify process liveness without spawning a heavy Python interpreter VM or pinging workers, executing in ~1ms.
 
 ## 3. Directory Layout Deep-Dive
 - `src/app/api/`: FastAPI routes (`/ingest/run` triggers Celery; `/ingest/preview` runs `parser_service` synchronously; `/rag/stream` for SSE chat).
