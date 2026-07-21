@@ -31,7 +31,7 @@ class OllamaClient:
         cls,
         endpoint: str,
         payload: dict[str, Any],
-        max_retries: int = 2,
+        max_retries: int = 5,
     ) -> dict[str, Any]:
         """
         Gọi REST API của Ollama (vd: /api/generate, /api/embeddings).

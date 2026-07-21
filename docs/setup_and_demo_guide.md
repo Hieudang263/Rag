@@ -203,7 +203,7 @@ bash scripts/test_hardening_e2e.sh
 **Tính năng:** Trả về câu trả lời dưới dạng luồng dữ liệu Server-Sent Events (SSE), giúp UI hiển thị chữ nhảy từng từ thời gian thực (typewriter effect).
 ```bash
 # Chạy script demo streaming trực tiếp trên Terminal:
-python3 scripts/test_streaming.py
+python3 scripts/test_chat_e2e.py
 ```
 *Hoặc gọi cURL xem luồng dữ liệu thô (raw SSE):*
 ```bash
@@ -227,12 +227,43 @@ curl -N -X POST http://localhost:8000/rag/stream \
 
 ---
 
-## 5. Hạn chế & Bước tiếp theo (Next Steps)
+## 5. Các tính năng đã hoàn thiện trong phiên bản này
 
-1. **Sprint tiếp theo (RAG & Rerank):**
-   * Xây dựng `/rag/ask` — ghép các chunk mà `/search` tìm được thành ngữ cảnh, đưa cho Ollama sinh câu trả lời kèm trích dẫn.
-   * **Cài đặt Celery Rerank Task:** Thêm một task chuyên biệt dùng Cross-Encoder để xếp hạng lại độ liên quan của các chunks.
-2. **Nâng cấp Tìm kiếm Lai (Hybrid Search):**
-   * Cấu hình thêm Sparse Vector (BM25) trong Qdrant kết hợp thuật toán RRF.
-3. **Bảo mật:** Bổ sung API Key cho các endpoint nhạy cảm.
-4. **Giao diện (UI):** Tích hợp Open WebUI hoặc giao diện Chat tùy chỉnh.
+Dưới đây là danh sách các tính năng **đã được implement thành công** trong source code:
+
+### RAG Pipeline & RAG Core
+- **Endpoint RAG Core:** Dựng endpoint `POST /rag/ask` nhận `{question}`; sử dụng `httpx` async client gọi Ollama; ghép system prompt + context (lấy top-k chunk từ hàm search) + question theo cấu trúc thống nhất.
+- **Quản lý Context Window:** Xử lý giới hạn context: nếu tổng token ước tính > 3000 → tự động truncate bớt chunk cuối; parse câu trả lời và số lượng token (usage) từ JSON response của Ollama; đo `latency_ms`.
+- **RAG Confidence Guardrail (Nâng cao):** Kiểm tra `top_score` < `RAG_MIN_SCORE` TRƯỚC khi gọi Ollama → trả về "không tìm thấy", tiết kiệm chi phí gọi LLM.
+- **Trích dẫn (Citations):** Gắn danh sách `sources[]` vào response, mỗi phần tử gồm `{source_file, doc_id, chunk_id, score, excerpt}` trích xuất trực tiếp từ các chunk gốc.
+- **Ranking Guardrail:** Sắp xếp `sources` theo điểm `score` giảm dần; khi mức độ tự tin thấp → tự động set `sources = []`.
+- **Multi-query retrieval:** Với câu hỏi phức tạp (nhiều từ), LLM tự sinh 2-3 sub-query đơn giản hơn; retrieve độc lập cho từng sub-query.
+- **Deduplicate:** Loại bỏ trùng lặp kết quả theo `chunk_id`; ghi log và lưu các `sub_queries` đã dùng vào metadata của response.
+- **Graceful Empty-Index:** Xử lý khi DB rỗng: `POST /rag/ask` sẽ trả về message báo chưa có dữ liệu ngay (không gọi LLM).
+
+### Conversational Memory (Nhớ hội thoại)
+- **Stateful Chat:** Dựng endpoint `POST /rag/chat` nhận `{session_id, question}`; lưu history trên Redis List (`session:{id}:history`) với cơ chế TTL 30 phút.
+- **Sliding Window:** Tự động lấy 5 lượt hội thoại gần nhất đưa vào prompt, giúp LLM có thể hiểu và tham chiếu nội dung câu trước trong cùng một phiên chat.
+
+### Observability & Logging
+- **Token Tracking:** Parse chính xác `prompt_eval_count` và `eval_count` từ raw JSON của Ollama → trả về dict `token_usage {prompt_tokens, completion_tokens, total_tokens}` trong response `/rag/ask`.
+- **Readiness Probe:** Dựng endpoint `GET /ready` verify kết nối trực tiếp đến Qdrant và Ollama (phân biệt rõ liveness vs readiness).
+- **Structured JSON Logging:** Cấu hình logger xuất định dạng JSON trên toàn hệ thống; tự động gắn `X-Request-ID` vào mọi dòng log giúp tracing dễ dàng.
+- **Request Tracing:** Dùng Middleware đảm bảo `X-Request-ID` xuất hiện đồng nhất trên cả server log lẫn HTTP Headers trả về cho Client.
+
+### Docker Compose & Deployment
+- **Healthcheck:** Bổ sung khối `healthcheck` gọi thẳng vào endpoint `/ready` cho service `api` ngay trong `docker-compose.yml`.
+- **Bootstrapper:** Setup kịch bản khởi động một chạm (`bootstrap.sh`), tự động hóa quá trình kiểm tra mạng và pull model cho Ollama.
+
+### Tự Động Hóa Kiểm Thử (Testing)
+- **CLI Q&A Testing:** Viết script `test_rag.sh` mô phỏng kịch bản Q&A end-to-end (ingest → ask → verify citation) qua dòng lệnh.
+- **Python E2E Test:** Lập trình kịch bản E2E Test tự động bằng Python (`test_chat_e2e.py`).
+
+---
+
+## 6. Hạn chế & Bước tiếp theo (Next Steps)
+
+1. Triển khai **Semantic Caching** để lưu cache các câu trả lời trên Redis.
+2. Nâng cấp RAG lên **RAG Fusion (RRF)** và **HyDE (Hypothetical Document Embeddings)**.
+3. Thiết lập API thu thập **Metrics** cho Prometheus (`/metrics/basic`).
+4. Cấu hình **Giới hạn Tài nguyên (Resource Constraints)** cho các container.

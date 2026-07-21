@@ -10,7 +10,7 @@ Qdrant, còn Embedder vẫn chạy thật để estimate chính xác số chunk 
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import datetime
 from typing import Any
 
 from app.clients.qdrant_client import QdrantPoint, make_doc_id, make_point_id
@@ -67,7 +67,7 @@ def process_document_file(
     old_vector_count = qdrant_client.count_by_source(source) if existing else 0
     doc_id = existing.get("doc_id") if existing else make_doc_id(source)
     version = int(existing.get("version", 0)) + 1 if existing else 1
-    ingest_date = datetime.now(timezone.utc).isoformat()
+    ingest_date = datetime.now().astimezone().isoformat()
 
     points: list[QdrantPoint] = []
     BATCH_SIZE = 100
