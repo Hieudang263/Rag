@@ -53,11 +53,17 @@ class ChatRequest(BaseModel):
 
 
 class SourceItem(BaseModel):
-    """Thông tin nguồn trích dẫn."""
+    """Thông tin nguồn trích dẫn (5 trường, excerpt là text gốc của chunk)."""
 
     source_file: str
+    doc_id: str
     chunk_id: str
     score: float
+    excerpt: str = Field(
+        ...,
+        max_length=200,
+        description="Đoạn trích text GỐC của chunk (≤ 200 ký tự), không do LLM sinh.",
+    )
 
 
 class ChatResponse(BaseModel):
@@ -142,8 +148,10 @@ def rag_chat(body: ChatRequest) -> ChatResponse:
     sources = [
         SourceItem(
             source_file=s["source_file"],
+            doc_id=s["doc_id"],
             chunk_id=s["chunk_id"],
             score=s["score"],
+            excerpt=s["excerpt"],
         )
         for s in result.get("sources", [])
     ]

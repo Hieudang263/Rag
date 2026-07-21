@@ -111,14 +111,19 @@ class RAGService:
             + gen_token_usage.get("total_tokens", 0),
         }
 
+        # 3.2.1: mỗi source đủ 5 trường, excerpt là text GỐC của chunk (≤200),
+        # KHÔNG do LLM sinh. 3.2.2: sắp xếp giảm dần theo score.
         sources = [
             {
                 "source_file": c.source_file,
+                "doc_id": c.doc_id,
                 "chunk_id": c.chunk_id,
                 "score": round(c.score, 4),
+                "excerpt": c.excerpt,
             }
             for c in chunks
         ]
+        sources.sort(key=lambda s: s["score"], reverse=True)
         latency_ms = (time.perf_counter() - start_time) * 1000.0
 
         return {
