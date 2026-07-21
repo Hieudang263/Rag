@@ -87,9 +87,21 @@ class ChatResponse(BaseModel):
         default=0.0,
         description="Thời gian thực thi truy vấn (millisecond).",
     )
+    model: str = Field(
+        default="",
+        description="Tên model LLM đã dùng để sinh câu trả lời.",
+    )
     token_usage: dict = Field(
         default_factory=dict,
         description="Số lượng token đã dùng.",
+    )
+    confidence: str = Field(
+        default="",
+        description="Mức độ tin cậy: high / medium / low.",
+    )
+    top_score: float = Field(
+        default=0.0,
+        description="Điểm tương đồng cao nhất trong các chunk retrieve.",
     )
 
 
@@ -132,21 +144,26 @@ async def rag_chat(body: ChatRequest) -> ChatResponse:
     if body.session_id is not None:
         history = memory.get_window(body.session_id)
 
-    # 2. RAG pipeline (RagService.ask là async, trả tuple 7 phần tử).
+    # 2. RAG pipeline (RagService.ask là async, trả tuple 8 phần tử).
     #    Khi Ollama lỗi, ask() raise RuntimeError → xử lý graceful, không lưu Redis.
     is_error = False
     sources_raw: list[dict] = []
     token_usage: dict = {}
     latency_ms = 0.0
+    model = settings.ollama_llm_model
+    confidence = ""
+    top_score = 0.0
+    sub_queries: list[str] = []
     try:
         (
             answer,
             sources_raw,
             latency_ms,
-            _model,
+            model,
             token_usage,
-            _confidence,
-            _top_score,
+            confidence,
+            top_score,
+            sub_queries,
         ) = await rag.ask(
             question=body.question,
             history=history,
@@ -159,6 +176,7 @@ async def rag_chat(body: ChatRequest) -> ChatResponse:
             "vui lòng thử lại sau ít phút."
         )
         is_error = True
+        confidence = "error"
 
     # 3. Lưu lượt hội thoại mới (Chỉ lưu nếu có session_id,
     # có câu trả lời, và KHÔNG PHẢI lỗi hệ thống)
@@ -181,7 +199,10 @@ async def rag_chat(body: ChatRequest) -> ChatResponse:
         session_id=body.session_id,
         answer=answer,
         sources=sources,
-        sub_queries=[],
+        sub_queries=sub_queries,
         latency_ms=latency_ms,
+        model=model,
         token_usage=token_usage,
+        confidence=confidence,
+        top_score=top_score,
     )

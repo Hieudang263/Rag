@@ -12,8 +12,8 @@ app.include_router(router)
 client = TestClient(app)
 
 
-# RagService.ask (async) trả tuple 7 phần tử:
-# (answer, sources, latency_ms, model, token_usage, confidence, top_score)
+# RagService.ask (async) trả tuple 8 phần tử:
+# (answer, sources, latency_ms, model, token_usage, confidence, top_score, sub_queries)
 _ASK_OK = (
     "Test Answer",
     [],
@@ -22,6 +22,7 @@ _ASK_OK = (
     {},
     "high",
     0.9,
+    [],
 )
 
 

@@ -17,9 +17,16 @@ class RagController:
         Nhận request, điều hướng qua service và chuẩn bị response.
         """
         try:
-            answer, sources, latency_ms, model, token_usage, confidence, top_score = (
-                await self.rag_service.ask(request.question)
-            )
+            (
+                answer,
+                sources,
+                latency_ms,
+                model,
+                token_usage,
+                confidence,
+                top_score,
+                _sub_queries,
+            ) = await self.rag_service.ask(request.question)
 
             return RagAskResponse(
                 answer=answer,

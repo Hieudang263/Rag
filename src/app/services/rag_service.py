@@ -129,7 +129,9 @@ class RagService:
 
     async def ask(
         self, question: str, history: list[dict] | None = None, top_k: int = 5
-    ) -> tuple[str, list[dict[str, Any]], float, str, dict[str, int], str, float]:
+    ) -> tuple[
+        str, list[dict[str, Any]], float, str, dict[str, int], str, float, list[str]
+    ]:
         guardrail_start_time = time.perf_counter()
 
         chunks, sub_queries, mq_token_usage = await self._search_chunks(question, top_k)
@@ -149,6 +151,7 @@ class RagService:
                 mq_token_usage,
                 "low",
                 top_score,
+                sub_queries,
             )
 
         truncated_chunks, estimated_tokens = self.truncate_context(
@@ -219,4 +222,5 @@ class RagService:
             token_usage,
             confidence,
             top_score,
+            sub_queries,
         )

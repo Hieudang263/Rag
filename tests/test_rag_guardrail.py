@@ -50,6 +50,7 @@ async def test_guardrail_triggered_low_score(rag_service):
             token_usage,
             confidence,
             top_score,
+            sub_queries,
         ) = await rag_service.ask(question)
 
         # Kiểm tra kết quả guardrail
@@ -109,6 +110,7 @@ async def test_guardrail_normal_flow(rag_service):
             token_usage,
             confidence,
             top_score,
+            sub_queries,
         ) = await rag_service.ask(question)
 
         assert answer == "Valid answer"
@@ -168,6 +170,7 @@ async def test_guardrail_boundary_value(rag_service):
             token_usage,
             confidence,
             top_score,
+            sub_queries,
         ) = await rag_service.ask(question)
 
         assert answer == "Boundary answer"
