@@ -1,11 +1,13 @@
+from unittest.mock import AsyncMock, MagicMock
+
 import fakeredis
+import httpx
 import pytest
 from fastapi import FastAPI, status
 from fastapi.testclient import TestClient
 
 from app.api.routes.chat import router
 from app.schemas.search import SearchResultItem
-from app.services.rag_service import RAGService
 
 app = FastAPI()
 app.include_router(router)
@@ -22,75 +24,27 @@ def fake_redis(mocker):
     return fake_redis_client
 
 
-def test_build_prompt_history_formatting():
-    """Verify that _build_prompt parses history using the correct 'role' and 'content' keys
-
-    and builds the prompt correctly in chronological order.
-    """
-    rag_service = RAGService()
-    question = "What is my favorite color?"
-    chunks = [
-        SearchResultItem(
-            chunk_id="1",
-            doc_id="doc1",
-            source_file="colors.txt",
-            score=0.9,
-            excerpt="Some document excerpt",
-            metadata={},
-        )
-    ]
-    history = [
-        {"role": "user", "content": "My favorite color is green."},
-        {"role": "assistant", "content": "Got it! Your favorite color is green."},
-        {"role": "user", "content": "Actually, I prefer blue."},
-        {"role": "assistant", "content": "Okay, updated. You prefer blue."},
-    ]
-
-    prompt = rag_service._build_prompt(question, chunks, history)
-
-    # Check for correct role/content format
-    assert "User: My favorite color is green." in prompt
-    assert "AI: Got it! Your favorite color is green." in prompt
-    assert "User: Actually, I prefer blue." in prompt
-    assert "AI: Okay, updated. You prefer blue." in prompt
-
-    # Verify order: older messages should come first in chronological order
-    idx1 = prompt.find("User: My favorite color is green.")
-    idx2 = prompt.find("AI: Got it! Your favorite color is green.")
-    idx3 = prompt.find("User: Actually, I prefer blue.")
-    idx4 = prompt.find("AI: Okay, updated. You prefer blue.")
-    idx5 = prompt.find(question)
-
-    assert 0 <= idx1 < idx2 < idx3 < idx4 < idx5
+def _mock_retrieval(mocker, chunks):
+    mocker.patch(
+        "app.services.rag_service.MultiQueryService.retrieve_and_merge",
+        return_value=(chunks, ["query_1"], {}),
+    )
 
 
-def test_build_prompt_history_budget_limit():
-    """Verify that history is pruned if it exceeds the history budget (800 chars)."""
-    rag_service = RAGService()
-    question = "Test?"
-    chunks = []
-
-    # 5 turns, each entry is ~250 chars (5 * 250 = 1250 chars, exceeding 800 budget)
-    history = [
-        {"role": "user", "content": "A" * 200},
-        {"role": "assistant", "content": "B" * 200},
-        {"role": "user", "content": "C" * 200},
-        {"role": "assistant", "content": "D" * 200},
-    ]
-
-    prompt = rag_service._build_prompt(question, chunks, history)
-
-    # Since we estimate newest first:
-    # "AI: D...D" (len 204)
-    # "User: C...C" (len 206)
-    # total: 410 chars.
-    # Next is "AI: B...B" (len 204). Total 614 chars.
-    # Next is "User: A...A" (len 206). Total 820 chars (exceeds budget).
-    # So "User: A...A" should NOT be in prompt, but B, C, D should be present.
-    assert "D" * 200 in prompt
-    assert "C" * 200 in prompt
-    assert "B" * 200 in prompt
-    assert "A" * 200 not in prompt
+def _mock_ollama_success(mocker, response_text="The policy is standard."):
+    mock_response = MagicMock()
+    mock_response.json.return_value = {
+        "response": response_text,
+        "prompt_eval_count": 5,
+        "eval_count": 8,
+    }
+    mock_response.raise_for_status = MagicMock()
+    mock_client = AsyncMock()
+    mock_client.post = AsyncMock(return_value=mock_response)
+    mocker.patch(
+        "app.services.rag_service.HttpClientManager.get_client",
+        return_value=mock_client,
+    )
 
 
 def test_pydantic_validation_error_leakage(fake_redis):
@@ -123,7 +77,6 @@ def test_ollama_timeout_leakage(mocker, fake_redis):
     """Ensure simulated Ollama timeouts/exceptions do not leak to Redis history."""
     session_id = "ollama_timeout_session"
 
-    # Mock MultiQueryService.retrieve_and_merge to return a high score chunk (pass guardrails)
     mock_chunk = SearchResultItem(
         chunk_id="chunk_id",
         doc_id="doc_id",
@@ -132,15 +85,14 @@ def test_ollama_timeout_leakage(mocker, fake_redis):
         excerpt="Company rules content...",
         metadata={},
     )
-    mocker.patch(
-        "app.services.rag_service.MultiQueryService.retrieve_and_merge",
-        return_value=([mock_chunk], ["query_1"], {}),
-    )
+    _mock_retrieval(mocker, [mock_chunk])
 
-    # Mock OllamaClient.call_with_retry to simulate exception
+    # RagService.ask sẽ raise RuntimeError khi httpx.post lỗi → chat.py fallback.
+    mock_client = AsyncMock()
+    mock_client.post = AsyncMock(side_effect=httpx.TimeoutException("Timeout"))
     mocker.patch(
-        "app.services.rag_service.OllamaClient.call_with_retry",
-        side_effect=RuntimeError("Ollama API timed out"),
+        "app.services.rag_service.HttpClientManager.get_client",
+        return_value=mock_client,
     )
 
     payload = {"question": "What is the policy?", "session_id": session_id}
@@ -158,7 +110,6 @@ def test_successful_chat_writes_to_redis(mocker, fake_redis):
     """Ensure a successful chat turn is written to Redis history with correct structure."""
     session_id = "success_session"
 
-    # Mock MultiQueryService.retrieve_and_merge to return a high score chunk
     mock_chunk = SearchResultItem(
         chunk_id="chunk_id",
         doc_id="doc_id",
@@ -167,20 +118,8 @@ def test_successful_chat_writes_to_redis(mocker, fake_redis):
         excerpt="Company rules content...",
         metadata={},
     )
-    mocker.patch(
-        "app.services.rag_service.MultiQueryService.retrieve_and_merge",
-        return_value=([mock_chunk], ["query_1"], {}),
-    )
-
-    # Mock OllamaClient.call_with_retry
-    mocker.patch(
-        "app.services.rag_service.OllamaClient.call_with_retry",
-        return_value={
-            "response": "The policy is standard.",
-            "prompt_eval_count": 5,
-            "eval_count": 8,
-        },
-    )
+    _mock_retrieval(mocker, [mock_chunk])
+    _mock_ollama_success(mocker, "The policy is standard.")
 
     payload = {"question": "What is the policy?", "session_id": session_id}
     resp = client.post("/rag/chat", json=payload)

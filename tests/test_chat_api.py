@@ -1,3 +1,5 @@
+from unittest.mock import AsyncMock
+
 import fakeredis
 import pytest
 from fastapi import FastAPI
@@ -10,19 +12,25 @@ app.include_router(router)
 client = TestClient(app)
 
 
+# RagService.ask (async) trả tuple 7 phần tử:
+# (answer, sources, latency_ms, model, token_usage, confidence, top_score)
+_ASK_OK = (
+    "Test Answer",
+    [],
+    100.0,
+    "llama3",
+    {},
+    "high",
+    0.9,
+)
+
+
 @pytest.fixture(autouse=True)
 def mock_dependencies(mocker):
-    # Mock RAGService
-    mock_rag = mocker.patch("app.api.routes.chat.RAGService")
+    # Mock RagService (async ask)
+    mock_rag = mocker.patch("app.api.routes.chat.RagService")
     mock_rag_instance = mock_rag.return_value
-    mock_rag_instance.ask.return_value = {
-        "answer": "Test Answer",
-        "sources": [],
-        "sub_queries": [],
-        "latency_ms": 100.0,
-        "token_usage": {},
-        "is_error": False,
-    }
+    mock_rag_instance.ask = AsyncMock(return_value=_ASK_OK)
 
     # Mock MemoryService to use FakeRedis
     fake_redis_client = fakeredis.FakeRedis(decode_responses=True)
@@ -71,17 +79,10 @@ def test_session_none_does_not_save_to_redis(mock_dependencies):
 def test_is_error_does_not_save_to_redis(mocker, mock_dependencies):
     fake_redis_client = mock_dependencies
 
-    # Overwrite the mock to return is_error = True
-    mock_rag = mocker.patch("app.api.routes.chat.RAGService")
+    # Overwrite the mock: RagService.ask raise RuntimeError → chat.py fallback + không lưu.
+    mock_rag = mocker.patch("app.api.routes.chat.RagService")
     mock_rag_instance = mock_rag.return_value
-    mock_rag_instance.ask.return_value = {
-        "answer": "Hệ thống AI đang xử lý quá nhiều yêu cầu, vui lòng thử lại sau ít phút.",
-        "sources": [],
-        "sub_queries": [],
-        "latency_ms": 100.0,
-        "token_usage": {},
-        "is_error": True,
-    }
+    mock_rag_instance.ask = AsyncMock(side_effect=RuntimeError("Ollama down"))
 
     session_id = "error_test_session"
     resp = client.post(

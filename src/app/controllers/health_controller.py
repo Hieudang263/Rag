@@ -93,7 +93,15 @@ def get_readiness(config: Settings = settings) -> dict[str, object]:
     ollama_ok, ollama_message, ollama_payload = _check_http(
         f"{config.ollama_url}/api/tags"
     )
-    model_ok, model_message = _ollama_model_available(ollama_payload, config.model_name)
+    llm_ok, llm_message = _ollama_model_available(
+        ollama_payload, config.ollama_llm_model
+    )
+    embed_ok, embed_message = _ollama_model_available(
+        ollama_payload, config.ollama_embed_model
+    )
+
+    model_ok = llm_ok and embed_ok
+    model_message = f"LLM: {llm_message} | Embed: {embed_message}"
 
     ready = qdrant_ok and ollama_ok and model_ok
     return {

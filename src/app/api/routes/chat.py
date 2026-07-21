@@ -6,12 +6,16 @@ Endpoint chính cho tính năng hỏi đáp AI (RAG) có nhớ hội thoại.
 
 from __future__ import annotations
 
+import logging
+
 from fastapi import APIRouter, status
 from pydantic import BaseModel, Field, field_validator
 
 from app.core.config import settings
 from app.services.memory_service import MemoryService
-from app.services.rag_service import RAGService
+from app.services.rag_service import RagService
+
+logger = logging.getLogger(__name__)
 
 router = APIRouter(tags=["rag"])
 
@@ -111,15 +115,15 @@ class ChatResponse(BaseModel):
         "bằng LLM. Session tự động hết hạn sau 30 phút không hoạt động."
     ),
 )
-def rag_chat(body: ChatRequest) -> ChatResponse:
+async def rag_chat(body: ChatRequest) -> ChatResponse:
     """
     1. Lấy sliding window history từ Redis (nếu có session_id).
-    2. RAG pipeline (Đồng bộ): retrieve + guardrail + build prompt + LLM generate.
+    2. RAG pipeline (async): retrieve + guardrail + build prompt + LLM generate.
     3. Lưu lượt hội thoại mới vào Redis (nếu có session_id).
     4. Trả ChatResponse.
     """
     memory = MemoryService()
-    rag = RAGService()
+    rag = RagService()
 
     effective_top_k = body.top_k if body.top_k is not None else settings.top_k
 
@@ -128,21 +132,38 @@ def rag_chat(body: ChatRequest) -> ChatResponse:
     if body.session_id is not None:
         history = memory.get_window(body.session_id)
 
-    # 2. RAG pipeline (Synchronous để an toàn cho Event Loop)
-    result = rag.ask(
-        question=body.question,
-        history=history,
-        top_k=effective_top_k,
-    )
+    # 2. RAG pipeline (RagService.ask là async, trả tuple 7 phần tử).
+    #    Khi Ollama lỗi, ask() raise RuntimeError → xử lý graceful, không lưu Redis.
+    is_error = False
+    sources_raw: list[dict] = []
+    token_usage: dict = {}
+    latency_ms = 0.0
+    try:
+        (
+            answer,
+            sources_raw,
+            latency_ms,
+            _model,
+            token_usage,
+            _confidence,
+            _top_score,
+        ) = await rag.ask(
+            question=body.question,
+            history=history,
+            top_k=effective_top_k,
+        )
+    except RuntimeError:
+        logger.exception("RAG generate failed")
+        answer = (
+            "Hệ thống AI đang xử lý quá nhiều yêu cầu, "
+            "vui lòng thử lại sau ít phút."
+        )
+        is_error = True
 
     # 3. Lưu lượt hội thoại mới (Chỉ lưu nếu có session_id,
     # có câu trả lời, và KHÔNG PHẢI lỗi hệ thống)
-    if (
-        body.session_id is not None
-        and result["answer"]
-        and not result.get("is_error", False)
-    ):
-        memory.add_turn(body.session_id, body.question, result["answer"])
+    if body.session_id is not None and answer and not is_error:
+        memory.add_turn(body.session_id, body.question, answer)
 
     # 4. Build response
     sources = [
@@ -153,14 +174,14 @@ def rag_chat(body: ChatRequest) -> ChatResponse:
             score=s["score"],
             excerpt=s["excerpt"],
         )
-        for s in result.get("sources", [])
+        for s in sources_raw
     ]
 
     return ChatResponse(
         session_id=body.session_id,
-        answer=result["answer"],
+        answer=answer,
         sources=sources,
-        sub_queries=result.get("sub_queries", []),
-        latency_ms=result.get("latency_ms", 0.0),
-        token_usage=result.get("token_usage", {}),
+        sub_queries=[],
+        latency_ms=latency_ms,
+        token_usage=token_usage,
     )

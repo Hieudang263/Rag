@@ -7,6 +7,8 @@ Verify sources[] trong response RAG:
   - 3.2.2: sources sắp xếp giảm dần theo score; confidence thấp → sources = [].
 """
 
+from unittest.mock import AsyncMock, MagicMock
+
 import fakeredis
 import pytest
 from fastapi import FastAPI, status
@@ -32,13 +34,18 @@ def fake_redis(mocker):
 
 def _mock_llm(mocker):
     """Mock LLM generate — câu trả lời cố định, KHÁC với excerpt của chunk."""
+    mock_response = MagicMock()
+    mock_response.json.return_value = {
+        "response": "Đây là câu trả lời do LLM sinh ra.",
+        "prompt_eval_count": 5,
+        "eval_count": 8,
+    }
+    mock_response.raise_for_status = MagicMock()
+    mock_client = AsyncMock()
+    mock_client.post = AsyncMock(return_value=mock_response)
     mocker.patch(
-        "app.services.rag_service.OllamaClient.call_with_retry",
-        return_value={
-            "response": "Đây là câu trả lời do LLM sinh ra.",
-            "prompt_eval_count": 5,
-            "eval_count": 8,
-        },
+        "app.services.rag_service.HttpClientManager.get_client",
+        return_value=mock_client,
     )
 
 

@@ -8,6 +8,7 @@ from __future__ import annotations
 from unittest.mock import patch
 
 from app.controllers.search_controller import search_documents
+from app.schemas.search import MAX_EXCERPT_CHARS
 
 
 def _hit(id_, score, text, **payload_extra):
@@ -45,18 +46,18 @@ def test_search_documents_formats_and_sorts_results(mock_embedder_cls, mock_clie
 
 @patch("app.controllers.search_controller.QdrantClient")
 @patch("app.controllers.search_controller.OllamaEmbedder")
-def test_excerpt_is_original_text_truncated_to_200_chars(
+def test_excerpt_is_original_text_truncated_to_max_chars(
     mock_embedder_cls, mock_client_cls
 ):
     mock_embedder_cls.return_value.embed.return_value = [0.1]
-    long_text = "x" * 500
+    long_text = "x" * (MAX_EXCERPT_CHARS + 100)
     mock_client_cls.return_value.search.return_value = [_hit("c1", 0.7, long_text)]
 
     results = search_documents(query="hello", top_k=5)
 
     assert len(results) == 1
-    assert results[0].excerpt == "x" * 200
-    assert len(results[0].excerpt) <= 200
+    assert results[0].excerpt == "x" * MAX_EXCERPT_CHARS
+    assert len(results[0].excerpt) <= MAX_EXCERPT_CHARS
 
 
 @patch("app.controllers.search_controller.QdrantClient")
