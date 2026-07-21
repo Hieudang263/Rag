@@ -175,7 +175,9 @@ class RagService:
 
         chunks, sub_queries, mq_token_usage = await self._search_chunks(question, top_k)
 
-        top_score = chunks[0]["score"] if chunks else 0.0
+        # Hybrid xếp theo RRF nên chunks[0] chưa chắc có cosine cao nhất → dùng max
+        # cosine làm tín hiệu guardrail (giữ nguyên ý nghĩa chống hallucination).
+        top_score = max((c["score"] for c in chunks), default=0.0)
         if top_score < settings.rag_min_score:
             logger.info(
                 f"Guardrail triggered: top_score={top_score} < {settings.rag_min_score}"
@@ -274,7 +276,9 @@ class RagService:
         )
         chunks = self._results_to_chunks(results)
 
-        top_score = chunks[0]["score"] if chunks else 0.0
+        # Hybrid xếp theo RRF nên chunks[0] chưa chắc có cosine cao nhất → dùng max
+        # cosine làm tín hiệu guardrail (giữ nguyên ý nghĩa chống hallucination).
+        top_score = max((c["score"] for c in chunks), default=0.0)
         if top_score < settings.rag_min_score:
             logger.info(
                 "Guardrail block: top_score %.4f < %.4f",

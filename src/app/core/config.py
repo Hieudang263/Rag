@@ -26,6 +26,17 @@ class Settings:
     top_k: int = int(os.getenv("TOP_K", "5"))
     rag_min_score: float = float(os.getenv("RAG_MIN_SCORE", "0.65"))
 
+    # --- Hybrid Search (dense + sparse BM25, hợp nhất bằng RRF) ---
+    hybrid_enabled: bool = os.getenv("HYBRID_ENABLED", "true").lower() == "true"
+    # Số ứng viên lấy ra từ mỗi nhánh (dense/sparse) trước khi fusion RRF.
+    hybrid_prefetch_limit: int = int(os.getenv("HYBRID_PREFETCH_LIMIT", "20"))
+    # Hằng số k của Reciprocal Rank Fusion.
+    rrf_k: int = int(os.getenv("RRF_K", "60"))
+    # Tham số BM25 cho sparse encoder (IDF do Qdrant tính qua modifier=idf).
+    bm25_k1: float = float(os.getenv("BM25_K1", "1.5"))
+    bm25_b: float = float(os.getenv("BM25_B", "0.75"))
+    bm25_avgdl: float = float(os.getenv("BM25_AVGDL", "256"))
+
     # --- Ingestion ---
     ingest_folder: str = os.getenv("INGEST_FOLDER", "/app/data/inbox")
 

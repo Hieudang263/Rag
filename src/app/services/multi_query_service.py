@@ -22,8 +22,10 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from app.clients.qdrant_client import QdrantClient
 from app.core.config import settings
 from app.core.ollama_client import OllamaClient
-from app.schemas.search import MAX_EXCERPT_CHARS, SearchResultItem
+from app.schemas.search import SearchResultItem
 from app.services.embedding_service import OllamaEmbedder
+from app.services.retriever import hybrid_retrieve
+from app.services.sparse_encoder import SparseEncoder
 
 logger = logging.getLogger(__name__)
 
@@ -48,6 +50,7 @@ class MultiQueryService:
     def __init__(self) -> None:
         self.embedder = OllamaEmbedder()
         self.client = QdrantClient()
+        self.sparse_encoder = SparseEncoder()
         self.word_threshold = settings.multi_query_word_threshold
 
     # ── Public API ───────────────────────────────────────────────────────────
@@ -144,45 +147,29 @@ class MultiQueryService:
     # ── Private helpers ──────────────────────────────────────────────────────
 
     def _retrieve_single(self, query: str, top_k: int) -> list[SearchResultItem]:
-        """Embed 1 query và search Qdrant, trả về list[SearchResultItem]."""
+        """Hybrid retrieve (dense + sparse BM25, RRF) cho 1 sub-query."""
         try:
-            vector = self.embedder.embed(query)
+            return hybrid_retrieve(
+                self.client, self.embedder, self.sparse_encoder, query, top_k
+            )
         except Exception:
-            logger.exception("Embedding failed for sub-query '%s'", query[:40])
+            logger.exception("Retrieve failed for sub-query '%s'", query[:40])
             return []
 
-        hits = self.client.search(vector, top_k)
-        results: list[SearchResultItem] = []
-        for hit in hits:
-            payload = hit.get("payload") or {}
-            text = payload.get("text", "")
-            results.append(
-                SearchResultItem(
-                    chunk_id=str(hit.get("id", "")),
-                    doc_id=payload.get("doc_id", ""),
-                    source_file=payload.get("source_file", ""),
-                    score=hit.get("score", 0.0),
-                    excerpt=text[:MAX_EXCERPT_CHARS],
-                    metadata={
-                        "version": payload.get("version"),
-                        "ingest_date": payload.get("ingest_date"),
-                        "content_hash": payload.get("content_hash"),
-                        "chunk_index": payload.get("chunk_index"),
-                        "char_start": payload.get("char_start"),
-                        "char_end": payload.get("char_end"),
-                        "file_size_bytes": payload.get("file_size_bytes"),
-                    },
-                )
-            )
-        return results
+    @staticmethod
+    def _rank_score(item: SearchResultItem) -> float:
+        """Điểm dùng để xếp hạng: RRF nếu có (hybrid), fallback cosine."""
+        return item.metadata.get("rrf_score", item.score)
 
     def _deduplicate(self, results: list[SearchResultItem]) -> list[SearchResultItem]:
-        """Deduplicate theo chunk_id. Nếu trùng → giữ bản score cao nhất."""
+        """Deduplicate theo chunk_id, giữ bản có điểm xếp hạng (RRF) cao nhất,
+        rồi sắp xếp giảm dần theo điểm xếp hạng."""
         seen: dict[str, SearchResultItem] = {}
         for item in results:
-            if item.chunk_id not in seen or item.score > seen[item.chunk_id].score:
+            cur = seen.get(item.chunk_id)
+            if cur is None or self._rank_score(item) > self._rank_score(cur):
                 seen[item.chunk_id] = item
-        return sorted(seen.values(), key=lambda x: x.score, reverse=True)
+        return sorted(seen.values(), key=self._rank_score, reverse=True)
 
     def _call_ollama_generate(self, prompt: str) -> tuple[str, dict]:
         """

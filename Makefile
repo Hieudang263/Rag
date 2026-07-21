@@ -1,0 +1,168 @@
+# ==============================================================================
+#  Document Ingestion Pipeline with Monitoring — Makefile
+#  Khởi động, vận hành và kiểm thử toàn bộ stack (Qdrant + Ollama + Redis +
+#  API + Celery worker) bằng các lệnh ngắn gọn.
+#
+#  Lệnh một-chạm:   make up      (dựng stack → pull model → ingest → sẵn sàng)
+#  Xem tất cả:      make help
+# ==============================================================================
+
+SHELL := /bin/bash
+.DEFAULT_GOAL := help
+
+# ── Cấu hình (override được: `make up LLM_MODEL=...`) ─────────────────────────
+COMPOSE          ?= docker compose
+OLLAMA_CONTAINER ?= fpt-ollama
+API_URL          ?= http://localhost:8000
+QDRANT_URL       ?= http://localhost:6333
+LLM_MODEL        ?= llama3.2
+EMBED_MODEL      ?= nomic-embed-text
+COLLECTION       ?= documents
+HEALTH_TIMEOUT   ?= 180   # giây chờ stack healthy
+INGEST_TIMEOUT   ?= 600   # giây chờ ingest xong
+
+# Màu cho log
+CYAN  := \033[36m
+GREEN := \033[32m
+YELL  := \033[33m
+RED   := \033[31m
+NC    := \033[0m
+
+.PHONY: help up down stop restart rebuild ps logs logs-api logs-worker \
+        check models ensure-collection ingest reindex wait-health \
+        test lint fmt shell-api clean
+
+## help: Hiển thị danh sách lệnh
+help:
+	@printf "$(CYAN)Document Ingestion Pipeline — Makefile$(NC)\n\n"
+	@printf "Lệnh một-chạm: $(GREEN)make up$(NC)\n\n"
+	@grep -E '^## ' $(MAKEFILE_LIST) | sed 's/## /  /' | \
+		awk -F': ' '{printf "  $(GREEN)%-18s$(NC) %s\n", $$1, $$2}'
+
+# ── Một-chạm ─────────────────────────────────────────────────────────────────
+## up: Dựng toàn bộ stack → pull model → ingest → sẵn sàng dùng ngay
+up: check
+	@printf "$(CYAN)[1/5] Build & khởi động stack...$(NC)\n"
+	@$(COMPOSE) up -d --build
+	@$(MAKE) --no-print-directory wait-health
+	@$(MAKE) --no-print-directory models
+	@$(MAKE) --no-print-directory ingest
+	@printf "$(GREEN)✔ Sẵn sàng! API: $(API_URL)/docs$(NC)\n"
+
+## check: Kiểm tra Docker daemon sẵn sàng
+check:
+	@command -v docker >/dev/null 2>&1 || { printf "$(RED)✗ Docker chưa cài / không có trong PATH.$(NC)\n"; exit 1; }
+	@$(COMPOSE) version >/dev/null 2>&1 || { printf "$(RED)✗ 'docker compose' không khả dụng.$(NC)\n"; exit 1; }
+	@docker info >/dev/null 2>&1 || { printf "$(RED)✗ Docker daemon chưa chạy. Hãy bật Docker Desktop.$(NC)\n"; exit 1; }
+	@printf "$(GREEN)✔ Docker sẵn sàng.$(NC)\n"
+
+## wait-health: Chờ Qdrant + Ollama + API healthy
+wait-health:
+	@printf "$(CYAN)[2/5] Chờ dịch vụ healthy (tối đa $(HEALTH_TIMEOUT)s)...$(NC)\n"
+	@deadline=$$(( $$(date +%s) + $(HEALTH_TIMEOUT) )); \
+	until curl -sf -m 2 $(QDRANT_URL)/collections >/dev/null 2>&1; do \
+		[ $$(date +%s) -ge $$deadline ] && { printf "$(RED)✗ Qdrant không lên.$(NC)\n"; exit 1; }; sleep 3; done; \
+	printf "  $(GREEN)• Qdrant OK$(NC)\n"; \
+	until docker exec $(OLLAMA_CONTAINER) ollama list >/dev/null 2>&1; do \
+		[ $$(date +%s) -ge $$deadline ] && { printf "$(RED)✗ Ollama không lên.$(NC)\n"; exit 1; }; sleep 3; done; \
+	printf "  $(GREEN)• Ollama OK$(NC)\n"; \
+	until curl -sf -m 2 $(API_URL)/health >/dev/null 2>&1; do \
+		[ $$(date +%s) -ge $$deadline ] && { printf "$(RED)✗ API không lên.$(NC)\n"; exit 1; }; sleep 3; done; \
+	printf "  $(GREEN)• API OK$(NC)\n"
+
+## models: Kiểm tra & pull model Ollama (LLM + embedding) nếu còn thiếu
+models:
+	@printf "$(CYAN)[3/5] Kiểm tra model Ollama...$(NC)\n"
+	@for m in $(LLM_MODEL) $(EMBED_MODEL); do \
+		if docker exec $(OLLAMA_CONTAINER) ollama list 2>/dev/null | grep -q "$$m"; then \
+			printf "  $(GREEN)• %s đã có$(NC)\n" "$$m"; \
+		else \
+			printf "  $(YELL)• Đang pull %s ...$(NC)\n" "$$m"; \
+			docker exec $(OLLAMA_CONTAINER) ollama pull "$$m"; \
+		fi; \
+	done
+
+## ensure-collection: Tạo collection Qdrant (dense+sparse) nếu chưa có
+ensure-collection:
+	@docker exec fpt-api python -c "from app.clients.qdrant_client import QdrantClient; QdrantClient().ensure_collection(); print('collection OK')"
+
+## ingest: Nạp tài liệu trong INGEST_FOLDER rồi chờ job hoàn tất
+ingest: ensure-collection
+	@printf "$(CYAN)[4/5] Ingest tài liệu...$(NC)\n"
+	@job=$$(curl -sf -X POST $(API_URL)/ingest/run | python3 -c "import sys,json;print(json.load(sys.stdin).get('job_id',''))"); \
+	if [ -z "$$job" ]; then printf "$(RED)✗ Không tạo được job ingest.$(NC)\n"; exit 1; fi; \
+	printf "  job_id=%s — đang xử lý...\n" "$$job"; \
+	deadline=$$(( $$(date +%s) + $(INGEST_TIMEOUT) )); \
+	while :; do \
+		st=$$(curl -sf $(API_URL)/jobs/$$job | python3 -c "import sys,json;print(json.load(sys.stdin).get('status',''))" 2>/dev/null); \
+		case "$$st" in \
+			completed|succeeded|success|done) printf "  $(GREEN)• Ingest xong (%s)$(NC)\n" "$$st"; break;; \
+			failed|error) printf "$(RED)✗ Ingest thất bại (%s).$(NC)\n" "$$st"; exit 1;; \
+		esac; \
+		[ $$(date +%s) -ge $$deadline ] && { printf "$(YELL)⚠ Hết thời gian chờ, kiểm tra 'make logs-worker'.$(NC)\n"; break; }; \
+		sleep 4; \
+	done; \
+	cnt=$$(curl -sf $(QDRANT_URL)/collections/$(COLLECTION) | python3 -c "import sys,json;print(json.load(sys.stdin)['result'].get('points_count',0))" 2>/dev/null); \
+	printf "$(CYAN)[5/5] Qdrant có %s điểm vector.$(NC)\n" "$$cnt"
+
+## reindex: Xoá collection và ingest lại từ đầu (dùng khi đổi model/chiều vector)
+reindex:
+	@printf "$(YELL)⚠ Xoá collection '$(COLLECTION)' và ingest lại...$(NC)\n"
+	@curl -sf -X DELETE $(QDRANT_URL)/collections/$(COLLECTION) >/dev/null 2>&1 || true
+	@$(MAKE) --no-print-directory ingest
+
+# ── Vận hành ─────────────────────────────────────────────────────────────────
+## down: Dừng & xoá container (giữ volume/dữ liệu)
+down:
+	@$(COMPOSE) down
+
+## stop: Tạm dừng container (không xoá)
+stop:
+	@$(COMPOSE) stop
+
+## restart: Khởi động lại toàn bộ dịch vụ
+restart:
+	@$(COMPOSE) restart
+
+## rebuild: Build lại image và khởi động lại (api + worker)
+rebuild:
+	@$(COMPOSE) up -d --build api worker
+
+## ps: Trạng thái các container
+ps:
+	@$(COMPOSE) ps
+
+## logs: Xem log toàn bộ stack (Ctrl-C để thoát)
+logs:
+	@$(COMPOSE) logs -f --tail=100
+
+## logs-api: Xem log API
+logs-api:
+	@$(COMPOSE) logs -f --tail=100 api
+
+## logs-worker: Xem log Celery worker
+logs-worker:
+	@$(COMPOSE) logs -f --tail=100 worker
+
+## shell-api: Mở shell trong container API
+shell-api:
+	@docker exec -it fpt-api /bin/bash
+
+# ── Chất lượng ───────────────────────────────────────────────────────────────
+## test: Chạy toàn bộ unit test (pytest)
+test:
+	@python3 -m pytest tests/ -q
+
+## lint: Kiểm tra code bằng ruff
+lint:
+	@python3 -m ruff check src tests
+
+## fmt: Tự động format bằng ruff
+fmt:
+	@python3 -m ruff format src tests
+	@python3 -m ruff check --fix src tests
+
+## clean: Dừng & xoá container KÈM volume (MẤT dữ liệu Qdrant/Redis)
+clean:
+	@printf "$(RED)⚠ Sẽ xoá toàn bộ dữ liệu (Qdrant, Redis, model Ollama).$(NC)\n"
+	@read -p "Gõ 'yes' để xác nhận: " ok && [ "$$ok" = "yes" ] && $(COMPOSE) down -v || printf "Đã huỷ.\n"
