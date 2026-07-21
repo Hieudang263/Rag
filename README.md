@@ -132,7 +132,15 @@ docker compose up --build -d
 
 *Lần đầu sẽ pull image Qdrant + Ollama (~vài phút tuỳ mạng).*
 
-**Bước 2 — Theo dõi trạng thái**
+**Bước 2 — Pull models cho Ollama**
+
+Vì chúng ta sử dụng kiến trúc Dual-Model, hãy chắc chắn pull cả hai model:
+```bash
+docker exec -it fpt-ollama ollama pull llama3.2
+docker exec -it fpt-ollama ollama pull nomic-embed-text
+```
+
+**Bước 3 — Theo dõi trạng thái**
 
 ```bash
 docker compose ps
