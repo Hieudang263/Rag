@@ -19,17 +19,29 @@ class OllamaEmbedder:
     """Sinh vector embedding qua Ollama REST API (Sử dụng httpx)."""
 
     def __init__(self) -> None:
-        self.model = settings.model_name
+        self.model = settings.ollama_embed_model
 
-    def embed(self, text: str) -> list[float]:
+    def embed(self, text: str, is_query: bool = False) -> list[float]:
         """
         Gửi text đến Ollama và trả về vector embedding.
+
+        Sử dụng Nomic Embed task prefixes:
+        - Query: "search_query: "
+        - Document: "search_document: "
 
         Raises
         ------
         RuntimeError nếu Ollama không trả về embedding hợp lệ sau khi retry.
         """
-        payload = {"model": self.model, "prompt": text}
+        prompt = text
+        if "nomic" in self.model:
+            prefix = "search_query: " if is_query else "search_document: "
+            if not text.startswith("search_query:") and not text.startswith(
+                "search_document:"
+            ):
+                prompt = f"{prefix}{text}"
+
+        payload = {"model": self.model, "prompt": prompt}
         try:
             data = OllamaClient.call_with_retry("/api/embeddings", payload)
             embedding: list[float] = data["embedding"]

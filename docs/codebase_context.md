@@ -5,9 +5,9 @@ This document provides a highly detailed, technical overview of the Document Ing
 ## 1. High-Level Architecture
 - **API (FastAPI):** Exposes REST endpoints (`/ingest/run`, `/ingest/preview`, `/jobs/{job_id}`, `/search`, `/rag/chat`).
 - **Worker (Celery):** Handles heavy tasks (Parsing, OCR, Chunking, Embedding).
-- **Redis:** Serves as the message broker for Celery, a distributed state/lock manager, AND a fast in-memory store for Chat History (Sliding Window).
-- **Ollama:** Local LLM Server (GPU-accelerated) providing the `llama3.2` model for generating answers and vectors.
-- **Qdrant:** Vector database storing `3072`-dimensional vectors.
+- **Redis:** Serves as the message broker for Celery AND a distributed state/lock manager.
+- **Ollama:** Local LLM Server (GPU-accelerated) providing the `nomic-embed-text` embedding model and `llama3.2` for generation.
+- **Qdrant:** Vector database storing `768`-dimensional vectors.
 
 ## 2. Crucial Design Patterns & Mechanisms
 
@@ -75,11 +75,11 @@ In distributed systems, callbacks can sometimes receive duplicated results or mi
 ### E. UI-Ready Chunking Strategy
 **File:** `src/app/services/chunking_service.py`
 - Uses LangChain's `RecursiveCharacterTextSplitter`.
-- **Default settings:** `CHUNK_SIZE = 500` characters, `CHUNK_OVERLAP = 50`.
+- **Default settings:** `CHUNK_SIZE = 1000` characters, `CHUNK_OVERLAP = 150`. Tích hợp Text Normalization trước khi chia chunk để dọn rác văn bản.
 - **UI-Ready:** It automatically tracks the exact coordinates (`char_start` and `char_end`) for each chunk. When the backend returns query results, the frontend UI can use these coordinates to accurately highlight (yellow mark) the matched text in the original document view.
 
 ### F. Embedding and Qdrant Upsert (Deterministic IDs)
-- In `ingest_file_subtask`, Ollama generates a `3072`-dimensional vector per chunk.
+- In `ingest_file_subtask`, Ollama generates a `768`-dimensional vector per chunk using `nomic-embed-text`.
 - Vectors are pushed to Qdrant using a batch upsert (`worker_qdrant_client.upsert(points)`).
 - The Qdrant Point ID is generated deterministically: `make_point_id(source, chunk.index)` (an MD5 hash of filename + index) to avoid duplicating data if the same file is re-ingested.
 
@@ -141,5 +141,5 @@ In a highly concurrent Celery worker environment, debugging specific jobs is dif
 ## 4. Operational Summary
 If you (Claude) need to debug or extend this system:
 1. **Adding a new file format:** Update `parser_service.py` (`SUPPORTED_EXTENSIONS` and the `parse_file` dispatcher).
-2. **Changing LLM/Vector size:** Update `.env` (`MODEL_NAME` and `VECTOR_SIZE`). Qdrant collection must be re-created if vector size changes.
+2. **Changing LLM/Vector size:** Update `.env` (`OLLAMA_EMBED_MODEL` and `VECTOR_SIZE`). Qdrant collection must be re-created if vector size changes.
 3. **Debugging ingestion getting stuck:** Look into Redis (`redis-cli get lock:inbox` or `all_jobs`) and the Celery worker logs. The `FolderReader` or a specific file might be causing a silent hang if an exception isn't caught properly in the subtask.

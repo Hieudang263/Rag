@@ -1,11 +1,23 @@
+from contextlib import asynccontextmanager
+
 from fastapi import FastAPI
 
 from app.api.router import api_router
+from app.core.http_client import HttpClientManager
 from app.core.logging import setup_logging
 from app.middleware.request_id import RequestIdMiddleware
 
 setup_logging()
 
-app = FastAPI(title="Document Ingestion Pipeline", version="0.1.0")
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    # Khởi tạo các resource khi start app (nếu cần)
+    yield
+    # Đóng httpx client an toàn khi shutdown app
+    await HttpClientManager.close()
+
+
+app = FastAPI(title="Document Ingestion Pipeline", version="0.1.0", lifespan=lifespan)
 app.add_middleware(RequestIdMiddleware)
 app.include_router(api_router)

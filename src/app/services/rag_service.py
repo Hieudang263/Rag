@@ -1,223 +1,216 @@
-"""
-RAG Service
-===========
-Orchestrate: retrieve chunks → build prompt → gọi LLM generate → trả câu trả lời.
-
-Contract:
-  - ``ask(question, history, top_k)`` → dict chứa answer, sources,
-    sub_queries, latency_ms, token_usage, is_error.
-  - System prompt nhấn mạnh CHỈ trả lời từ ngữ cảnh, chống hallucination.
-  - Tổng context (chunks + history) bị cắt ≤ MAX_CONTEXT_CHARS để tránh tràn
-    context window của LLM.
-"""
-
-from __future__ import annotations
-
+import asyncio
 import logging
 import time
+from typing import Any
 
 from app.core.config import settings
-from app.core.ollama_client import OllamaClient
-from app.schemas.search import SearchResultItem
+from app.core.http_client import HttpClientManager
 from app.services.multi_query_service import MultiQueryService
 
 logger = logging.getLogger(__name__)
 
-MAX_CONTEXT_CHARS = 3000  # Giới hạn tổng context đưa vào prompt
-
-_SYSTEM_PROMPT = """Bạn là trợ lý AI trả lời câu hỏi dựa trên \
-tài liệu nội bộ của công ty.
-Quy tắc quan trọng:
-1. CHỈ trả lời dựa trên ngữ cảnh được cung cấp bên dưới. KHÔNG được bịa thông tin.
-2. Nếu không tìm thấy thông tin liên quan trong ngữ cảnh, hãy trả lời: \
-"Tôi không tìm thấy thông tin này trong tài liệu."
-3. Trả lời bằng tiếng Việt, ngắn gọn, rõ ràng.
-4. Nếu có thể, trích dẫn tên file nguồn trong câu trả lời."""
+MAX_CONTEXT_CHARS = 3000
 
 
-class RAGService:
-    """Orchestrate: retrieve → prompt → LLM generate."""
-
-    def __init__(self) -> None:
+class RagService:
+    def __init__(self):
+        self.ollama_url = settings.ollama_url
+        self.model_name = settings.ollama_llm_model
+        self.top_k = settings.top_k
+        self.timeout = 60.0
         self.multi_query = MultiQueryService()
 
-    def ask(
-        self,
-        question: str,
-        history: list[dict] | None = None,
-        top_k: int = 5,
-    ) -> dict:
-        """
-        Pipeline RAG đầy đủ:
-        1. Đo thời gian latency toàn vòng đời.
-        2. Multi-query retrieve + merge + dedup. Lấy token usage
-           của khâu sinh câu hỏi phụ.
-        3. Kiểm tra Guardrail chặn điểm thấp.
-        4. Build prompt (system + context + history + question).
-        5. Gọi Ollama generate bằng OllamaClient.
-        6. Trả kết quả bao gồm token_usage tổng, latency_ms và cờ is_error.
-        """
-        start_time = time.perf_counter()
-
-        # 2. Retrieve & lấy lượng token tiêu hao từ MultiQuery
-        chunks, sub_queries, mq_token_usage = self.multi_query.retrieve_and_merge(
-            question, top_k
+        self.system_prompt = (
+            "Bạn là một trợ lý ảo chuyên gia. Hãy trả lời câu hỏi của người dùng "
+            "CHỈ DỰA VÀO các ngữ cảnh (context) được cung cấp bên dưới. "
+            "Nếu ngữ cảnh không chứa thông tin để trả lời, "
+            "hãy nói rõ là bạn không biết, "
+            "tuyệt đối KHÔNG ĐƯỢC bịa đặt thông tin (no hallucination)."
         )
 
-        # 3. Guardrail
-        max_score = max((c.score for c in chunks), default=0.0)
-        if max_score < settings.rag_min_score:
+    async def _search_chunks(
+        self, question: str, top_k: int
+    ) -> tuple[list[dict[str, Any]], list[str], dict]:
+        """Sử dụng MultiQueryService để lấy kết quả (chạy trong threadpool)."""
+
+        def _sync_search():
+            results, sub_queries, token_usage = self.multi_query.retrieve_and_merge(
+                question, top_k
+            )
+            chunks = []
+            for r in results:
+                chunks.append(
+                    {
+                        "chunk_id": r.chunk_id,
+                        "source_file": r.source_file,
+                        "text": r.excerpt,
+                        "score": r.score,
+                    }
+                )
+            return chunks, sub_queries, token_usage
+
+        return await asyncio.to_thread(_sync_search)
+
+    def _estimate_token_count(self, text: str) -> int:
+        if not text:
+            return 0
+        return len(text) // 4
+
+    def truncate_context(
+        self,
+        chunks: list[dict[str, Any]],
+        question: str,
+        history: list[dict] | None = None,
+        max_tokens: int = 3000,
+    ) -> tuple[list[dict[str, Any]], int]:
+
+        base_prompt = (
+            f"[System Prompt]\n{self.system_prompt}\n\n"
+            f"[Context]\n\n\n"
+            f"[History]\n\n\n"
+            f"[User Question]\n{question}"
+        )
+        current_tokens = self._estimate_token_count(base_prompt)
+
+        if history:
+            for msg in history:
+                current_tokens += self._estimate_token_count(msg.get("content", "")) + 5
+
+        truncated_chunks = []
+        for i, chunk in enumerate(chunks, 1):
+            chunk_text = f"--- Nguồn {i} [{chunk['source_file']}] ---\n{chunk['text']}"
+            delimiter_tokens = (
+                self._estimate_token_count("\n\n") if truncated_chunks else 0
+            )
+            chunk_tokens = self._estimate_token_count(chunk_text) + delimiter_tokens
+
+            if current_tokens + chunk_tokens > max_tokens:
+                logger.info(
+                    "Context window limit reached. "
+                    f"Truncating {len(chunks) - len(truncated_chunks)} chunks."
+                )
+                break
+
+            truncated_chunks.append(chunk)
+            current_tokens += chunk_tokens
+
+        return truncated_chunks, current_tokens
+
+    def build_prompt(
+        self,
+        chunks: list[dict[str, Any]],
+        question: str,
+        history: list[dict] | None = None,
+    ) -> str:
+        context_texts = []
+        for i, c in enumerate(chunks, 1):
+            context_texts.append(f"--- Nguồn {i} [{c['source_file']}] ---\n{c['text']}")
+
+        context_str = (
+            "\n\n".join(context_texts) if context_texts else "Không tìm thấy ngữ cảnh."
+        )
+
+        history_str = ""
+        if history:
+            h_lines = []
+            for msg in history:
+                role = "User" if msg.get("role") == "user" else "AI"
+                h_lines.append(f"{role}: {msg.get('content', '')}")
+            history_str = "[History]\n" + "\n".join(h_lines) + "\n\n"
+
+        prompt = (
+            f"[System Prompt]\n{self.system_prompt}\n\n"
+            f"[Context]\n{context_str}\n\n"
+            f"{history_str}"
+            f"[User Question]\n{question}"
+        )
+        return prompt
+
+    async def ask(
+        self, question: str, history: list[dict] | None = None, top_k: int = 5
+    ) -> tuple[str, list[dict[str, Any]], float, str, dict[str, int], str, float]:
+        guardrail_start_time = time.perf_counter()
+
+        chunks, sub_queries, mq_token_usage = await self._search_chunks(question, top_k)
+
+        top_score = chunks[0]["score"] if chunks else 0.0
+        if top_score < settings.rag_min_score:
             logger.info(
-                "Guardrail block: top_score %.4f < %.4f",
-                max_score,
-                settings.rag_min_score,
+                f"Guardrail triggered: top_score={top_score} < {settings.rag_min_score}"
             )
-            return {
-                "answer": "Tôi không tìm thấy thông tin này trong tài liệu.",
-                "sources": [],
-                "sub_queries": sub_queries,
-                "latency_ms": (time.perf_counter() - start_time) * 1000.0,
-                "token_usage": mq_token_usage,
-                "is_error": False,  # Trả lời bình thường hợp lệ
-            }
-
-        # 4. Build prompt
-        prompt = self._build_prompt(question, chunks, history)
-
-        # 5. Generate
-        is_error = False
-        try:
-            answer, gen_token_usage = self._call_ollama_generate(prompt)
-        except Exception:
-            logger.exception("RAG generate failed")
-            answer = (
-                "Hệ thống AI đang xử lý quá nhiều yêu cầu, "
-                "vui lòng thử lại sau ít phút."
+            latency_ms = (time.perf_counter() - guardrail_start_time) * 1000.0
+            return (
+                "Không tìm thấy thông tin đủ tin cậy trong tài liệu "
+                "để trả lời câu hỏi của bạn.",
+                [],
+                latency_ms,
+                self.model_name,
+                mq_token_usage,
+                "low",
+                top_score,
             )
-            gen_token_usage = {
-                "prompt_tokens": 0,
-                "completion_tokens": 0,
-                "total_tokens": 0,
-            }
-            is_error = True  # Đánh dấu lỗi hệ thống
 
-        # Cộng dồn token của khâu Generate với token của khâu MultiQuery
-        total_token_usage = {
-            "prompt_tokens": mq_token_usage.get("prompt_tokens", 0)
-            + gen_token_usage.get("prompt_tokens", 0),
-            "completion_tokens": mq_token_usage.get("completion_tokens", 0)
-            + gen_token_usage.get("completion_tokens", 0),
-            "total_tokens": mq_token_usage.get("total_tokens", 0)
-            + gen_token_usage.get("total_tokens", 0),
-        }
+        truncated_chunks, estimated_tokens = self.truncate_context(
+            chunks, question, history, max_tokens=3000
+        )
 
         sources = [
             {
-                "source_file": c.source_file,
-                "chunk_id": c.chunk_id,
-                "score": round(c.score, 4),
+                "chunk_id": c["chunk_id"],
+                "source_file": c["source_file"],
+                "score": c["score"],
             }
-            for c in chunks
+            for c in truncated_chunks
         ]
-        latency_ms = (time.perf_counter() - start_time) * 1000.0
 
-        return {
-            "answer": answer,
-            "sources": sources,
-            "sub_queries": sub_queries,
-            "latency_ms": latency_ms,
-            "token_usage": total_token_usage,
-            "is_error": is_error,
-        }
+        prompt = self.build_prompt(truncated_chunks, question, history)
 
-    def _build_prompt(
-        self,
-        question: str,
-        chunks: list[SearchResultItem],
-        history: list[dict] | None = None,
-    ) -> str:
-        """Ghép system prompt + context từ chunks + lịch sử hội thoại + câu hỏi."""
-        base_len = len(_SYSTEM_PROMPT) + len(question) + 150
-        budget = max(0, MAX_CONTEXT_CHARS - base_len)
+        answer = ""
+        token_usage = mq_token_usage.copy()
+        payload = {"model": self.model_name, "prompt": prompt, "stream": False}
 
-        history_char_estimate = 0
-        if history:
-            for msg in reversed(history):
-                content = msg.get("content", "")
-                history_char_estimate += len(content) + 10
-                if history_char_estimate >= 800:
-                    history_char_estimate = 800
-                    break
-
-        reserved_for_history = history_char_estimate
-        chunk_budget = budget - reserved_for_history
-
-        chunk_parts = []
-        if chunks:
-            chunk_parts.append("--- Ngữ cảnh từ tài liệu ---")
-            current_len = 0
-            for i, chunk in enumerate(chunks, 1):
-                entry = f"[{i}] ({chunk.source_file}): {chunk.excerpt}"
-                if current_len + len(entry) > chunk_budget and current_len > 0:
-                    break
-                chunk_parts.append(entry)
-                current_len += len(entry)
-            chunk_parts.append("")
-        else:
-            chunk_parts.append(
-                "--- Không tìm thấy ngữ cảnh liên quan trong tài liệu ---"
+        try:
+            client = HttpClientManager.get_client()
+            api_start_time = time.perf_counter()
+            response = await client.post(
+                f"{self.ollama_url}/api/generate", json=payload, timeout=self.timeout
             )
-            chunk_parts.append("")
+            response.raise_for_status()
+            api_end_time = time.perf_counter()
 
-        budget -= sum(len(p) for p in chunk_parts)
+            data = response.json()
+            answer = data.get("response", "")
 
-        history_parts = []
-        if history:
-            history_parts.append("--- Lịch sử hội thoại gần đây ---")
-            current_len = 0
-            valid_msgs = []
-            for msg in reversed(history):
-                role = msg.get("role", "")
-                content = msg.get("content", "")
-                role_label = "User" if role == "user" else "AI"
-                entry = f"{role_label}: {content}"
-                if current_len + len(entry) > budget and current_len > 0:
-                    break
-                valid_msgs.append(entry)
-                current_len += len(entry)
+            prompt_eval_count = data.get("prompt_eval_count", 0)
+            eval_count = data.get("eval_count", 0)
 
-            valid_msgs.reverse()
-            history_parts.extend(valid_msgs)
-            history_parts.append("")
+            token_usage["prompt_tokens"] = (
+                token_usage.get("prompt_tokens", 0) + prompt_eval_count
+            )
+            token_usage["completion_tokens"] = (
+                token_usage.get("completion_tokens", 0) + eval_count
+            )
+            token_usage["total_tokens"] = (
+                token_usage.get("total_tokens", 0) + prompt_eval_count + eval_count
+            )
 
-        final_parts = (
-            [_SYSTEM_PROMPT, ""]
-            + chunk_parts
-            + history_parts
-            + ["--- Câu hỏi ---", question]
+        except Exception as e:
+            logger.error(f"Error calling Ollama API: {e}")
+            raise RuntimeError(f"Ollama generation failed: {e}") from e
+
+        latency_ms = (
+            (api_end_time - api_start_time) * 1000.0
+            if "api_end_time" in locals()
+            else (time.perf_counter() - guardrail_start_time) * 1000.0
         )
-        return "\n".join(final_parts)
+        confidence = "high" if top_score >= 0.8 else "medium"
 
-    def _call_ollama_generate(self, prompt: str) -> tuple[str, dict]:
-        """Gọi Ollama bằng OllamaClient."""
-        payload = {
-            "model": settings.model_name,
-            "prompt": prompt,
-            "stream": False,
-        }
-
-        data = OllamaClient.call_with_retry("/api/generate", payload)
-
-        answer = data.get("response", "").strip()
-        if not answer:
-            answer = "Tôi không tìm thấy thông tin này trong tài liệu."
-
-        prompt_tokens = data.get("prompt_eval_count", 0)
-        completion_tokens = data.get("eval_count", 0)
-        token_usage = {
-            "prompt_tokens": prompt_tokens,
-            "completion_tokens": completion_tokens,
-            "total_tokens": prompt_tokens + completion_tokens,
-        }
-
-        return answer, token_usage
+        return (
+            answer,
+            sources,
+            latency_ms,
+            self.model_name,
+            token_usage,
+            confidence,
+            top_score,
+        )

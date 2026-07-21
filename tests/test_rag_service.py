@@ -1,88 +1,170 @@
+from unittest.mock import AsyncMock, MagicMock, patch
+
+import httpx
 import pytest
 
-from app.schemas.search import SearchResultItem
-from app.services.rag_service import RAGService
+from app.services.rag_service import RagService
 
 
 @pytest.fixture
-def rag_service(mocker):
-    service = RAGService()
-    # Mock MultiQueryService.retrieve_and_merge
-    mocker.patch.object(service.multi_query, "retrieve_and_merge")
-    # Mock OllamaClient
-    mocker.patch("app.services.rag_service.OllamaClient")
-    return service
+def rag_service():
+    with patch("app.services.rag_service.settings") as mock_settings:
+        mock_settings.ollama_url = "http://localhost:11434"
+        mock_settings.model_name = "llama3"
+        mock_settings.top_k = 5
+        mock_settings.rag_min_score = 0.5
+        service = RagService()
+        return service
 
 
-def test_guardrail_blocks_low_score(rag_service, mocker):
-    # Prepare chunks with scores strictly lower than threshold (e.g. 0.5)
+def test_estimate_token_count(rag_service):
+    assert rag_service._estimate_token_count(None) == 0
+    assert rag_service._estimate_token_count("") == 0
+    assert rag_service._estimate_token_count("1234") == 1
+    assert rag_service._estimate_token_count("12345678") == 2
+
+
+def test_truncate_context_under_limit(rag_service):
     chunks = [
-        SearchResultItem(
-            chunk_id="1",
-            doc_id="doc1",
-            source_file="file1.txt",
-            score=0.4,
-            excerpt="Low score excerpt",
-            metadata={},
-        )
+        {
+            "chunk_id": "1",
+            "source_file": "file1.txt",
+            "text": "A" * 400,
+            "score": 0.9,
+        },  # 100 tokens
+        {
+            "chunk_id": "2",
+            "source_file": "file2.txt",
+            "text": "B" * 400,
+            "score": 0.8,
+        },  # 100 tokens
     ]
-    sub_queries = ["test"]
-    mq_token_usage = {"prompt_tokens": 10, "completion_tokens": 15, "total_tokens": 25}
+    question = "test question"
 
-    rag_service.multi_query.retrieve_and_merge.return_value = (
-        chunks,
-        sub_queries,
-        mq_token_usage,
-    )
+    truncated, tokens = rag_service.truncate_context(chunks, question, max_tokens=3000)
 
-    # Run ask
-    result = rag_service.ask(question="test question")
-
-    # Assertions
-    assert result["answer"] == "Tôi không tìm thấy thông tin này trong tài liệu."
-    assert result["is_error"] is False
-    assert result["sources"] == []
-    # Ollama Client should NOT be called
-    assert not mocker.patch("app.services.rag_service.OllamaClient").called
-    # Ensure token usage matches mq_token_usage since generation was skipped
-    assert result["token_usage"] == mq_token_usage
+    assert len(truncated) == 2
+    assert truncated[0]["chunk_id"] == "1"
+    assert truncated[1]["chunk_id"] == "2"
+    assert tokens < 3000
 
 
-def test_token_usage_merged(rag_service, mocker):
-    # Prepare chunks with good scores
+def test_truncate_context_over_limit(rag_service):
     chunks = [
-        SearchResultItem(
-            chunk_id="2",
-            doc_id="doc2",
-            source_file="file2.txt",
-            score=0.8,
-            excerpt="Good score excerpt",
-            metadata={},
-        )
+        {
+            "chunk_id": "1",
+            "source_file": "file1.txt",
+            "text": "A" * 8000,
+            "score": 0.9,
+        },  # 2000 tokens
+        {
+            "chunk_id": "2",
+            "source_file": "file2.txt",
+            "text": "B" * 8000,
+            "score": 0.8,
+        },  # 2000 tokens
+        {
+            "chunk_id": "3",
+            "source_file": "file3.txt",
+            "text": "C" * 8000,
+            "score": 0.7,
+        },  # 2000 tokens
     ]
-    sub_queries = ["test"]
-    mq_token_usage = {"prompt_tokens": 10, "completion_tokens": 15, "total_tokens": 25}
-    rag_service.multi_query.retrieve_and_merge.return_value = (
-        chunks,
-        sub_queries,
-        mq_token_usage,
-    )
+    question = "test question"
 
-    # Mock generation step
-    gen_answer = "Real answer"
-    gen_token_usage = {
-        "prompt_tokens": 100,
-        "completion_tokens": 50,
-        "total_tokens": 150,
+    truncated, tokens = rag_service.truncate_context(chunks, question, max_tokens=3000)
+
+    assert len(truncated) == 1
+    assert truncated[0]["chunk_id"] == "1"
+    assert tokens <= 3000
+
+
+@pytest.mark.asyncio
+async def test_ask_success(rag_service):
+    question = "What is this?"
+    chunks = [
+        {
+            "chunk_id": "1",
+            "source_file": "doc.txt",
+            "text": "Context text",
+            "score": 0.95,
+        }
+    ]
+    sub_queries = ["What is this?"]
+    mq_token = {"prompt_tokens": 10, "completion_tokens": 15, "total_tokens": 25}
+
+    # Mock internal search to avoid Qdrant calls
+    rag_service._search_chunks = AsyncMock(return_value=(chunks, sub_queries, mq_token))
+
+    # Mock httpx.AsyncClient
+    mock_response = MagicMock()
+    mock_response.json.return_value = {
+        "model": "llama3",
+        "created_at": "2023-08-04T19:22:45.499127Z",
+        "response": "This is the answer.",
+        "done": True,
+        "context": [1, 2, 3],
+        "total_duration": 5043500667,
+        "load_duration": 5025959,
+        "prompt_eval_count": 26,
+        "prompt_eval_duration": 325953000,
+        "eval_count": 290,
+        "eval_duration": 4709213000,
     }
-    mocker.patch.object(
-        rag_service, "_call_ollama_generate", return_value=(gen_answer, gen_token_usage)
-    )
+    mock_response.raise_for_status = MagicMock()
 
-    result = rag_service.ask(question="test question")
+    # Setup async context manager for httpx.AsyncClient
+    mock_client = AsyncMock()
+    mock_client.post = AsyncMock(return_value=mock_response)
+    mock_client.__aenter__.return_value = mock_client
+    mock_client.__aexit__.return_value = None
 
-    assert result["answer"] == gen_answer
-    assert result["is_error"] is False
-    assert result["token_usage"]["prompt_tokens"] == 110
-    assert result["token_usage"]["completion_tokens"] == 65
-    assert result["token_usage"]["total_tokens"] == 175
+    with patch(
+        "app.services.rag_service.HttpClientManager"
+    ) as mock_http_client_manager:
+        mock_http_client_manager.get_client.return_value = mock_client
+        answer, sources, latency_ms, model_name, token_usage, confidence, top_score = (
+            await rag_service.ask(question)
+        )
+
+        assert answer == "This is the answer."
+        assert len(sources) == 1
+        assert sources[0]["chunk_id"] == "1"
+        assert latency_ms > 0
+        assert model_name == rag_service.model_name
+        assert token_usage["prompt_tokens"] == 36
+        assert token_usage["completion_tokens"] == 305
+        assert token_usage["total_tokens"] == 341
+        assert confidence == "high"
+        assert top_score == 0.95
+
+        mock_client.post.assert_called_once()
+
+
+@pytest.mark.asyncio
+async def test_ask_api_error(rag_service):
+    question = "What is this?"
+    chunks = [
+        {
+            "chunk_id": "1",
+            "source_file": "doc.txt",
+            "text": "Context text",
+            "score": 0.95,
+        }
+    ]
+    sub_queries = ["What is this?"]
+    mq_token = {"prompt_tokens": 10, "completion_tokens": 15, "total_tokens": 25}
+
+    rag_service._search_chunks = AsyncMock(return_value=(chunks, sub_queries, mq_token))
+
+    mock_client = AsyncMock()
+    mock_client.post = AsyncMock(side_effect=httpx.TimeoutException("Timeout"))
+    mock_client.__aenter__.return_value = mock_client
+    mock_client.__aexit__.return_value = None
+
+    with patch(
+        "app.services.rag_service.HttpClientManager"
+    ) as mock_http_client_manager:
+        mock_http_client_manager.get_client.return_value = mock_client
+        with pytest.raises(RuntimeError, match="Ollama generation failed: Timeout"):
+            await rag_service.ask(question)
