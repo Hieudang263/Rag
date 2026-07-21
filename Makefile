@@ -124,9 +124,9 @@ stop:
 restart:
 	@$(COMPOSE) restart
 
-## rebuild: Build lại image và khởi động lại (api + worker)
+## rebuild: Build lại image và khởi động lại (api + worker + beat)
 rebuild:
-	@$(COMPOSE) up -d --build api worker
+	@$(COMPOSE) up -d --build api worker beat
 
 ## ps: Trạng thái các container
 ps:
@@ -143,6 +143,15 @@ logs-api:
 ## logs-worker: Xem log Celery worker
 logs-worker:
 	@$(COMPOSE) logs -f --tail=100 worker
+
+## logs-beat: Xem log Celery beat (lịch chấm điểm RAG Triad)
+logs-beat:
+	@$(COMPOSE) logs -f --tail=100 beat
+
+## eval: Chạy ngay 1 chu kỳ chấm điểm RAG Triad và in kết quả
+eval:
+	@curl -sf -X POST $(API_URL)/eval/rag-triad/run | python3 -m json.tool || \
+		printf "$(RED)✗ Không gọi được endpoint eval (API đã chạy chưa?)$(NC)\n"
 
 ## shell-api: Mở shell trong container API
 shell-api:

@@ -81,6 +81,25 @@ services:
     volumes:
       - ./data/inbox:/app/data/inbox
 
+  # Celery beat: lên lịch chạy RAG Triad Evaluation định kỳ (chấm điểm ngầm).
+  beat:
+    build:
+      context: .
+    container_name: fpt-beat
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      CELERY_BROKER_URL: redis://redis:6379/0
+      CELERY_RESULT_BACKEND: redis://redis:6379/0
+      TZ: Asia/Ho_Chi_Minh
+    depends_on:
+      redis:
+        condition: service_healthy
+    command: python -m celery -A app.core.celery_app beat --loglevel=info
+    networks:
+      - ragnet
+
   api:
     build:
       context: .
@@ -93,12 +112,16 @@ services:
       OLLAMA_URL: http://ollama:11434
       REDIS_URL: redis://redis:6379/0
       TZ: Asia/Ho_Chi_Minh
+      # Cache model reranker (fastembed/HuggingFace) → không tải lại khi restart.
+      HF_HOME: /app/.cache/huggingface
+      FASTEMBED_CACHE_PATH: /app/.cache/fastembed
     ports:
       - "8000:8000"
     volumes:
       - ./data/inbox:/app/data/inbox
       - ./tests:/app/tests
       - ./src/app:/app/app
+      - model_cache:/app/.cache
     depends_on:
       qdrant:
         condition: service_healthy
@@ -152,6 +175,7 @@ volumes:
   ollama_models:
   redis_data:
   flower_data:
+  model_cache:   # cache model reranker (fastembed/HF) để không tải lại khi restart
 
 networks:
   frontend:
