@@ -11,7 +11,7 @@ from pydantic import BaseModel, Field, field_validator
 
 from app.core.config import settings
 from app.services.memory_service import MemoryService
-from app.services.rag_service import RAGService
+from app.services.rag_service import RagService
 
 router = APIRouter(tags=["rag"])
 
@@ -113,7 +113,7 @@ def rag_chat(body: ChatRequest) -> ChatResponse:
     4. Trả ChatResponse.
     """
     memory = MemoryService()
-    rag = RAGService()
+    rag = RagService()
 
     effective_top_k = body.top_k if body.top_k is not None else settings.top_k
 
