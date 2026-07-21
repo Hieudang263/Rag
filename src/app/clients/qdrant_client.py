@@ -207,3 +207,15 @@ class QdrantClient:
             raise RuntimeError(f"Qdrant unreachable: {exc.reason}") from exc
 
         return resp.get("result", [])
+    
+    def count_points(self) -> int:
+        """Đếm tổng số điểm vector hiện có trong collection (dùng để check index rỗng)."""
+        try:
+            resp = self._request("GET", f"/collections/{self.collection}")
+        except HTTPError as exc:
+            if exc.code == 404:
+                return 0
+            raise RuntimeError(f"Qdrant get collection failed: {exc}") from exc
+        except URLError as exc:
+            raise RuntimeError(f"Qdrant unreachable: {exc.reason}") from exc
+        return resp.get("result", {}).get("points_count", 0) or 0

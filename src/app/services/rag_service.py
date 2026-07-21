@@ -3,6 +3,7 @@ import logging
 import time
 from typing import Any
 
+from app.clients.qdrant_client import QdrantClient
 from app.core.config import settings
 from app.core.http_client import HttpClientManager
 from app.core.ollama_client import OllamaClient
@@ -11,6 +12,7 @@ from app.services.multi_query_service import MultiQueryService
 logger = logging.getLogger(__name__)
 
 MAX_CONTEXT_CHARS = 3000
+EMPTY_INDEX_MESSAGE = "Chưa có tài liệu, vui lòng POST /ingest/run trước"
 
 
 class RagService:
@@ -156,6 +158,20 @@ class RagService:
         str, list[dict[str, Any]], float, str, dict[str, int], str, float, list[str]
     ]:
         guardrail_start_time = time.perf_counter()
+
+        # Task 3.4.1: Graceful empty-index handling — nếu chưa có tài liệu
+        # nào được ingest, trả lời ngay bằng message hướng dẫn, không gọi Ollama.
+        if QdrantClient().count_points() == 0:
+            latency_ms = (time.perf_counter() - guardrail_start_time) * 1000.0
+            return (
+                EMPTY_INDEX_MESSAGE,
+                [],
+                latency_ms,
+                self.model_name,
+                {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0},
+                "no_data",
+                0.0,
+            )
 
         chunks, sub_queries, mq_token_usage = await self._search_chunks(question, top_k)
 
