@@ -6,12 +6,16 @@ Endpoint chính cho tính năng hỏi đáp AI (RAG) có nhớ hội thoại.
 
 from __future__ import annotations
 
+import logging
+
 from fastapi import APIRouter, status
 from pydantic import BaseModel, Field, field_validator
 
 from app.core.config import settings
 from app.services.memory_service import MemoryService
 from app.services.rag_service import RagService
+
+logger = logging.getLogger(__name__)
 
 router = APIRouter(tags=["rag"])
 
@@ -53,11 +57,17 @@ class ChatRequest(BaseModel):
 
 
 class SourceItem(BaseModel):
-    """Thông tin nguồn trích dẫn."""
+    """Thông tin nguồn trích dẫn (5 trường, excerpt là text gốc của chunk)."""
 
     source_file: str
+    doc_id: str
     chunk_id: str
     score: float
+    excerpt: str = Field(
+        ...,
+        max_length=200,
+        description="Đoạn trích text GỐC của chunk (≤ 200 ký tự), không do LLM sinh.",
+    )
 
 
 class ChatResponse(BaseModel):
@@ -77,9 +87,21 @@ class ChatResponse(BaseModel):
         default=0.0,
         description="Thời gian thực thi truy vấn (millisecond).",
     )
+    model: str = Field(
+        default="",
+        description="Tên model LLM đã dùng để sinh câu trả lời.",
+    )
     token_usage: dict = Field(
         default_factory=dict,
         description="Số lượng token đã dùng.",
+    )
+    confidence: str = Field(
+        default="",
+        description="Mức độ tin cậy: high / medium / low.",
+    )
+    top_score: float = Field(
+        default=0.0,
+        description="Điểm tương đồng cao nhất trong các chunk retrieve.",
     )
 
 
@@ -105,10 +127,10 @@ class ChatResponse(BaseModel):
         "bằng LLM. Session tự động hết hạn sau 30 phút không hoạt động."
     ),
 )
-def rag_chat(body: ChatRequest) -> ChatResponse:
+async def rag_chat(body: ChatRequest) -> ChatResponse:
     """
     1. Lấy sliding window history từ Redis (nếu có session_id).
-    2. RAG pipeline (Đồng bộ): retrieve + guardrail + build prompt + LLM generate.
+    2. RAG pipeline (async): retrieve + guardrail + build prompt + LLM generate.
     3. Lưu lượt hội thoại mới vào Redis (nếu có session_id).
     4. Trả ChatResponse.
     """
@@ -122,37 +144,65 @@ def rag_chat(body: ChatRequest) -> ChatResponse:
     if body.session_id is not None:
         history = memory.get_window(body.session_id)
 
-    # 2. RAG pipeline (Synchronous để an toàn cho Event Loop)
-    result = rag.ask(
-        question=body.question,
-        history=history,
-        top_k=effective_top_k,
-    )
+    # 2. RAG pipeline (RagService.ask là async, trả tuple 8 phần tử).
+    #    Khi Ollama lỗi, ask() raise RuntimeError → xử lý graceful, không lưu Redis.
+    is_error = False
+    sources_raw: list[dict] = []
+    token_usage: dict = {}
+    latency_ms = 0.0
+    model = settings.ollama_llm_model
+    confidence = ""
+    top_score = 0.0
+    sub_queries: list[str] = []
+    try:
+        (
+            answer,
+            sources_raw,
+            latency_ms,
+            model,
+            token_usage,
+            confidence,
+            top_score,
+            sub_queries,
+        ) = await rag.ask(
+            question=body.question,
+            history=history,
+            top_k=effective_top_k,
+        )
+    except RuntimeError:
+        logger.exception("RAG generate failed")
+        answer = (
+            "Hệ thống AI đang xử lý quá nhiều yêu cầu, "
+            "vui lòng thử lại sau ít phút."
+        )
+        is_error = True
+        confidence = "error"
 
     # 3. Lưu lượt hội thoại mới (Chỉ lưu nếu có session_id,
     # có câu trả lời, và KHÔNG PHẢI lỗi hệ thống)
-    if (
-        body.session_id is not None
-        and result["answer"]
-        and not result.get("is_error", False)
-    ):
-        memory.add_turn(body.session_id, body.question, result["answer"])
+    if body.session_id is not None and answer and not is_error:
+        memory.add_turn(body.session_id, body.question, answer)
 
     # 4. Build response
     sources = [
         SourceItem(
             source_file=s["source_file"],
+            doc_id=s["doc_id"],
             chunk_id=s["chunk_id"],
             score=s["score"],
+            excerpt=s["excerpt"],
         )
-        for s in result.get("sources", [])
+        for s in sources_raw
     ]
 
     return ChatResponse(
         session_id=body.session_id,
-        answer=result["answer"],
+        answer=answer,
         sources=sources,
-        sub_queries=result.get("sub_queries", []),
-        latency_ms=result.get("latency_ms", 0.0),
-        token_usage=result.get("token_usage", {}),
+        sub_queries=sub_queries,
+        latency_ms=latency_ms,
+        model=model,
+        token_usage=token_usage,
+        confidence=confidence,
+        top_score=top_score,
     )

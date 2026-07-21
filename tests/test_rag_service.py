@@ -123,9 +123,16 @@ async def test_ask_success(rag_service):
         "app.services.rag_service.HttpClientManager"
     ) as mock_http_client_manager:
         mock_http_client_manager.get_client.return_value = mock_client
-        answer, sources, latency_ms, model_name, token_usage, confidence, top_score = (
-            await rag_service.ask(question)
-        )
+        (
+            answer,
+            sources,
+            latency_ms,
+            model_name,
+            token_usage,
+            confidence,
+            top_score,
+            sub_queries,
+        ) = await rag_service.ask(question)
 
         assert answer == "This is the answer."
         assert len(sources) == 1
@@ -137,6 +144,7 @@ async def test_ask_success(rag_service):
         assert token_usage["total_tokens"] == 341
         assert confidence == "high"
         assert top_score == 0.95
+        assert sub_queries == ["What is this?"]
 
         mock_client.post.assert_called_once()
 

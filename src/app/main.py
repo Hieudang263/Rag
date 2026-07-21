@@ -4,7 +4,10 @@ from fastapi import FastAPI
 
 from app.api.router import api_router
 from app.core.http_client import HttpClientManager
+from app.core.logging import setup_logging
 from app.middleware.request_id import RequestIdMiddleware
+
+setup_logging()
 
 
 @asynccontextmanager

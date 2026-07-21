@@ -43,10 +43,8 @@ class Settings:
     api_port: int = int(os.getenv("API_PORT", "8000"))
 
     # --- Conversational RAG ---
-    rag_min_score: float = float(
-        os.getenv("RAG_MIN_SCORE", "0.5")
-    )  # RAG Guardrail threshold
-    multi_query_word_threshold: int = int(os.getenv("MULTI_QUERY_WORD_THRESHOLD", "15"))
+    # rag_min_score đã khai báo ở mục Retrieval (default 0.65) — không lặp lại.
+    multi_query_word_threshold: int = int(os.getenv("MULTI_QUERY_WORD_THRESHOLD", "10"))
     chat_session_ttl: int = int(os.getenv("CHAT_SESSION_TTL", "1800"))  # 30 minutes
     chat_max_turns: int = int(os.getenv("CHAT_MAX_TURNS", "10"))  # Keep 10 turns max
     chat_window_size: int = int(

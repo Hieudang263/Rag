@@ -6,14 +6,16 @@ from app.services.rag_service import RagService
 
 
 @pytest.fixture
-def rag_service():
-    with patch("app.services.rag_service.settings") as mock_settings:
-        mock_settings.ollama_url = "http://localhost:11434"
-        mock_settings.model_name = "llama3"
-        mock_settings.top_k = 5
-        mock_settings.rag_min_score = 0.65
-        service = RagService()
-        return service
+def rag_service(mocker):
+    # Patch phải bền suốt test: RagService.ask() đọc settings.rag_min_score tại
+    # call-time. settings là frozen dataclass → thay cả object bằng mock (mocker
+    # tự undo khi test kết thúc, không bị hết hiệu lực sớm như `with patch`).
+    mock_settings = mocker.patch("app.services.rag_service.settings")
+    mock_settings.rag_min_score = 0.65
+    mock_settings.ollama_url = "http://localhost:11434"
+    mock_settings.ollama_llm_model = "llama3"
+    mock_settings.top_k = 5
+    return RagService()
 
 
 @pytest.mark.asyncio
@@ -26,7 +28,13 @@ async def test_guardrail_triggered_low_score(rag_service):
     chunks = [
         {"chunk_id": "1", "source_file": "doc.txt", "text": "Some text", "score": 0.50}
     ]
-    rag_service._search_chunks = AsyncMock(return_value=chunks)
+    rag_service._search_chunks = AsyncMock(
+        return_value=(
+            chunks,
+            [],
+            {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0},
+        )
+    )
 
     with patch(
         "app.services.rag_service.HttpClientManager"
@@ -42,6 +50,7 @@ async def test_guardrail_triggered_low_score(rag_service):
             token_usage,
             confidence,
             top_score,
+            sub_queries,
         ) = await rag_service.ask(question)
 
         # Kiểm tra kết quả guardrail
@@ -70,7 +79,13 @@ async def test_guardrail_normal_flow(rag_service):
             "score": 0.85,
         }
     ]
-    rag_service._search_chunks = AsyncMock(return_value=chunks)
+    rag_service._search_chunks = AsyncMock(
+        return_value=(
+            chunks,
+            [],
+            {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0},
+        )
+    )
 
     mock_response = MagicMock()
     mock_response.json.return_value = {
@@ -95,6 +110,7 @@ async def test_guardrail_normal_flow(rag_service):
             token_usage,
             confidence,
             top_score,
+            sub_queries,
         ) = await rag_service.ask(question)
 
         assert answer == "Valid answer"
@@ -123,7 +139,13 @@ async def test_guardrail_boundary_value(rag_service):
             "score": 0.65,
         }
     ]
-    rag_service._search_chunks = AsyncMock(return_value=chunks)
+    rag_service._search_chunks = AsyncMock(
+        return_value=(
+            chunks,
+            [],
+            {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0},
+        )
+    )
 
     mock_response = MagicMock()
     mock_response.json.return_value = {
@@ -148,6 +170,7 @@ async def test_guardrail_boundary_value(rag_service):
             token_usage,
             confidence,
             top_score,
+            sub_queries,
         ) = await rag_service.ask(question)
 
         assert answer == "Boundary answer"
