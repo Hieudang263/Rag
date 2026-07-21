@@ -119,9 +119,10 @@ def test_normalize_unicode_nfc():
 
     from app.services.parser_service import _normalize
 
-    # Chuỗi NFD (tổ hợp rời) của "Hiếu Đăng"
-    # 'e' + dấu sắc (u0301), 'a' + dấu á (u0306) + dấu huyền (u0300)
-    nfd_text = "Hie\u0301u \u0110a\u0306\u0300ng"
+    # Chuỗi NFD (tổ hợp rời) của "Hiếu Đằng"
+    # 'e' + dấu mũ (u0302) + dấu sắc (u0301) → ế
+    # 'a' + breve (u0306) + dấu huyền (u0300) → ằ
+    nfd_text = "Hie\u0302\u0301u \u0110a\u0306\u0300ng"
 
     # Chuỗi NFC (tổ hợp sẵn) mong đợi
     expected_nfc = "Hiếu Đằng"

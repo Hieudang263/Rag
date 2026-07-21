@@ -70,28 +70,37 @@ def process_document_file(
     ingest_date = datetime.now(timezone.utc).isoformat()
 
     points: list[QdrantPoint] = []
-    for chunk in split_result.chunks:
-        point_id = make_point_id(source, chunk.index)
-        vector = embedder.embed(chunk.text)  # luôn embed thật, kể cả dry_run
-        points.append(
-            QdrantPoint(
-                id=point_id,
-                vector=vector,
-                payload={
-                    "source_file": source,
-                    "chunk_index": chunk.index,
-                    "chunk_id": point_id,
-                    "text": chunk.text,
-                    "char_start": chunk.char_start,
-                    "char_end": chunk.char_end,
-                    "content_hash": identity["content_hash"],
-                    "doc_id": doc_id,
-                    "file_size_bytes": identity["file_size_bytes"],
-                    "ingest_date": ingest_date,
-                    "version": version,
-                },
+    BATCH_SIZE = 100
+
+    for i in range(0, len(split_result.chunks), BATCH_SIZE):
+        batch_chunks = split_result.chunks[i : i + BATCH_SIZE]
+        texts = [chunk.text for chunk in batch_chunks]
+
+        # Nhúng vector nguyên batch (1 phát ăn 100 dòng),
+        # loại bỏ cổ chai khi phải gọi HTTP từng chunk một.
+        embeddings = embedder.embed_batch(texts)
+
+        for chunk, vector in zip(batch_chunks, embeddings, strict=False):
+            point_id = make_point_id(source, chunk.index)
+            points.append(
+                QdrantPoint(
+                    id=point_id,
+                    vector=vector,
+                    payload={
+                        "source_file": source,
+                        "chunk_index": chunk.index,
+                        "chunk_id": point_id,
+                        "text": chunk.text,
+                        "char_start": chunk.char_start,
+                        "char_end": chunk.char_end,
+                        "content_hash": identity["content_hash"],
+                        "doc_id": doc_id,
+                        "file_size_bytes": identity["file_size_bytes"],
+                        "ingest_date": ingest_date,
+                        "version": version,
+                    },
+                )
             )
-        )
 
     if not dry_run:
         # Upserter: bước duy nhất bị bỏ qua khi dry_run=True.

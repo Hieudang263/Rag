@@ -48,3 +48,26 @@ class OllamaEmbedder:
             return embedding
         except (KeyError, RuntimeError) as exc:
             raise RuntimeError(f"Ollama embedding failed: {exc}") from exc
+
+    def embed_batch(self, texts: list[str]) -> list[list[float]]:
+        """
+        Nhúng vector một loạt văn bản sử dụng endpoint /api/embed (Batch API).
+        Cải thiện cực lớn hiệu năng Data Pipeline vì loại bỏ được overhead
+        HTTP của vòng lặp.
+
+        Raises
+        ------
+        RuntimeError nếu Ollama không trả về embeddings hợp lệ sau khi retry.
+        """
+        payload = {"model": self.model, "input": texts}
+        try:
+            data = OllamaClient.call_with_retry("/api/embed", payload)
+            embeddings: list[list[float]] = data.get("embeddings", [])
+            if not embeddings or len(embeddings) != len(texts):
+                raise RuntimeError(
+                    "Batch embedding returned mismatched count: "
+                    f"{len(embeddings)} != {len(texts)}"
+                )
+            return embeddings
+        except (KeyError, RuntimeError) as exc:
+            raise RuntimeError(f"Ollama batch embedding failed: {exc}") from exc

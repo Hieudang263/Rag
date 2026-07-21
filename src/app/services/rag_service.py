@@ -5,6 +5,7 @@ from typing import Any
 
 from app.core.config import settings
 from app.core.http_client import HttpClientManager
+from app.core.ollama_client import OllamaClient
 from app.services.multi_query_service import MultiQueryService
 
 logger = logging.getLogger(__name__)
@@ -28,6 +29,22 @@ class RagService:
             "tuyệt đối KHÔNG ĐƯỢC bịa đặt thông tin (no hallucination)."
         )
 
+    def _results_to_chunks(self, results: list) -> list[dict[str, Any]]:
+        """
+        Chuyển list[SearchResultItem] về dict dùng chung
+        cho truncate_context/build_prompt.
+        """
+        return [
+            {
+                "chunk_id": r.chunk_id,
+                "doc_id": r.doc_id,
+                "source_file": r.source_file,
+                "text": r.excerpt,
+                "score": r.score,
+            }
+            for r in results
+        ]
+
     async def _search_chunks(
         self, question: str, top_k: int
     ) -> tuple[list[dict[str, Any]], list[str], dict]:
@@ -37,18 +54,7 @@ class RagService:
             results, sub_queries, token_usage = self.multi_query.retrieve_and_merge(
                 question, top_k
             )
-            chunks = []
-            for r in results:
-                chunks.append(
-                    {
-                        "chunk_id": r.chunk_id,
-                        "doc_id": r.doc_id,
-                        "source_file": r.source_file,
-                        "text": r.excerpt,
-                        "score": r.score,
-                    }
-                )
-            return chunks, sub_queries, token_usage
+            return self._results_to_chunks(results), sub_queries, token_usage
 
         return await asyncio.to_thread(_sync_search)
 
@@ -127,6 +133,23 @@ class RagService:
         )
         return prompt
 
+    @staticmethod
+    def _build_sources(chunks: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        """3.2.1: mỗi source đủ 5 trường, excerpt là text GỐC của chunk (≤200),
+        KHÔNG do LLM sinh. 3.2.2: sắp xếp giảm dần theo score."""
+        sources = [
+            {
+                "source_file": c["source_file"],
+                "doc_id": c.get("doc_id", ""),
+                "chunk_id": c["chunk_id"],
+                "score": round(c["score"], 4),
+                "excerpt": c.get("text", "")[:200],
+            }
+            for c in chunks
+        ]
+        sources.sort(key=lambda s: s["score"], reverse=True)
+        return sources
+
     async def ask(
         self, question: str, history: list[dict] | None = None, top_k: int = 5
     ) -> tuple[
@@ -158,19 +181,7 @@ class RagService:
             chunks, question, history, max_tokens=3000
         )
 
-        # 3.2.1: mỗi source đủ 5 trường, excerpt là text GỐC của chunk (≤200),
-        # KHÔNG do LLM sinh. 3.2.2: sắp xếp giảm dần theo score.
-        sources = [
-            {
-                "source_file": c["source_file"],
-                "doc_id": c.get("doc_id", ""),
-                "chunk_id": c["chunk_id"],
-                "score": round(c["score"], 4),
-                "excerpt": c.get("text", "")[:200],
-            }
-            for c in truncated_chunks
-        ]
-        sources.sort(key=lambda s: s["score"], reverse=True)
+        sources = self._build_sources(truncated_chunks)
 
         prompt = self.build_prompt(truncated_chunks, question, history)
 
@@ -224,3 +235,111 @@ class RagService:
             top_score,
             sub_queries,
         )
+
+    def ask_stream(
+        self,
+        question: str,
+        session_id: str | None = None,
+        history: list[dict] | None = None,
+        top_k: int = 5,
+    ) -> Any:
+        """
+        Streaming pipeline: Trả về Generator yield các dòng Server-Sent Events (SSE).
+        Sử dụng cho endpoint /rag/stream.
+        """
+        import json
+
+        from app.services.memory_service import MemoryService
+
+        start_time = time.perf_counter()
+
+        results, sub_queries, mq_token_usage = self.multi_query.retrieve_and_merge(
+            question, top_k
+        )
+        chunks = self._results_to_chunks(results)
+
+        top_score = chunks[0]["score"] if chunks else 0.0
+        if top_score < settings.rag_min_score:
+            logger.info(
+                "Guardrail block: top_score %.4f < %.4f",
+                top_score,
+                settings.rag_min_score,
+            )
+            answer = "Tôi không tìm thấy thông tin này trong tài liệu."
+            payload = {
+                "content": answer,
+                "is_final": True,
+                "sources": [],
+                "sub_queries": sub_queries,
+            }
+            yield f"data: {json.dumps(payload, ensure_ascii=False)}\n\n"
+            if session_id:
+                MemoryService().add_turn(session_id, question, answer)
+            return
+
+        truncated_chunks, _ = self.truncate_context(
+            chunks, question, history, max_tokens=3000
+        )
+        sources = self._build_sources(truncated_chunks)
+        prompt = self.build_prompt(truncated_chunks, question, history)
+
+        payload = {
+            "model": self.model_name,
+            "prompt": prompt,
+            "stream": True,
+        }
+
+        full_answer = []
+        try:
+            for chunk_data in OllamaClient.stream_generate(payload):
+                response_text = chunk_data.get("response", "")
+                full_answer.append(response_text)
+
+                if chunk_data.get("done", False):
+                    prompt_tokens = chunk_data.get("prompt_eval_count", 0)
+                    completion_tokens = chunk_data.get("eval_count", 0)
+                    token_usage = {
+                        "prompt_tokens": mq_token_usage.get("prompt_tokens", 0)
+                        + prompt_tokens,
+                        "completion_tokens": mq_token_usage.get("completion_tokens", 0)
+                        + completion_tokens,
+                        "total_tokens": mq_token_usage.get("total_tokens", 0)
+                        + prompt_tokens
+                        + completion_tokens,
+                    }
+                    latency_ms = (time.perf_counter() - start_time) * 1000.0
+
+                    final_payload = {
+                        "content": response_text,
+                        "is_final": True,
+                        "sources": sources,
+                        "sub_queries": sub_queries,
+                        "token_usage": token_usage,
+                        "latency_ms": latency_ms,
+                    }
+                    yield f"data: {json.dumps(final_payload, ensure_ascii=False)}\n\n"
+
+                    if session_id:
+                        final_text = "".join(full_answer)
+                        MemoryService().add_turn(session_id, question, final_text)
+                else:
+                    chunk_payload = {
+                        "content": response_text,
+                        "is_final": False,
+                    }
+                    yield f"data: {json.dumps(chunk_payload, ensure_ascii=False)}\n\n"
+
+        except Exception:
+            logger.exception("RAG stream generate failed")
+            yield (
+                "data: "
+                + json.dumps(
+                    {
+                        "content": "Lỗi kết nối AI",
+                        "is_error": True,
+                        "is_final": True,
+                    },
+                    ensure_ascii=False,
+                )
+                + "\n\n"
+            )

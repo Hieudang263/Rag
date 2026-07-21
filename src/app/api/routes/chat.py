@@ -172,8 +172,7 @@ async def rag_chat(body: ChatRequest) -> ChatResponse:
     except RuntimeError:
         logger.exception("RAG generate failed")
         answer = (
-            "Hệ thống AI đang xử lý quá nhiều yêu cầu, "
-            "vui lòng thử lại sau ít phút."
+            "Hệ thống AI đang xử lý quá nhiều yêu cầu, " "vui lòng thử lại sau ít phút."
         )
         is_error = True
         confidence = "error"
@@ -206,3 +205,35 @@ async def rag_chat(body: ChatRequest) -> ChatResponse:
         confidence=confidence,
         top_score=top_score,
     )
+
+
+@router.post(
+    "/rag/stream",
+    status_code=status.HTTP_200_OK,
+    operation_id="rag_stream",
+    summary="Hỏi đáp AI trả về luồng chữ (Server-Sent Events)",
+    description=(
+        "Giống hệt /rag/chat nhưng trả về luồng dữ liệu (stream) "
+        "thay vì cục JSON, giúp UI hiển thị chữ nhảy từng từ một."
+    ),
+)
+def rag_stream(body: ChatRequest):
+    from fastapi.responses import StreamingResponse
+
+    memory = MemoryService()
+    rag = RagService()
+
+    effective_top_k = body.top_k if body.top_k is not None else settings.top_k
+
+    history = None
+    if body.session_id is not None:
+        history = memory.get_window(body.session_id)
+
+    generator = rag.ask_stream(
+        question=body.question,
+        session_id=body.session_id,
+        history=history,
+        top_k=effective_top_k,
+    )
+
+    return StreamingResponse(generator, media_type="text/event-stream")
