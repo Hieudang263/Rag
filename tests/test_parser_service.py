@@ -105,11 +105,30 @@ def test_parse_file_unsupported_extension(tmp_path: Path):
 def test_parse_csv_extracts_rows(tmp_path: Path):
     """CSV trả list[str] từng dòng, bỏ qua dòng rỗng."""
     csv_file = tmp_path / "test.csv"
-    csv_file.write_text("Name,Age,Role\nJohn,30,Developer\n\nJane,25,Designer\n", encoding="utf-8")
+    csv_file.write_text(
+        "Name,Age,Role\nJohn,30,Developer\n\nJane,25,Designer\n", encoding="utf-8"
+    )
 
     blocks = parse_file(csv_file)
-    assert blocks == [
-        "Name, Age, Role",
-        "John, 30, Developer",
-        "Jane, 25, Designer"
-    ]
+    assert blocks == ["Name, Age, Role", "John, 30, Developer", "Jane, 25, Designer"]
+
+
+def test_normalize_unicode_nfc():
+    """_normalize phải chuyển đổi chuỗi từ NFD (tổ hợp rời) sang NFC (tổ hợp sẵn)."""
+    import unicodedata
+
+    from app.services.parser_service import _normalize
+
+    # Chuỗi NFD (tổ hợp rời) của "Hiếu Đăng"
+    # 'e' + dấu sắc (u0301), 'a' + dấu á (u0306) + dấu huyền (u0300)
+    nfd_text = "Hie\u0301u \u0110a\u0306\u0300ng"
+
+    # Chuỗi NFC (tổ hợp sẵn) mong đợi
+    expected_nfc = "Hiếu Đằng"
+
+    normalized = _normalize(nfd_text)
+
+    assert normalized == expected_nfc
+    # Chuỗi NFD dài hơn chuỗi NFC vì dùng dấu tổ hợp rời
+    assert len(normalized) < len(nfd_text)
+    assert unicodedata.is_normalized("NFC", normalized)

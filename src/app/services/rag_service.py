@@ -1,0 +1,216 @@
+import asyncio
+import logging
+import time
+from typing import Any
+
+from app.core.config import settings
+from app.core.http_client import HttpClientManager
+from app.services.multi_query_service import MultiQueryService
+
+logger = logging.getLogger(__name__)
+
+MAX_CONTEXT_CHARS = 3000
+
+
+class RagService:
+    def __init__(self):
+        self.ollama_url = settings.ollama_url
+        self.model_name = settings.ollama_llm_model
+        self.top_k = settings.top_k
+        self.timeout = 60.0
+        self.multi_query = MultiQueryService()
+
+        self.system_prompt = (
+            "Bạn là một trợ lý ảo chuyên gia. Hãy trả lời câu hỏi của người dùng "
+            "CHỈ DỰA VÀO các ngữ cảnh (context) được cung cấp bên dưới. "
+            "Nếu ngữ cảnh không chứa thông tin để trả lời, "
+            "hãy nói rõ là bạn không biết, "
+            "tuyệt đối KHÔNG ĐƯỢC bịa đặt thông tin (no hallucination)."
+        )
+
+    async def _search_chunks(
+        self, question: str, top_k: int
+    ) -> tuple[list[dict[str, Any]], list[str], dict]:
+        """Sử dụng MultiQueryService để lấy kết quả (chạy trong threadpool)."""
+
+        def _sync_search():
+            results, sub_queries, token_usage = self.multi_query.retrieve_and_merge(
+                question, top_k
+            )
+            chunks = []
+            for r in results:
+                chunks.append(
+                    {
+                        "chunk_id": r.chunk_id,
+                        "source_file": r.source_file,
+                        "text": r.excerpt,
+                        "score": r.score,
+                    }
+                )
+            return chunks, sub_queries, token_usage
+
+        return await asyncio.to_thread(_sync_search)
+
+    def _estimate_token_count(self, text: str) -> int:
+        if not text:
+            return 0
+        return len(text) // 4
+
+    def truncate_context(
+        self,
+        chunks: list[dict[str, Any]],
+        question: str,
+        history: list[dict] | None = None,
+        max_tokens: int = 3000,
+    ) -> tuple[list[dict[str, Any]], int]:
+
+        base_prompt = (
+            f"[System Prompt]\n{self.system_prompt}\n\n"
+            f"[Context]\n\n\n"
+            f"[History]\n\n\n"
+            f"[User Question]\n{question}"
+        )
+        current_tokens = self._estimate_token_count(base_prompt)
+
+        if history:
+            for msg in history:
+                current_tokens += self._estimate_token_count(msg.get("content", "")) + 5
+
+        truncated_chunks = []
+        for i, chunk in enumerate(chunks, 1):
+            chunk_text = f"--- Nguồn {i} [{chunk['source_file']}] ---\n{chunk['text']}"
+            delimiter_tokens = (
+                self._estimate_token_count("\n\n") if truncated_chunks else 0
+            )
+            chunk_tokens = self._estimate_token_count(chunk_text) + delimiter_tokens
+
+            if current_tokens + chunk_tokens > max_tokens:
+                logger.info(
+                    "Context window limit reached. "
+                    f"Truncating {len(chunks) - len(truncated_chunks)} chunks."
+                )
+                break
+
+            truncated_chunks.append(chunk)
+            current_tokens += chunk_tokens
+
+        return truncated_chunks, current_tokens
+
+    def build_prompt(
+        self,
+        chunks: list[dict[str, Any]],
+        question: str,
+        history: list[dict] | None = None,
+    ) -> str:
+        context_texts = []
+        for i, c in enumerate(chunks, 1):
+            context_texts.append(f"--- Nguồn {i} [{c['source_file']}] ---\n{c['text']}")
+
+        context_str = (
+            "\n\n".join(context_texts) if context_texts else "Không tìm thấy ngữ cảnh."
+        )
+
+        history_str = ""
+        if history:
+            h_lines = []
+            for msg in history:
+                role = "User" if msg.get("role") == "user" else "AI"
+                h_lines.append(f"{role}: {msg.get('content', '')}")
+            history_str = "[History]\n" + "\n".join(h_lines) + "\n\n"
+
+        prompt = (
+            f"[System Prompt]\n{self.system_prompt}\n\n"
+            f"[Context]\n{context_str}\n\n"
+            f"{history_str}"
+            f"[User Question]\n{question}"
+        )
+        return prompt
+
+    async def ask(
+        self, question: str, history: list[dict] | None = None, top_k: int = 5
+    ) -> tuple[str, list[dict[str, Any]], float, str, dict[str, int], str, float]:
+        guardrail_start_time = time.perf_counter()
+
+        chunks, sub_queries, mq_token_usage = await self._search_chunks(question, top_k)
+
+        top_score = chunks[0]["score"] if chunks else 0.0
+        if top_score < settings.rag_min_score:
+            logger.info(
+                f"Guardrail triggered: top_score={top_score} < {settings.rag_min_score}"
+            )
+            latency_ms = (time.perf_counter() - guardrail_start_time) * 1000.0
+            return (
+                "Không tìm thấy thông tin đủ tin cậy trong tài liệu "
+                "để trả lời câu hỏi của bạn.",
+                [],
+                latency_ms,
+                self.model_name,
+                mq_token_usage,
+                "low",
+                top_score,
+            )
+
+        truncated_chunks, estimated_tokens = self.truncate_context(
+            chunks, question, history, max_tokens=3000
+        )
+
+        sources = [
+            {
+                "chunk_id": c["chunk_id"],
+                "source_file": c["source_file"],
+                "score": c["score"],
+            }
+            for c in truncated_chunks
+        ]
+
+        prompt = self.build_prompt(truncated_chunks, question, history)
+
+        answer = ""
+        token_usage = mq_token_usage.copy()
+        payload = {"model": self.model_name, "prompt": prompt, "stream": False}
+
+        try:
+            client = HttpClientManager.get_client()
+            api_start_time = time.perf_counter()
+            response = await client.post(
+                f"{self.ollama_url}/api/generate", json=payload, timeout=self.timeout
+            )
+            response.raise_for_status()
+            api_end_time = time.perf_counter()
+
+            data = response.json()
+            answer = data.get("response", "")
+
+            prompt_eval_count = data.get("prompt_eval_count", 0)
+            eval_count = data.get("eval_count", 0)
+
+            token_usage["prompt_tokens"] = (
+                token_usage.get("prompt_tokens", 0) + prompt_eval_count
+            )
+            token_usage["completion_tokens"] = (
+                token_usage.get("completion_tokens", 0) + eval_count
+            )
+            token_usage["total_tokens"] = (
+                token_usage.get("total_tokens", 0) + prompt_eval_count + eval_count
+            )
+
+        except Exception as e:
+            logger.error(f"Error calling Ollama API: {e}")
+            raise RuntimeError(f"Ollama generation failed: {e}") from e
+
+        latency_ms = (
+            (api_end_time - api_start_time) * 1000.0
+            if "api_end_time" in locals()
+            else (time.perf_counter() - guardrail_start_time) * 1000.0
+        )
+        confidence = "high" if top_score >= 0.8 else "medium"
+
+        return (
+            answer,
+            sources,
+            latency_ms,
+            self.model_name,
+            token_usage,
+            confidence,
+            top_score,
+        )

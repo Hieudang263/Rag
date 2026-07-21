@@ -1,24 +1,37 @@
-"""
-RAG Controller – xử lý logic cho /rag/ask.
-"""
+import logging
 
-from __future__ import annotations
+from fastapi import HTTPException
 
-from app.clients.qdrant_client import QdrantClient
-from app.schemas.rag import RagAskResponse
+from app.schemas.rag import RagAskRequest, RagAskResponse
+from app.services.rag_service import RagService
 
-EMPTY_INDEX_MESSAGE = "Chưa có tài liệu, vui lòng POST /ingest/run trước"
+logger = logging.getLogger(__name__)
 
 
-def ask(question: str, top_k: int) -> RagAskResponse:
-    vectors_count = QdrantClient().count_points()
+class RagController:
+    def __init__(self):
+        self.rag_service = RagService()
 
-    if vectors_count == 0:
-        return RagAskResponse(
-            answer=EMPTY_INDEX_MESSAGE,
-            confidence="no_data",
-            sources=[],
-        )
-
-    # TODO: phần retrieve + build context + gọi Ollama (task RAG chính) sẽ nối vào đây.
-    raise NotImplementedError("RAG pipeline chưa được implement — chỉ mới xử lý empty-index case.")
+    async def ask(self, request: RagAskRequest) -> RagAskResponse:
+        """
+        Nhận request, điều hướng qua service và chuẩn bị response.
+        """
+        try:
+            answer, sources, latency_ms, model, token_usage, confidence, top_score = (
+                await self.rag_service.ask(request.question)
+            )
+            return RagAskResponse(
+                answer=answer,
+                sources=sources,
+                latency_ms=latency_ms,
+                model=model,
+                token_usage=token_usage,
+                confidence=confidence,
+                top_score=top_score,
+            )
+        except Exception as e:
+            logger.error(f"Error in RagController.ask: {e}", exc_info=True)
+            # Ném HTTPException để FastAPI trả về lỗi 500
+            raise HTTPException(
+                status_code=500, detail="Internal server error during RAG processing."
+            ) from e

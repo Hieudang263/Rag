@@ -1,28 +1,25 @@
-"""
-RAG Router – hỏi đáp dựa trên tài liệu đã ingest.
-"""
+from fastapi import APIRouter, Depends
 
-from __future__ import annotations
-
-from fastapi import APIRouter, status
-
-from app.controllers.rag_controller import ask
-from app.core.config import settings
+from app.controllers.rag_controller import RagController
 from app.schemas.rag import RagAskRequest, RagAskResponse
 
-router = APIRouter(tags=["rag"])
+router = APIRouter()
 
 
-@router.post(
-    "/rag/ask",
-    response_model=RagAskResponse,
-    status_code=status.HTTP_200_OK,
-    summary="Hỏi đáp dựa trên tài liệu đã ingest (RAG)",
-    description=(
-        "Retrieve context liên quan từ Qdrant rồi hỏi Ollama. Nếu chưa có tài liệu "
-        "nào được index, trả về thông báo hướng dẫn thay vì gọi LLM."
-    ),
-)
-def rag_ask(payload: RagAskRequest) -> RagAskResponse:
-    effective_top_k = payload.top_k if payload.top_k is not None else settings.top_k
-    return ask(question=payload.question, top_k=effective_top_k)
+# Dùng Dependency Injection để inject controller.
+# Ở đây dùng cách đơn giản là khởi tạo hoặc trả về instance.
+def get_rag_controller() -> RagController:
+    return RagController()
+
+
+@router.post("/ask", response_model=RagAskResponse, summary="Ask a question using RAG")
+async def ask_question(
+    request: RagAskRequest,
+    controller: RagController = Depends(get_rag_controller),  # noqa: B008
+) -> RagAskResponse:
+    """
+    Endpoint RAG Ask:
+    Nhận câu hỏi của người dùng, tìm kiếm ngữ cảnh từ Vector DB
+    và dùng LLM sinh câu trả lời.
+    """
+    return await controller.ask(request)

@@ -1,9 +1,11 @@
 import contextvars
+import inspect
 import logging
 import os
 
 from celery import Celery
 from celery.signals import (
+    task_postrun,
     task_prerun,
     worker_process_init,
 )
@@ -23,9 +25,31 @@ logging.setLogRecordFactory(record_factory)
 
 
 @task_prerun.connect
-def task_prerun_handler(task_id, task, *args, kwargs, **kw):
-    job_id = kwargs.get("job_id", "-")
+def task_prerun_handler(task_id, task, args, kwargs, **kw):
+    job_id = "-"
+    if "job_id" in kwargs:
+        job_id = kwargs["job_id"]
+    else:
+        try:
+            sig = inspect.signature(task.run)
+            params = list(sig.parameters.values())
+            # Tránh lệch tham số: nếu task có bind=True, tham số đầu tiên là self/task
+            # nhưng Celery signal args lại không bao gồm self.
+            if getattr(task, "bind", False) and params:
+                params = params[1:]
+            new_sig = sig.replace(parameters=params)
+            bound_args = new_sig.bind(*args, **kwargs)
+            bound_args.apply_defaults()
+            job_id = bound_args.arguments.get("job_id", "-")
+        except Exception:
+            pass
     job_id_var.set(job_id)
+
+
+@task_postrun.connect
+def task_postrun_handler(task_id, task, *args, **kwargs):
+    # Dọn dẹp context để chống rò rỉ (leak) sang task tiếp theo
+    job_id_var.set("-")
 
 
 # Use the CELERY_BROKER_URL from environment or default to the redis service

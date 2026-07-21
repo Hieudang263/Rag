@@ -10,19 +10,21 @@ class Settings:
     redis_url: str = os.getenv("REDIS_URL", "redis://localhost:6379/0")
 
     # --- Model & Collection ---
-    model_name: str = os.getenv("MODEL_NAME", "llama3.2")
+    ollama_llm_model: str = os.getenv("OLLAMA_LLM_MODEL", "llama3.2")
+    ollama_embed_model: str = os.getenv("OLLAMA_EMBED_MODEL", "nomic-embed-text")
     collection_name: str = os.getenv("COLLECTION_NAME", "documents")
 
     # --- Chunking ---
-    chunk_size: int = int(os.getenv("CHUNK_SIZE", "500"))
-    chunk_overlap: int = int(os.getenv("CHUNK_OVERLAP", "50"))
+    chunk_size: int = int(os.getenv("CHUNK_SIZE", "1000"))
+    chunk_overlap: int = int(os.getenv("CHUNK_OVERLAP", "150"))
     chunk_strategy: str = os.getenv("CHUNK_STRATEGY", "recursive")
 
     # --- Vector ---
-    vector_size: int = int(os.getenv("VECTOR_SIZE", "3072"))
+    vector_size: int = int(os.getenv("VECTOR_SIZE", "768"))
 
     # --- Retrieval ---
     top_k: int = int(os.getenv("TOP_K", "5"))
+    rag_min_score: float = float(os.getenv("RAG_MIN_SCORE", "0.65"))
 
     # --- Ingestion ---
     ingest_folder: str = os.getenv("INGEST_FOLDER", "/app/data/inbox")
@@ -39,6 +41,17 @@ class Settings:
     # --- API Server ---
     api_host: str = os.getenv("API_HOST", "0.0.0.0")
     api_port: int = int(os.getenv("API_PORT", "8000"))
+
+    # --- Conversational RAG ---
+    rag_min_score: float = float(
+        os.getenv("RAG_MIN_SCORE", "0.5")
+    )  # RAG Guardrail threshold
+    multi_query_word_threshold: int = int(os.getenv("MULTI_QUERY_WORD_THRESHOLD", "15"))
+    chat_session_ttl: int = int(os.getenv("CHAT_SESSION_TTL", "1800"))  # 30 minutes
+    chat_max_turns: int = int(os.getenv("CHAT_MAX_TURNS", "10"))  # Keep 10 turns max
+    chat_window_size: int = int(
+        os.getenv("CHAT_WINDOW_SIZE", "5")
+    )  # Use last 5 turns for LLM prompt
 
     def __post_init__(self):
         if self.chunk_overlap >= self.chunk_size:
