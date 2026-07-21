@@ -70,6 +70,7 @@ services:
     environment:
       CELERY_BROKER_URL: redis://redis:6379/0
       CELERY_RESULT_BACKEND: redis://redis:6379/0
+      TZ: Asia/Ho_Chi_Minh
     depends_on:
       redis:
         condition: service_healthy
@@ -91,6 +92,7 @@ services:
       QDRANT_URL: http://qdrant:6333
       OLLAMA_URL: http://ollama:11434
       REDIS_URL: redis://redis:6379/0
+      TZ: Asia/Ho_Chi_Minh
     ports:
       - "8000:8000"
     volumes:
@@ -126,14 +128,19 @@ services:
     container_name: fpt-flower
     restart: unless-stopped
     environment:
+      PYTHONPATH: /app
       CELERY_BROKER_URL: redis://redis:6379/0
       CELERY_RESULT_BACKEND: redis://redis:6379/0
       FLOWER_BASIC_AUTH: ${FLOWER_BASIC_AUTH:-admin:admin123}
-    command: celery flower --persistent=True --db=/data/flower_db
+      TZ: Asia/Ho_Chi_Minh
+      CELERY_TIMEZONE: Asia/Ho_Chi_Minh
+      CELERY_ENABLE_UTC: "False"
+    command: celery --config=flower_celeryconfig flower --persistent=True --db=/data/flower_db
     ports:
       - "127.0.0.1:5555:5555"
     volumes:
       - flower_data:/data
+      - ./flower_custom/flower_celeryconfig.py:/app/flower_celeryconfig.py
     networks:
       - ragnet
     depends_on:

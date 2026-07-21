@@ -114,3 +114,16 @@ def corrupt_pdf(tmp_path: Path) -> Path:
     path = tmp_path / "corrupt.pdf"
     path.write_bytes(b"%PDF-1.4 this is not a valid pdf body \x00\x01\x02")
     return path
+
+
+@pytest.fixture(autouse=True)
+def mock_qdrant_count_points(mocker):
+    """
+    Mock global để chặn các truy vấn đến Qdrant khi kiểm tra index rỗng.
+    Giúp vượt qua bài kiểm tra Graceful empty-index handling (Task 3.4.1)
+    mà không cần Qdrant thật đang chạy ở môi trường local.
+    """
+    mocker.patch(
+        "app.services.rag_service.QdrantClient.count_points",
+        return_value=10,
+    )

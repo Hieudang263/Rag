@@ -21,9 +21,13 @@ Môi trường mục tiêu: **Windows + WSL2 + Docker Desktop** (bật WSL Integ
 
 **Xung đột cần tránh:**
 - **Port**: Ollama `11434`, Qdrant `6333/6334`, API `8000`, Redis `6379`, Flower `5555` — đừng chạy song song bản Windows và container cùng cổng.
-- **Virtualenv**: KHÔNG dùng `.venv` của Windows (`Scripts/python.exe`) trên WSL. Tạo venv riêng cho Linux:
+- **Cài đặt Môi trường (Ưu tiên dùng Poetry)**: KHÔNG dùng `.venv` của Windows (`Scripts/python.exe`) trên WSL. Dự án quản lý dependency chuẩn qua `pyproject.toml` và `poetry.lock`. Cài đặt môi trường theo 2 bước:
   ```bash
-  poetry env use python3
+  # 1. Cài đặt Poetry trên WSL (nếu chưa cài)
+  sudo apt update && sudo apt install -y python3-poetry
+  # (Hoặc cài qua pip: pip install poetry)
+
+  # 2. Cài đặt toàn bộ dependencies (bao gồm cả dev group: pytest, pytest-asyncio)
   poetry install
   ```
 - **CRLF vs LF**: file `.sh` lưu CRLF sẽ lỗi trên WSL. Xử lý:
@@ -80,20 +84,22 @@ curl http://localhost:8000/health/detailed
 
 ## 2. Kiểm thử nội bộ (Unit Test & Module Test)
 
-Test viết bằng **pytest**, dùng **`fakeredis`** giả lập Redis nên **không cần bật Docker** cho hầu hết test.
-`pyproject.toml` đã khai báo `[tool.pytest.ini_options] pythonpath = ["src"]` → chạy pytest từ **thư mục gốc** là đủ.
+Test viết bằng **pytest** (hỗ trợ `asyncio` nhờ `pytest-asyncio`), dùng **`fakeredis`** giả lập Redis nên **không cần bật Docker** cho hầu hết test.
+`pyproject.toml` đã khai báo `[tool.pytest.ini_options] pythonpath = ["src"]` → chạy pytest thông qua **Poetry** từ thư mục gốc:
 
 ```bash
-poetry run pytest tests/ -v                     # chạy toàn bộ test
+poetry run pytest tests/ -v                      # Chạy toàn bộ test suite
 ```
 
 Chi tiết theo từng module (Chạy độc lập để debug nhanh):
-- **Chunking:** `pytest tests/test_chunking_service.py -v`
-- **Identity & Incremental:** `pytest tests/test_identity_service.py -v`
-- **Job System:** `pytest tests/test_job_store.py tests/test_job_manager.py -v`
-- **Jobs API:** `pytest tests/test_api_jobs.py -v`
-- **Parsing & OCR:** `pytest tests/test_parser_service.py tests/test_reader_service.py tests/test_ocr_service.py -v`
-- **RAG & Guardrail:** `pytest tests/test_rag_service.py tests/test_rag_guardrail.py -v`
+- **Chunking:** `poetry run pytest tests/test_chunking_service.py -v`
+- **Identity & Incremental:** `poetry run pytest tests/test_identity_service.py -v`
+- **Job System:** `poetry run pytest tests/test_job_store.py tests/test_job_manager.py -v`
+- **Jobs API:** `poetry run pytest tests/test_api_jobs.py -v`
+- **Parsing & OCR:** `poetry run pytest tests/test_parser_service.py tests/test_reader_service.py tests/test_ocr_service.py -v`
+- **RAG & Guardrail:** `poetry run pytest tests/test_rag_service.py tests/test_rag_guardrail.py -v`
+- **RAG Streaming:** `poetry run pytest tests/test_rag_stream.py -v`
+- **Batch Embedding & Ingest:** `poetry run pytest tests/test_embedding_service.py tests/test_ingest_pipeline.py -v`
 
 ---
 
@@ -193,6 +199,19 @@ Chạy toàn bộ các kịch bản kiểm thử biên (Edge cases), phục hồ
 bash scripts/test_hardening_e2e.sh
 ```
 
+### Bước 10: Demo RAG Chat Streaming (Gõ chữ thời gian thực - SSE)
+**Tính năng:** Trả về câu trả lời dưới dạng luồng dữ liệu Server-Sent Events (SSE), giúp UI hiển thị chữ nhảy từng từ thời gian thực (typewriter effect).
+```bash
+# Chạy script demo streaming trực tiếp trên Terminal:
+python3 scripts/test_chat_e2e.py
+```
+*Hoặc gọi cURL xem luồng dữ liệu thô (raw SSE):*
+```bash
+curl -N -X POST http://localhost:8000/rag/stream \
+  -H "Content-Type: application/json" \
+  -d '{"question": "Chào bạn, hãy giới thiệu sơ lược về bản thân."}'
+```
+
 ---
 
 ## 4. Khắc phục sự cố nhanh
@@ -208,12 +227,43 @@ bash scripts/test_hardening_e2e.sh
 
 ---
 
-## 5. Hạn chế & Bước tiếp theo (Next Steps)
+## 5. Các tính năng đã hoàn thiện trong phiên bản này
 
-1. **Sprint tiếp theo (RAG & Rerank):**
-   * Xây dựng `/rag/ask` — ghép các chunk mà `/search` tìm được thành ngữ cảnh, đưa cho Ollama sinh câu trả lời kèm trích dẫn.
-   * **Cài đặt Celery Rerank Task:** Thêm một task chuyên biệt dùng Cross-Encoder để xếp hạng lại độ liên quan của các chunks.
-2. **Nâng cấp Tìm kiếm Lai (Hybrid Search):**
-   * Cấu hình thêm Sparse Vector (BM25) trong Qdrant kết hợp thuật toán RRF.
-3. **Bảo mật:** Bổ sung API Key cho các endpoint nhạy cảm.
-4. **Giao diện (UI):** Tích hợp Open WebUI hoặc giao diện Chat tùy chỉnh.
+Dưới đây là danh sách các tính năng **đã được implement thành công** trong source code:
+
+### RAG Pipeline & RAG Core
+- **Endpoint RAG Core:** Dựng endpoint `POST /rag/ask` nhận `{question}`; sử dụng `httpx` async client gọi Ollama; ghép system prompt + context (lấy top-k chunk từ hàm search) + question theo cấu trúc thống nhất.
+- **Quản lý Context Window:** Xử lý giới hạn context: nếu tổng token ước tính > 3000 → tự động truncate bớt chunk cuối; parse câu trả lời và số lượng token (usage) từ JSON response của Ollama; đo `latency_ms`.
+- **RAG Confidence Guardrail (Nâng cao):** Kiểm tra `top_score` < `RAG_MIN_SCORE` TRƯỚC khi gọi Ollama → trả về "không tìm thấy", tiết kiệm chi phí gọi LLM.
+- **Trích dẫn (Citations):** Gắn danh sách `sources[]` vào response, mỗi phần tử gồm `{source_file, doc_id, chunk_id, score, excerpt}` trích xuất trực tiếp từ các chunk gốc.
+- **Ranking Guardrail:** Sắp xếp `sources` theo điểm `score` giảm dần; khi mức độ tự tin thấp → tự động set `sources = []`.
+- **Multi-query retrieval:** Với câu hỏi phức tạp (nhiều từ), LLM tự sinh 2-3 sub-query đơn giản hơn; retrieve độc lập cho từng sub-query.
+- **Deduplicate:** Loại bỏ trùng lặp kết quả theo `chunk_id`; ghi log và lưu các `sub_queries` đã dùng vào metadata của response.
+- **Graceful Empty-Index:** Xử lý khi DB rỗng: `POST /rag/ask` sẽ trả về message báo chưa có dữ liệu ngay (không gọi LLM).
+
+### Conversational Memory (Nhớ hội thoại)
+- **Stateful Chat:** Dựng endpoint `POST /rag/chat` nhận `{session_id, question}`; lưu history trên Redis List (`session:{id}:history`) với cơ chế TTL 30 phút.
+- **Sliding Window:** Tự động lấy 5 lượt hội thoại gần nhất đưa vào prompt, giúp LLM có thể hiểu và tham chiếu nội dung câu trước trong cùng một phiên chat.
+
+### Observability & Logging
+- **Token Tracking:** Parse chính xác `prompt_eval_count` và `eval_count` từ raw JSON của Ollama → trả về dict `token_usage {prompt_tokens, completion_tokens, total_tokens}` trong response `/rag/ask`.
+- **Readiness Probe:** Dựng endpoint `GET /ready` verify kết nối trực tiếp đến Qdrant và Ollama (phân biệt rõ liveness vs readiness).
+- **Structured JSON Logging:** Cấu hình logger xuất định dạng JSON trên toàn hệ thống; tự động gắn `X-Request-ID` vào mọi dòng log giúp tracing dễ dàng.
+- **Request Tracing:** Dùng Middleware đảm bảo `X-Request-ID` xuất hiện đồng nhất trên cả server log lẫn HTTP Headers trả về cho Client.
+
+### Docker Compose & Deployment
+- **Healthcheck:** Bổ sung khối `healthcheck` gọi thẳng vào endpoint `/ready` cho service `api` ngay trong `docker-compose.yml`.
+- **Bootstrapper:** Setup kịch bản khởi động một chạm (`bootstrap.sh`), tự động hóa quá trình kiểm tra mạng và pull model cho Ollama.
+
+### Tự Động Hóa Kiểm Thử (Testing)
+- **CLI Q&A Testing:** Viết script `test_rag.sh` mô phỏng kịch bản Q&A end-to-end (ingest → ask → verify citation) qua dòng lệnh.
+- **Python E2E Test:** Lập trình kịch bản E2E Test tự động bằng Python (`test_chat_e2e.py`).
+
+---
+
+## 6. Hạn chế & Bước tiếp theo (Next Steps)
+
+1. Triển khai **Semantic Caching** để lưu cache các câu trả lời trên Redis.
+2. Nâng cấp RAG lên **RAG Fusion (RRF)** và **HyDE (Hypothetical Document Embeddings)**.
+3. Thiết lập API thu thập **Metrics** cho Prometheus (`/metrics/basic`).
+4. Cấu hình **Giới hạn Tài nguyên (Resource Constraints)** cho các container.

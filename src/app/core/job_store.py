@@ -1,6 +1,6 @@
 import hashlib
 import os
-from datetime import datetime, timezone
+from datetime import datetime
 
 import redis
 
@@ -76,7 +76,7 @@ class JobStore:
         return bool(self._release_lock_script(keys=[lock_key], args=[job_id]))
 
     def _now(self):
-        return datetime.now(timezone.utc).isoformat()
+        return datetime.now().astimezone().isoformat()
 
     def create_job(self, job_id: str, retry_of: str = ""):
         job_data = {

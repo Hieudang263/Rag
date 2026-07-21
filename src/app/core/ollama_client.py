@@ -31,7 +31,7 @@ class OllamaClient:
         cls,
         endpoint: str,
         payload: dict[str, Any],
-        max_retries: int = 2,
+        max_retries: int = 5,
     ) -> dict[str, Any]:
         """
         Gọi REST API của Ollama (vd: /api/generate, /api/embeddings).
@@ -82,3 +82,27 @@ class OllamaClient:
                 raise RuntimeError(f"Ollama API trả về JSON lỗi: {exc}") from exc
 
         raise RuntimeError(f"Unknown error in call_with_retry for {endpoint}")
+
+    @classmethod
+    def stream_generate(cls, payload: dict[str, Any]) -> Any:
+        """
+        Gửi yêu cầu stream text từ Ollama /api/generate.
+        Sử dụng httpx.stream để đọc luồng response theo từng dòng NDJSON.
+
+        Yields
+        ------
+        dict: JSON parsed từ mỗi chunk trả về.
+        """
+        url = f"{settings.ollama_url}/api/generate"
+        payload["stream"] = True
+
+        try:
+            with _http_client.stream("POST", url, json=payload) as response:
+                response.raise_for_status()
+                for line in response.iter_lines():
+                    if line:
+                        yield json.loads(line)
+        except httpx.HTTPError as exc:
+            raise RuntimeError(f"Lỗi mạng khi stream từ Ollama: {exc}") from exc
+        except json.JSONDecodeError as exc:
+            raise RuntimeError(f"Lỗi parse JSON stream từ Ollama: {exc}") from exc

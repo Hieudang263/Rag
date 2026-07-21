@@ -102,10 +102,10 @@ setup_env
 print_section "TEST 1: CONFIG VALIDATION (FAIL-FAST)"
 echo -e "${BOLD}▶ Mô tả:${NC} Kiểm tra Fail-Fast. Cố tình nhập cấu hình vô lý (đoạn gối đầu lớn hơn độ dài đoạn cắt)."
 echo -e "         ${DIM}Kỳ vọng: Hệ thống từ chối khởi động và báo lỗi ngay lập tức để bảo vệ dữ liệu.${NC}"
-print_cmd "docker run --rm -e CHUNK_SIZE=100 -e CHUNK_OVERLAP=200 fptwsl-api"
+print_cmd "docker run --rm -e CHUNK_SIZE=100 -e CHUNK_OVERLAP=200 hoibantron-document-ingestion-pipeline-with-monitoring-api"
 
 set +e
-TEST1_LOG=$(docker run --rm -e CHUNK_SIZE=100 -e CHUNK_OVERLAP=200 fptwsl-api 2>&1)
+TEST1_LOG=$(docker run --rm -e CHUNK_SIZE=100 -e CHUNK_OVERLAP=200 hoibantron-document-ingestion-pipeline-with-monitoring-api 2>&1)
 TEST1_EXIT=$?
 set -e
 
@@ -195,13 +195,13 @@ echo -e "   ${YELLOW}→ Job ID: $JOB4_ID${NC}"
 echo -e "${DIM}  3. Chờ worker cố gắng kết nối và trigger Tenacity Retry (15s)...${NC}"
 sleep 15
 
-print_cmd "docker logs fpt-worker | grep 'Retrying'"
-RETRY_LOGS=$(docker logs fpt-worker --tail 300 2>&1 | grep "$JOB4_ID" | grep "Retrying" || true)
+print_cmd "docker logs fpt-worker | grep -i 'retrying'"
+RETRY_LOGS=$(docker logs fpt-worker --tail 300 2>&1 | grep "$JOB4_ID" | grep -i "retrying" || true)
 
 if [ -n "$RETRY_LOGS" ]; then
-    echo -e "   ${GREEN}✓ PASSED: Bắt được tín hiệu 'Retrying' từ Tenacity! Worker đang nhẫn nại chờ...${NC}"
+    echo -e "   ${GREEN}✓ PASSED: Bắt được tín hiệu 'retrying' từ Tenacity! Worker đang nhẫn nại chờ...${NC}"
 else
-    echo -e "${RED}[FAIL] Hệ thống không log ra 'Retrying'. Có thể job đã failed hoặc timeout sai.${NC}"
+    echo -e "${RED}[FAIL] Hệ thống không log ra 'retrying'. Có thể job đã failed hoặc timeout sai.${NC}"
     exit 1
 fi
 
