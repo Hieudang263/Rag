@@ -21,9 +21,13 @@ Môi trường mục tiêu: **Windows + WSL2 + Docker Desktop** (bật WSL Integ
 
 **Xung đột cần tránh:**
 - **Port**: Ollama `11434`, Qdrant `6333/6334`, API `8000`, Redis `6379`, Flower `5555` — đừng chạy song song bản Windows và container cùng cổng.
-- **Virtualenv**: KHÔNG dùng `.venv` của Windows (`Scripts/python.exe`) trên WSL. Tạo venv riêng cho Linux:
+- **Cài đặt Môi trường (Ưu tiên dùng Poetry)**: KHÔNG dùng `.venv` của Windows (`Scripts/python.exe`) trên WSL. Dự án quản lý dependency chuẩn qua `pyproject.toml` và `poetry.lock`. Cài đặt môi trường theo 2 bước:
   ```bash
-  poetry env use python3
+  # 1. Cài đặt Poetry trên WSL (nếu chưa cài)
+  sudo apt update && sudo apt install -y python3-poetry
+  # (Hoặc cài qua pip: pip install poetry)
+
+  # 2. Cài đặt toàn bộ dependencies (bao gồm cả dev group: pytest, pytest-asyncio)
   poetry install
   ```
 - **CRLF vs LF**: file `.sh` lưu CRLF sẽ lỗi trên WSL. Xử lý:
@@ -80,20 +84,22 @@ curl http://localhost:8000/health/detailed
 
 ## 2. Kiểm thử nội bộ (Unit Test & Module Test)
 
-Test viết bằng **pytest**, dùng **`fakeredis`** giả lập Redis nên **không cần bật Docker** cho hầu hết test.
-`pyproject.toml` đã khai báo `[tool.pytest.ini_options] pythonpath = ["src"]` → chạy pytest từ **thư mục gốc** là đủ.
+Test viết bằng **pytest** (hỗ trợ `asyncio` nhờ `pytest-asyncio`), dùng **`fakeredis`** giả lập Redis nên **không cần bật Docker** cho hầu hết test.
+`pyproject.toml` đã khai báo `[tool.pytest.ini_options] pythonpath = ["src"]` → chạy pytest thông qua **Poetry** từ thư mục gốc:
 
 ```bash
-poetry run pytest tests/ -v                     # chạy toàn bộ test
+poetry run pytest tests/ -v                      # Chạy toàn bộ test suite
 ```
 
 Chi tiết theo từng module (Chạy độc lập để debug nhanh):
-- **Chunking:** `pytest tests/test_chunking_service.py -v`
-- **Identity & Incremental:** `pytest tests/test_identity_service.py -v`
-- **Job System:** `pytest tests/test_job_store.py tests/test_job_manager.py -v`
-- **Jobs API:** `pytest tests/test_api_jobs.py -v`
-- **Parsing & OCR:** `pytest tests/test_parser_service.py tests/test_reader_service.py tests/test_ocr_service.py -v`
-- **RAG & Guardrail:** `pytest tests/test_rag_service.py tests/test_rag_guardrail.py -v`
+- **Chunking:** `poetry run pytest tests/test_chunking_service.py -v`
+- **Identity & Incremental:** `poetry run pytest tests/test_identity_service.py -v`
+- **Job System:** `poetry run pytest tests/test_job_store.py tests/test_job_manager.py -v`
+- **Jobs API:** `poetry run pytest tests/test_api_jobs.py -v`
+- **Parsing & OCR:** `poetry run pytest tests/test_parser_service.py tests/test_reader_service.py tests/test_ocr_service.py -v`
+- **RAG & Guardrail:** `poetry run pytest tests/test_rag_service.py tests/test_rag_guardrail.py -v`
+- **RAG Streaming:** `poetry run pytest tests/test_rag_stream.py -v`
+- **Batch Embedding & Ingest:** `poetry run pytest tests/test_embedding_service.py tests/test_ingest_pipeline.py -v`
 
 ---
 
@@ -191,6 +197,19 @@ Bạn có thể xem trực tiếp số worker, hàng đợi task, và traceback 
 Chạy toàn bộ các kịch bản kiểm thử biên (Edge cases), phục hồi lỗi mạng ngắn hạn (Tenacity), và cấu hình sai (Fail-Fast):
 ```bash
 bash scripts/test_hardening_e2e.sh
+```
+
+### Bước 10: Demo RAG Chat Streaming (Gõ chữ thời gian thực - SSE)
+**Tính năng:** Trả về câu trả lời dưới dạng luồng dữ liệu Server-Sent Events (SSE), giúp UI hiển thị chữ nhảy từng từ thời gian thực (typewriter effect).
+```bash
+# Chạy script demo streaming trực tiếp trên Terminal:
+python3 scripts/test_streaming.py
+```
+*Hoặc gọi cURL xem luồng dữ liệu thô (raw SSE):*
+```bash
+curl -N -X POST http://localhost:8000/rag/stream \
+  -H "Content-Type: application/json" \
+  -d '{"question": "Chào bạn, hãy giới thiệu sơ lược về bản thân."}'
 ```
 
 ---
