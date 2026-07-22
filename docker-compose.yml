@@ -112,6 +112,7 @@ services:
       - backend
     volumes:
       - ./data/inbox:/app/data/inbox
+      - ./capable-pixel-502006-s9-9c063f70552b.json:/app/capable-pixel-502006-s9-9c063f70552b.json:ro
 
   worker:
     build:
@@ -133,6 +134,7 @@ services:
       - backend
     volumes:
       - ./data/inbox:/app/data/inbox
+      - ./capable-pixel-502006-s9-9c063f70552b.json:/app/capable-pixel-502006-s9-9c063f70552b.json:ro
 
   # Celery beat: lên lịch chạy RAG Triad Evaluation định kỳ (chấm điểm ngầm).
   beat:
@@ -188,6 +190,7 @@ services:
       - ./tests:/app/tests
       - ./src/app:/app/app
       - model_cache:/app/.cache
+      - ./capable-pixel-502006-s9-9c063f70552b.json:/app/capable-pixel-502006-s9-9c063f70552b.json:ro
     depends_on:
       qdrant:
         condition: service_healthy

@@ -14,7 +14,6 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).parent.parent / "src"))
 
 from app.core.config import settings
-from app.services.gdrive_service import GoogleDriveSyncService
 from app.tasks.gdrive_task import sync_gdrive_task
 
 
@@ -27,9 +26,20 @@ def main() -> None:
         print("Hoặc cấu hình GDRIVE_FOLDER_ID trong file .env")
         sys.exit(1)
 
-    print(f"🚀 Bắt đầu đồng bộ Google Drive Folder ID: {folder_id}...")
-    service = GoogleDriveSyncService()
-    res = service.sync_folder(folder_id=folder_id)
+    print(
+        f"🚀 Bắt đầu gửi yêu cầu đồng bộ Google Drive (Folder ID: {folder_id}) cho Celery Worker..."
+    )
+    print("Đang xử lý đồng bộ ngầm, vui lòng đợi (có thể mất vài phút)...")
+
+    # Gửi task vào Celery (chạy trong container worker để có thể kết nối tới Qdrant)
+    task = sync_gdrive_task.delay(folder_id=folder_id)
+
+    try:
+        # Chờ kết quả từ worker (cần Redis chạy để nhận kết quả)
+        res = task.get(timeout=3600)
+    except Exception as exc:
+        print(f"❌ Đồng bộ thất bại hoặc quá thời gian: {exc}")
+        sys.exit(1)
 
     if res.get("status") == "error":
         print(f"❌ Đồng bộ thất bại: {res.get('message')}")
@@ -40,9 +50,9 @@ def main() -> None:
         f"Bỏ qua: {res.get('skipped', 0)} files, Xóa: {res.get('deleted', 0)} files."
     )
 
-    print("⚡ Đang kích hoạt Ingestion Pipeline...")
-    task_res = sync_gdrive_task(folder_id=folder_id)
-    print(f"🎉 Ingestion đã được kích hoạt thành công: {task_res}")
+    if "ingest_job_id" in res:
+        print("⚡ Ingestion Pipeline đã được kích hoạt:")
+        print(f"🎉 Job ID: {res['ingest_job_id']} (Mode: {res.get('ingest_mode')})")
 
 
 if __name__ == "__main__":
