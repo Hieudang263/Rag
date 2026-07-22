@@ -162,19 +162,31 @@ In a highly concurrent Celery worker environment, debugging specific jobs is dif
 - Provides an enterprise-grade `Makefile` with targets (`make up`, `make check`, `make models`, `make ingest`, `make wait-health`, `make test`, `make clean`).
 - `run_project.sh` provides a single-command wrapper executing `make up` for users unfamiliar with `make`.
 - Automatically checks environment (WSL2, Docker daemon, memory), launches the stack (`docker compose up -d`), waits for `/ready`, verifies and pulls required Ollama models (`llama3.2` & `nomic-embed-text`), and triggers initial document ingestion.
-- **Celery Beat Liveness Probe:** Uses a lightweight shell-builtin healthcheck (`test -f /tmp/celerybeat.pid && kill -0 $$(cat /tmp/celerybeat.pid)`) to verify process liveness without spawning a heavy Python interpreter VM or pinging workers, executing in ~1ms.
+### R. Event-Driven Ingestion Pipeline with Apache Kafka
+**Files:** `src/app/clients/kafka_client.py`, `src/app/services/kafka_consumer.py`, `docker-compose.yml`, `docs/kafka_event_driven_ingestion.md`
+- Implements an asynchronous Event-Driven Architecture (EDA) decoupling metadata event streams from heavy file ingestion workloads.
+- **Kafka Service:** Integrated via Docker Compose in KRaft mode listening on `document-ingestion-events` topic.
+- **Consumer Service:** `kafka_consumer.py` uses `aiokafka` to process metadata events asynchronously with At-Least-Once commit guarantees and Dead Letter Queue (`document-ingestion-dlq`) for unparseable payloads.
+
+### S. Google Drive Automated Sync & Vector Reconciliation (Auto-Purge)
+**Files:** `src/app/services/gdrive_service.py`, `src/app/tasks/gdrive_task.py`, `scripts/sync_gdrive.py`
+- Implements automated synchronization with Google Drive via Service Account / OAuth credentials.
+- **Reconciliation Engine:** Periodically checks local inbox against remote Google Drive file listings.
+- **Automated Vector Purge:** When a document is deleted from Google Drive, the reconciliation task automatically deletes the local downloaded file AND purges all corresponding document vector points from Qdrant Vector DB, maintaining 100% data consistency.
 
 ## 3. Directory Layout Deep-Dive
-- `src/app/api/`: FastAPI routes (`/ingest/run` triggers Celery; `/ingest/preview` runs `parser_service` synchronously; `/rag/stream` for SSE chat).
-- `src/app/core/`: Initializes Singletons (`job_store`, `celery_app`, `OllamaClient`, `HttpClientManager`, config).
-- `src/app/services/`: Pure Python business logic (Chunking, Parsing, Hybrid Retrieval, Rank Fusion, Sparse Encoding, Reranking, Memory).
-- `src/app/tasks/`: Celery task definitions binding services together.
-- `tests/`: Extensive pytest suite (157+ test cases covering async RAG, hybrid search, RRF, streaming, and mock clients).
-- `scripts/`: E2E async polling tests, streaming test (`test_streaming.py`), and environment bootstrapping.
+- `src/app/api/`: FastAPI routes (`/ingest/run` triggers Celery; `/ingest/preview` runs `parser_service` synchronously; `/rag/stream` for SSE chat; `/eval` for RAG Triad).
+- `src/app/core/`: Initializes Singletons (`job_store`, `celery_app`, `OllamaClient`, `HttpClientManager`, `KafkaClient`, config).
+- `src/app/services/`: Pure Python business logic (Chunking, Parsing, Hybrid Retrieval, Rank Fusion, Sparse Encoding, Reranking, Memory, Evaluation, GDrive Sync, Kafka Consumer).
+- `src/app/tasks/`: Celery task definitions (Ingest, Evaluation, GDrive Sync).
+- `tests/`: Extensive pytest suite (178+ test cases covering async RAG, hybrid search, RRF, streaming, Kafka events, GDrive sync, and rerankers).
+- `scripts/`: E2E async polling tests, streaming test (`test_streaming.py`), GDrive sync script (`sync_gdrive.py`), and environment bootstrapping.
 
 ## 4. Operational Summary
 If you (Claude) need to debug or extend this system:
 1. **Adding a new Reranker strategy:** Inherit from `BaseReranker` in `src/app/services/reranker.py` and register it in `RerankerFactory`.
 2. **Switching Reranker at runtime:** Update `RERANKER_TYPE` in `.env` (`onnx` | `cohere` | `none`).
-3. **Changing LLM/Vector size:** Update `.env` (`OLLAMA_EMBED_MODEL` and `VECTOR_SIZE`). Qdrant collection must be re-created if vector size changes.
-4. **Debugging ingestion getting stuck:** Look into Redis (`redis-cli get lock:inbox` or `all_jobs`) and the Celery worker logs. The `FolderReader` or a specific file might be causing a silent hang if an exception isn't caught properly in the subtask.
+3. **Debugging Kafka Event Flow:** Inspect Kafka container logs (`docker compose logs kafka`) or check DLQ topic `document-ingestion-dlq`.
+4. **Google Drive Sync Issues:** Check `gdrive_service.py` credentials, verify Service Account permissions, or run `python scripts/sync_gdrive.py` manually.
+5. **Changing LLM/Vector size:** Update `.env` (`OLLAMA_EMBED_MODEL` and `VECTOR_SIZE`). Qdrant collection must be re-created if vector size changes.
+6. **Debugging ingestion getting stuck:** Look into Redis (`redis-cli get lock:inbox` or `all_jobs`) and the Celery worker logs. The `FolderReader` or a specific file might be causing a silent hang if an exception isn't caught properly in the subtask.
