@@ -1,0 +1,59 @@
+"""
+Unit tests for GoogleDriveSyncService
+"""
+
+from unittest.mock import MagicMock
+
+from app.services.gdrive_service import GoogleDriveSyncService
+
+
+def test_gdrive_credentials_load_file_missing(mocker):
+    mocker.patch(
+        "google.oauth2.service_account.Credentials.from_service_account_file",
+        side_effect=FileNotFoundError,
+    )
+    service = GoogleDriveSyncService()
+    assert service.creds is None
+    assert service.service is None
+
+
+def test_gdrive_sync_folder_missing_creds(mocker):
+    service = GoogleDriveSyncService()
+    service.service = None
+    res = service.sync_folder("test_folder_id", "/tmp/test_dir")
+    assert res["status"] == "error"
+    assert "credentials" in res["message"].lower()
+
+
+def test_gdrive_sync_folder_missing_folder_id(mocker):
+    service = GoogleDriveSyncService()
+    service.service = MagicMock()
+    res = service.sync_folder("", "/tmp/test_dir")
+    assert res["status"] == "error"
+    assert "folder_id" in res["message"].lower()
+
+
+def test_gdrive_sync_recursive_mock(mocker, tmp_path):
+    service = GoogleDriveSyncService()
+    mock_files = MagicMock()
+
+    # Mock list files response
+    mock_files.list().execute.return_value = {
+        "files": [
+            {
+                "id": "file_1",
+                "name": "test_doc.pdf",
+                "mimeType": "application/pdf",
+            }
+        ]
+    }
+
+    service.service = MagicMock()
+    service.service.files.return_value = mock_files
+
+    # Mock download file
+    mocker.patch.object(service, "_download_file", return_value="downloaded")
+
+    res = service.sync_folder("fake_folder_123", str(tmp_path))
+    assert res["status"] == "success"
+    assert res["downloaded"] == 1

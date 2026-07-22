@@ -1,0 +1,261 @@
+"""
+Google Drive Sync Service
+=========================
+Đồng bộ đệ quy tài liệu từ Google Drive về thư mục local inbox
+thông qua Google Service Account.
+"""
+
+from __future__ import annotations
+
+import io
+import json
+import logging
+from pathlib import Path
+from typing import Any
+
+from google.oauth2 import service_account
+from googleapiclient.discovery import build
+from googleapiclient.http import MediaIoBaseDownload
+
+from app.core.config import settings
+
+logger = logging.getLogger(__name__)
+
+SCOPES = ["https://www.googleapis.com/auth/drive.readonly"]
+
+SUPPORTED_EXTENSIONS = {
+    ".pdf",
+    ".docx",
+    ".txt",
+    ".csv",
+    ".md",
+    ".png",
+    ".jpg",
+    ".jpeg",
+    ".tiff",
+    ".bmp",
+}
+
+# Google Workspace Native MIME types export mapping
+GOOGLE_MIME_EXPORTS = {
+    "application/vnd.google-apps.document": (
+        "application/pdf",
+        ".pdf",
+    ),
+    "application/vnd.google-apps.spreadsheet": (
+        "text/csv",
+        ".csv",
+    ),
+}
+
+
+class GoogleDriveSyncService:
+    def __init__(self) -> None:
+        self.creds = self._load_credentials()
+        self.service = (
+            build("drive", "v3", credentials=self.creds) if self.creds else None
+        )
+
+    def _load_credentials(self) -> service_account.Credentials | None:
+        """
+        Nạp credentials theo thứ tự ưu tiên:
+        1. File JSON theo settings.gdrive_credentials_path
+        2. Chuỗi JSON từ settings.gdrive_service_account_json (env var)
+        """
+        key_path = Path(settings.gdrive_credentials_path)
+        if not key_path.is_absolute():
+            # Nếu là đường dẫn tương đối, lấy từ root project
+            project_root = Path(__file__).parent.parent.parent.parent
+            key_path = project_root / settings.gdrive_credentials_path
+
+        if key_path.exists():
+            logger.info("Nạp Google Drive credentials từ file: %s", key_path)
+            try:
+                return service_account.Credentials.from_service_account_file(
+                    str(key_path), scopes=SCOPES
+                )
+            except Exception as exc:
+                logger.error(
+                    "Không thể đọc credentials từ file '%s': %s", key_path, exc
+                )
+                return None
+
+        if settings.gdrive_service_account_json:
+            logger.info("Nạp Google Drive credentials từ biến môi trường JSON")
+            try:
+                info = json.loads(settings.gdrive_service_account_json)
+                return service_account.Credentials.from_service_account_info(
+                    info, scopes=SCOPES
+                )
+            except json.JSONDecodeError as exc:
+                logger.error("GDRIVE_SERVICE_ACCOUNT_JSON không hợp lệ: %s", exc)
+                return None
+
+        logger.warning(
+            "Không tìm thấy Google Drive credentials (file '%s' hoặc biến env).",
+            settings.gdrive_credentials_path,
+        )
+        return None
+
+    def sync_folder(
+        self, folder_id: str | None = None, target_dir: str | None = None
+    ) -> dict[str, Any]:
+        """
+        Đồng bộ toàn bộ file từ Google Drive folder về target_dir.
+        """
+        if not self.service:
+            logger.error("Google Drive Service chưa được khởi tạo (thiếu credentials).")
+            return {
+                "status": "error",
+                "message": "Missing credentials",
+                "files_downloaded": 0,
+            }
+
+        target_folder_id = folder_id or settings.gdrive_folder_id
+        if not target_folder_id:
+            logger.error("GDRIVE_FOLDER_ID chưa được cấu hình.")
+            return {
+                "status": "error",
+                "message": "Missing folder_id",
+                "files_downloaded": 0,
+            }
+
+        destination_path = Path(target_dir or settings.ingest_folder)
+        if str(destination_path).startswith("/app") and not Path("/app").exists():
+            project_root = Path(__file__).parent.parent.parent.parent
+            destination_path = project_root / "data" / "inbox"
+
+        destination_path.mkdir(parents=True, exist_ok=True)
+
+        downloaded_count = 0
+        skipped_count = 0
+        failed_count = 0
+
+        logger.info("Bắt đầu đồng bộ Google Drive Folder ID: %s", target_folder_id)
+
+        try:
+            downloaded_count, skipped_count, failed_count = self._sync_recursive(
+                parent_id=target_folder_id,
+                current_local_dir=destination_path,
+            )
+            return {
+                "status": "success",
+                "folder_id": target_folder_id,
+                "downloaded": downloaded_count,
+                "skipped": skipped_count,
+                "failed": failed_count,
+            }
+        except Exception as exc:
+            logger.error("Lỗi trong quá trình đồng bộ Google Drive: %s", exc)
+            return {
+                "status": "error",
+                "message": str(exc),
+                "downloaded": downloaded_count,
+                "skipped": skipped_count,
+                "failed": failed_count,
+            }
+
+    def _sync_recursive(
+        self, parent_id: str, current_local_dir: Path
+    ) -> tuple[int, int, int]:
+        """Duyệt đệ quy và tải toàn bộ file/subfolder."""
+        downloaded = 0
+        skipped = 0
+        failed = 0
+
+        query = f"'{parent_id}' in parents and trashed = false"
+        page_token = None
+
+        while True:
+            response = (
+                self.service.files()
+                .list(
+                    q=query,
+                    spaces="drive",
+                    fields=(
+                        "nextPageToken, files(id, name, mimeType, md5Checksum, size)"
+                    ),
+                    pageToken=page_token,
+                )
+                .execute()
+            )
+
+            items = response.get("files", [])
+            for item in items:
+                file_id = item["id"]
+                name = item["name"]
+                mime_type = item["mimeType"]
+
+                # Nếu là folder -> Duyệt đệ quy
+                if mime_type == "application/vnd.google-apps.folder":
+                    sub_dir = current_local_dir / name
+                    sub_dir.mkdir(parents=True, exist_ok=True)
+                    d, s, f = self._sync_recursive(file_id, sub_dir)
+                    downloaded += d
+                    skipped += s
+                    failed += f
+                    continue
+
+                # Nếu là file -> Tải về nếu hợp lệ
+                try:
+                    res = self._download_file(item, current_local_dir)
+                    if res == "downloaded":
+                        downloaded += 1
+                    elif res == "skipped":
+                        skipped += 1
+                except Exception as exc:
+                    logger.error("Tải file '%s' (%s) thất bại: %s", name, file_id, exc)
+                    failed += 1
+
+            page_token = response.get("nextPageToken", None)
+            if not page_token:
+                break
+
+        return downloaded, skipped, failed
+
+    def _download_file(self, item: dict, local_dir: Path) -> str:
+        """Tải 1 file cụ thể về ổ cứng."""
+        file_id = item["id"]
+        name = item["name"]
+        mime_type = item["mimeType"]
+
+        local_file_path = local_dir / name
+
+        # Xử lý Google Workspace docs/sheets (export sang pdf/csv)
+        export_mime = None
+        if mime_type in GOOGLE_MIME_EXPORTS:
+            export_mime, ext = GOOGLE_MIME_EXPORTS[mime_type]
+            if not name.endswith(ext):
+                name += ext
+            local_file_path = local_dir / name
+
+        ext = local_file_path.suffix.lower()
+        if ext not in SUPPORTED_EXTENSIONS:
+            logger.debug("Bỏ qua file '%s' không đúng định dạng hỗ trợ (%s)", name, ext)
+            return "skipped"
+
+        # Tải file từ Drive
+        if export_mime:
+            request = self.service.files().export_media(
+                fileId=file_id, mimeType=export_mime
+            )
+        else:
+            request = self.service.files().get_media(fileId=file_id)
+
+        fh = io.BytesIO()
+        downloader = MediaIoBaseDownload(fh, request)
+        done = False
+        while not done:
+            _, done = downloader.next_chunk()
+
+        content = fh.getvalue()
+
+        # Kiểm tra nếu file local đã có sẵn và nội dung y hệt -> Skip
+        if local_file_path.exists():
+            if local_file_path.read_bytes() == content:
+                logger.debug("File '%s' đã tồn tại và không thay đổi → Skip", name)
+                return "skipped"
+
+        local_file_path.write_bytes(content)
+        logger.info("Đã đồng bộ file từ Google Drive: %s", local_file_path)
+        return "downloaded"

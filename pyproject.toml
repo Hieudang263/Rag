@@ -32,6 +32,8 @@ pdf2image = "1.17.0"
 fastembed = ">=0.6.0,<0.8.0"
 cohere = "5.13.11"
 aiokafka = "^0.11.0"
+google-api-python-client = "^2.198.0"
+google-auth = "^2.56.2"
 
 [tool.poetry.group.dev.dependencies]
 pytest = "^8.0.0"

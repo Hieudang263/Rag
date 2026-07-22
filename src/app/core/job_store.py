@@ -4,6 +4,8 @@ from datetime import datetime
 
 import redis
 
+from app.core.config import settings
+
 LUA_STATE_TRANSITION = """
 local job_key = KEYS[1]
 local current_status = redis.call('HGET', job_key, 'status')
@@ -52,7 +54,9 @@ end
 
 
 def get_redis_client():
-    redis_url = os.environ.get("CELERY_BROKER_URL", "redis://redis:6379/0")
+    redis_url = os.environ.get(
+        "CELERY_BROKER_URL", os.environ.get("REDIS_URL", settings.redis_url)
+    )
     return redis.from_url(redis_url)
 
 

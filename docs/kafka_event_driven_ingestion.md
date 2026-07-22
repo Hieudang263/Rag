@@ -17,6 +17,7 @@ flowchart TD
         A1["REST API Ingress\n(FastAPI POST /ingest/run /event)"]
         A2["Database CDC\n(Debezium / Postgres WAL)"]
         A3["Cloud Storage Event\n(S3 / MinIO Webhook)"]
+        A4["Google Drive Sync Connector\n(Service Account / Celery Beat)"]
     end
 
     subgraph Control_Metadata_Stream["1. Control / Metadata Stream (Luồng sự kiện nhẹ)"]
@@ -41,6 +42,7 @@ flowchart TD
     A1 -- "Publish Event (Metadata JSON)" --> B1
     A2 -- "Publish CDC Event" --> B1
     A3 -- "Publish S3 Object Created Event" --> B1
+    A4 -- "Publish GDrive Sync Event" --> B1
 
     B1 -- "Poll Message" --> B2
     B2 -- "Validate & Set Lock/Status" --> B3

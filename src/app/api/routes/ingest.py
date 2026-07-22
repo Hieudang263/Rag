@@ -189,3 +189,42 @@ def ingest_preview(
                 "Gọi /ingest/preview không kèm source để xem danh sách file hợp lệ."
             ),
         ) from None
+
+
+@router.post(
+    "/gdrive",
+    status_code=status.HTTP_202_ACCEPTED,
+    summary="Đồng bộ file từ Google Drive và kích hoạt Ingestion",
+    description=(
+        "Kích hoạt Celery Task tải file từ Google Drive folder "
+        "về inbox và nạp vào Vector DB."
+    ),
+)
+def ingest_gdrive(
+    folder_id: str | None = Query(
+        default=None,
+        description=(
+            "ID thư mục Google Drive "
+            "(nếu để trống sẽ dùng GDRIVE_FOLDER_ID trong env)."
+        ),
+    ),
+) -> dict:
+    from app.tasks.gdrive_task import sync_gdrive_task
+
+    target_folder_id = folder_id or settings.gdrive_folder_id
+    if not target_folder_id:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=(
+                "Thiếu ID thư mục Google Drive. Vui lòng truyền tham số folder_id "
+                "hoặc cấu hình GDRIVE_FOLDER_ID trong file .env."
+            ),
+        )
+
+    task = sync_gdrive_task.apply_async(kwargs={"folder_id": target_folder_id})
+    return {
+        "task_id": task.id,
+        "status": "queued",
+        "folder_id": target_folder_id,
+        "message": "Đã tạo task đồng bộ Google Drive ngầm.",
+    }

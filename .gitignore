@@ -26,6 +26,9 @@ Thumbs.db
 .env
 .env.*
 !.env.example
+capable-pixel-*.json
+credentials.json
+*.json:Zone.Identifier
 
 # Task input artifacts
 Document-Ingestion-Pipeline-with-Monitoring-v0.1.pdf

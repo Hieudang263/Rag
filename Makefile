@@ -182,6 +182,10 @@ fmt:
 	@python3 -m ruff format src tests
 	@python3 -m ruff check --fix src tests
 
+## sync-gdrive: Đồng bộ file từ Google Drive về inbox và kích hoạt ingestion
+sync-gdrive:
+	@poetry run python scripts/sync_gdrive.py
+
 ## clean: Dừng & xoá container KÈM volume (MẤT dữ liệu Qdrant/Redis)
 clean:
 	@printf "$(RED)⚠ Sẽ xoá toàn bộ dữ liệu (Qdrant, Redis, model Ollama).$(NC)\n"
