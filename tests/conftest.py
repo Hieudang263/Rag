@@ -117,6 +117,14 @@ def corrupt_pdf(tmp_path: Path) -> Path:
 
 
 @pytest.fixture(autouse=True)
+def disable_reranker(mocker):
+    """Vô hiệu hoá reranker trong mọi bài test (trừ khi test trực tiếp reranker) để tránh tải model FastEmbed."""
+    from app.services.reranker import NullReranker
+
+    mocker.patch("app.services.reranker.get_reranker", return_value=NullReranker())
+
+
+@pytest.fixture(autouse=True)
 def mock_qdrant_count_points(mocker):
     """
     Mock global để chặn các truy vấn đến Qdrant khi kiểm tra index rỗng.

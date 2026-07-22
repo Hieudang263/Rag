@@ -71,8 +71,8 @@ Bạn có thể chuyển đổi chế độ Reranker linh hoạt trong file `.en
 # 1. Tắt toàn bộ hệ thống
 make down   # Hoặc docker compose down
 
-# 2. Xóa sạch các volume dữ liệu cũ (giữ lại fptwsl_ollama_models để tránh tải lại AI model)
-docker volume rm fptwsl_qdrant_storage fptwsl_redis_data fptwsl_flower_data
+# 2. Xóa sạch các volume dữ liệu cũ (giữ lại hoibantron-document-ingestion-pipeline-with-monitoring_ollama_models để tránh tải lại AI model)
+docker volume rm hoibantron-document-ingestion-pipeline-with-monitoring_qdrant_storage hoibantron-document-ingestion-pipeline-with-monitoring_redis_data hoibantron-document-ingestion-pipeline-with-monitoring_flower_data
 
 # 3. Tạo file .env nếu chưa có
 cp .env.example .env
@@ -121,6 +121,7 @@ Chi tiết theo từng module (Chạy độc lập để debug nhanh):
 - **Parsing & OCR:** `poetry run pytest tests/test_parser_service.py tests/test_reader_service.py tests/test_ocr_service.py -v`
 - **RAG & Guardrail:** `poetry run pytest tests/test_rag_service.py tests/test_rag_guardrail.py -v`
 - **RAG Streaming:** `poetry run pytest tests/test_rag_stream.py -v`
+- **Kafka Event Streaming:** `poetry run pytest tests/test_kafka.py -v`
 - **Batch Embedding & Ingest:** `poetry run pytest tests/test_embedding_service.py tests/test_ingest_pipeline.py -v`
 
 ---
@@ -165,6 +166,20 @@ curl -X POST http://localhost:8000/ingest/run
 curl -s http://localhost:8000/jobs/<job_id> | python3 -m json.tool
 ```
 *(Tùy chọn) Chạy script E2E tự động: `bash scripts/test_e2e_async.sh`*
+
+### Bước 3b: Đồng bộ & Nạp tự động từ Google Drive (Google Drive Sync Connector)
+**Tính năng:** Tải đệ quy toàn bộ tài liệu từ Google Drive (`GDRIVE_FOLDER_ID`) về `data/inbox/` qua Service Account và tự động bắn Kafka Event kích hoạt Ingestion Pipeline.
+
+```bash
+# 1. Kích hoạt đồng bộ bằng 1 câu lệnh Makefile duy nhất (khuyên dùng)
+make sync-gdrive
+
+# 2. Hoặc kích hoạt qua REST API:
+curl -X POST http://localhost:8000/ingest/gdrive
+
+# 3. Hoặc chạy script CLI Python:
+poetry run python scripts/sync_gdrive.py
+```
 
 ### Bước 4: Tìm kiếm ngữ nghĩa (Vector Search — Sprint 2, task 2.7)
 **Tính năng:** Dense retrieval — nhập câu hỏi, embed qua Ollama, tìm các chunk gần nghĩa nhất trong Qdrant.
@@ -292,6 +307,18 @@ Dưới đây là danh sách các tính năng **đã được implement thành c
 ### Tự Động Hóa Kiểm Thử (Testing)
 - **CLI Q&A Testing:** Viết script `test_rag.sh` mô phỏng kịch bản Q&A end-to-end (ingest → ask → verify citation) qua dòng lệnh.
 - **Python E2E Test:** Lập trình kịch bản E2E Test tự động bằng Python (`test_chat_e2e.py`).
+
+### Event-Driven Ingestion (Kafka Streaming)
+- **Kafka Broker (KRaft Mode):** Tích hợp Apache Kafka chạy chế độ KRaft không phụ thuộc Zookeeper.
+- **Async Consumer Service (`aiokafka`):** Tiêu thụ tin nhắn event theo cơ chế **At-Least-Once Commit Semantics** (chỉ commit offset SAU KHI Celery enqueue job thành công).
+- **Dead Letter Queue (DLQ):** Tự động chuyển các tin nhắn bị lỗi/hỏng JSON sang topic `document-ingestion-dlq`.
+- **FastAPI Producer Ingress:** Endpoint `POST /ingest/run` đóng vai trò Producer đẩy event vào Kafka, và endpoint `POST /ingest/event` hỗ trợ nhận webhook từ S3/CDC.
+
+### Google Drive Sync Connector (Tích hợp Service Account)
+- **Xác thực linh hoạt (Dual Auth):** Ưu tiên nạp key từ file `.json` local (chặn commit qua `.gitignore`); tự động fallback sang chuỗi JSON/Base64 trong biến môi trường `GDRIVE_SERVICE_ACCOUNT_JSON` (phù hợp chia sẻ cho team/CI-CD).
+- **Đồng bộ đệ quy & Chống nạp trùng:** Quét đệ quy toàn bộ file/subfolder từ Google Drive (`GDRIVE_FOLDER_ID`), tải về `data/inbox/` và tự động kích hoạt nạp Ingestion vào Qdrant DB.
+- **Trigger đa dạng:** Hỗ trợ lệnh một-chạm `make sync-gdrive`, API `POST /ingest/gdrive`, và lịch chạy ngầm định kỳ qua Celery Beat.
+- **Graceful Fallback:** Nếu thiếu credentials hoặc `GDRIVE_ENABLED=false`, hệ thống tự động bỏ qua an toàn mà không làm crash ứng dụng.
 
 ---
 

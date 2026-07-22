@@ -56,7 +56,7 @@ check:
 	@docker info >/dev/null 2>&1 || { printf "$(RED)✗ Docker daemon chưa chạy. Hãy bật Docker Desktop.$(NC)\n"; exit 1; }
 	@printf "$(GREEN)✔ Docker sẵn sàng.$(NC)\n"
 
-## wait-health: Chờ Qdrant + Ollama + API healthy
+## wait-health: Chờ Qdrant + Ollama + Redis + Kafka + API healthy
 wait-health:
 	@printf "$(CYAN)[2/5] Chờ dịch vụ healthy (tối đa $(HEALTH_TIMEOUT)s)...$(NC)\n"
 	@deadline=$$(( $$(date +%s) + $(HEALTH_TIMEOUT) )); \
@@ -66,6 +66,9 @@ wait-health:
 	until docker exec $(OLLAMA_CONTAINER) ollama list >/dev/null 2>&1; do \
 		[ $$(date +%s) -ge $$deadline ] && { printf "$(RED)✗ Ollama không lên.$(NC)\n"; exit 1; }; sleep 3; done; \
 	printf "  $(GREEN)• Ollama OK$(NC)\n"; \
+	until docker exec fpt-kafka bash -c "cat < /dev/null > /dev/tcp/127.0.0.1/9092" >/dev/null 2>&1; do \
+		[ $$(date +%s) -ge $$deadline ] && { printf "$(RED)✗ Kafka không lên.$(NC)\n"; exit 1; }; sleep 3; done; \
+	printf "  $(GREEN)• Kafka KRaft OK$(NC)\n"; \
 	until curl -sf -m 2 $(API_URL)/health >/dev/null 2>&1; do \
 		[ $$(date +%s) -ge $$deadline ] && { printf "$(RED)✗ API không lên.$(NC)\n"; exit 1; }; sleep 3; done; \
 	printf "  $(GREEN)• API OK$(NC)\n"
@@ -144,6 +147,14 @@ logs-api:
 logs-worker:
 	@$(COMPOSE) logs -f --tail=100 worker
 
+## logs-kafka: Xem log Kafka broker
+logs-kafka:
+	@$(COMPOSE) logs -f --tail=100 kafka
+
+## logs-kafka-consumer: Xem log Kafka consumer service
+logs-kafka-consumer:
+	@$(COMPOSE) logs -f --tail=100 kafka-consumer
+
 ## logs-beat: Xem log Celery beat (lịch chấm điểm RAG Triad)
 logs-beat:
 	@$(COMPOSE) logs -f --tail=100 beat
@@ -170,6 +181,10 @@ lint:
 fmt:
 	@python3 -m ruff format src tests
 	@python3 -m ruff check --fix src tests
+
+## sync-gdrive: Đồng bộ file từ Google Drive về inbox và kích hoạt ingestion
+sync-gdrive:
+	@poetry run python scripts/sync_gdrive.py
 
 ## clean: Dừng & xoá container KÈM volume (MẤT dữ liệu Qdrant/Redis)
 clean:

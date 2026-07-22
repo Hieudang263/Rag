@@ -155,7 +155,7 @@ def parse_csv(path: str | Path) -> list[str]:
     path = Path(path)
     blocks: list[str] = []
     try:
-        with open(path, mode="r", encoding="utf-8-sig") as f:
+        with open(path, encoding="utf-8-sig") as f:
             reader = csv.reader(f)
             for row in reader:
                 # Bỏ qua dòng rỗng hoặc chỉ có khoảng trắng

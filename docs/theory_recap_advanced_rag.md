@@ -4,6 +4,46 @@ Tài liệu này tổng hợp lý thuyết nền tảng và cách áp dụng th�
 
 ---
 
+## 0. So Sánh Tổng Quan: Basic RAG vs. Advanced RAG
+
+Sơ đồ dưới đây minh họa sự khác biệt kiến trúc giữa mô hình RAG cơ bản (Basic RAG) và mô hình RAG Nâng cao (Advanced RAG) đang được triển khai trong dự án này:
+
+```mermaid
+flowchart TD
+    subgraph Basic["Basic RAG Pipeline (Truyền thống)"]
+        direction LR
+        BQ("Câu hỏi") --> BRet["Dense Retrieval\n(Vector Search)"]
+        BRet --> BTopK["Top-K Chunks"]
+        BTopK --> BLLM["LLM Generation"]
+        BLLM --> BAns("Câu trả lời")
+    end
+
+    subgraph Advanced["Advanced RAG Pipeline (Dự án hiện tại)"]
+        direction TB
+
+        subgraph Phase1["Phase 1: Retrieval (Tìm kiếm & Truy xuất)"]
+            direction LR
+            AQ("Câu hỏi") --> AMem["Conversational Memory"]
+            AMem --> AHyb{"Hybrid Search\n(Dense + BM25)"}
+            AHyb --> ARRF["RRF Fusion\n(Trộn hạng)"]
+        end
+
+        subgraph Phase2["Phase 2: Rerank & Generation (Tinh lọc & Sinh)"]
+            direction LR
+            ARerank["Cross-Encoder\nReranker"] --> ATopK["Top-K Chunks\n(Chính xác)"]
+            ATopK --> AGuard{"Confidence\nGuardrail"}
+            AGuard -- "Pass" --> ALLM["LLM Generation\n(Streaming SSE)"]
+            AGuard -. "Fail" .-> AFail["Báo 'Không tìm thấy'"]
+            ALLM --> AAns("Câu trả lời\n(Citations)")
+        end
+
+        %% Nối 2 phase lại với nhau (tạo đường gấp khúc)
+        ARRF ==> ARerank
+    end
+```
+
+---
+
 ## 1. Lý Thuyết Hybrid Search: Dense Vector vs. Sparse Vector (BM25)
 
 ### 1.1 Nguyên lý
@@ -23,7 +63,7 @@ Trong hệ thống Retrieval-Augmented Generation (RAG) chuẩn Production, vi�
   - Kết hợp sức mạnh của cả 2 phương pháp: Vừa không bỏ sót từ khóa chính xác (BM25), vừa bắt trọn ngữ nghĩa thông minh (Dense Vector).
 
 ### 1.2 Áp dụng vào Dự án
-- **File mã nguồn:** [sparse_encoder.py](file:///home/hieudang2603/bach%20khoa/FPT%20wsl/src/app/services/sparse_encoder.py), [qdrant_client.py](file:///home/hieudang2603/bach%20khoa/FPT%20wsl/src/app/clients/qdrant_client.py), [retriever.py](file:///home/hieudang2603/bach%20khoa/FPT%20wsl/src/app/services/retriever.py).
+- **File mã nguồn:** [sparse_encoder.py] [qdrant_client.py] [retriever.py]
 - Sử dụng `FastEmbed` (`Qdrant/bm25`) để tạo Sparse Vector cho từng chunk và lưu song song 2 vector trong Qdrant collection:
   - Vector Dense: `nomic-embed-text` (`768` dimensions).
   - Vector Sparse: `text-sparse` (BM25 indices & values).
@@ -45,7 +85,7 @@ Trong đó:
 - $k$: Hằng số làm dịu (Smoothing Constant), thường chọn $k = 60$. Hằng số này giúp giảm khoảng cách quá lớn giữa thứ hạng đầu và thứ hạng sau.
 
 ### 2.2 Áp dụng vào Dự án & Bảo vệ Guardrail
-- **File mã nguồn:** [rank_fusion.py](file:///home/hieudang2603/bach%20khoa/FPT%20wsl/src/app/services/rank_fusion.py), [rag_service.py](file:///home/hieudang2603/bach%20khoa/FPT%20wsl/src/app/services/rag_service.py).
+- **File mã nguồn:** [rank_fusion.py] [rag_service.py]
 - **Điểm sáng bảo vệ Guardrail:** Điểm RRF phản ánh thứ hạng tổng hợp nhưng làm mất đi giá trị Cosine Similarity tuyệt đối. Do đó, hệ thống giữ lại điểm Cosine từ nhánh Dense Search và dùng `max(cosine_score)` để kiểm tra với `RAG_MIN_SCORE` trước khi cho phép LLM sinh câu trả lời, đảm bảo tính năng chống **Hallucination** hoạt động chính xác 100%.
 
 ---
@@ -92,7 +132,7 @@ Hệ thống thiết kế theo mẫu **Strategy Pattern** linh hoạt, cho phép
 Khác với WebSockets (truyền thông 2 chiều), **SSE (Server-Sent Events)** là giao thức đơn hướng nhẹ trên nền HTTP tiêu chuẩn (`text/event-stream`). Máy chủ đẩy từng token chữ về cho trình duyệt/client ngay khi LLM vừa sinh xong.
 
 ### 4.2 Áp dụng vào Dự án
-- **File mã nguồn:** [ollama_client.py](file:///home/hieudang2603/bach%20khoa/FPT%20wsl/src/app/core/ollama_client.py), [rag_service.py](file:///home/hieudang2603/bach%20khoa/FPT%20wsl/src/app/services/rag_service.py), [chat.py](file:///home/hieudang2603/bach%20khoa/FPT%20wsl/src/app/api/routes/chat.py).
+- **File mã nguồn:** [ollama_client.py] [rag_service.py] [chat.py]
 - API `POST /rag/stream` trả về `StreamingResponse`. `OllamaClient.stream_generate` bắt luồng NDJSON từ Ollama và yield chuẩn SSE `data: {"content": "...", "is_final": false}\n\n`.
 - Khi kết thúc luồng, tự động tính tổng Token Usage, Latency và lưu lượt chat vào Redis Memory (`MemoryService`).
 
@@ -111,5 +151,5 @@ Khác với WebSockets (truyền thông 2 chiều), **SSE (Server-Sent Events)**
 - Tự động chạy nạp liệu ban đầu (Ingest).
 
 ### 5.2 Áp dụng vào Dự án
-- **File mã nguồn:** [Makefile](file:///home/hieudang2603/bach%20khoa/FPT%20wsl/Makefile), [run_project.sh](file:///home/hieudang2603/bach%20khoa/FPT%20wsl/run_project.sh).
+- **File mã nguồn:** [Makefile] [run_project.sh]
 - Người dùng chỉ cần gõ `make up` hoặc `./run_project.sh` là toàn bộ hệ thống sẵn sàng sử dụng.

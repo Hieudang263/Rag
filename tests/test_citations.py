@@ -50,10 +50,14 @@ def _mock_llm(mocker):
 
 
 def _mock_retrieval(mocker, chunks):
-    """Mock khâu retrieve — trả về đúng danh sách chunk truyền vào."""
+    """Mock khâu retrieve — trả về đúng danh sách chunk truyền vào và mock reranker."""
     mocker.patch(
         "app.services.rag_service.MultiQueryService.retrieve_and_merge",
         return_value=(chunks, ["query_1"], {}),
+    )
+    mocker.patch(
+        "app.services.rag_service.apply_rerank",
+        side_effect=lambda q, c, k: c[:k],
     )
 
 

@@ -1,6 +1,10 @@
 import os
 from dataclasses import dataclass
 
+from dotenv import load_dotenv
+
+load_dotenv()
+
 
 @dataclass(frozen=True)
 class Settings:
@@ -58,6 +62,17 @@ class Settings:
     # --- Ingestion ---
     ingest_folder: str = os.getenv("INGEST_FOLDER", "/app/data/inbox")
 
+    # --- Google Drive Sync ---
+    gdrive_enabled: bool = os.getenv("GDRIVE_ENABLED", "false").lower() == "true"
+    gdrive_folder_id: str = os.getenv("GDRIVE_FOLDER_ID", "")
+    gdrive_credentials_path: str = os.getenv(
+        "GDRIVE_CREDENTIALS_PATH", "capable-pixel-502006-s9-9c063f70552b.json"
+    )
+    gdrive_service_account_json: str = os.getenv("GDRIVE_SERVICE_ACCOUNT_JSON", "")
+    gdrive_sync_interval_minutes: int = int(
+        os.getenv("GDRIVE_SYNC_INTERVAL_MINUTES", "30")
+    )
+
     # --- OCR ---
     ocr_enabled: bool = os.getenv("OCR_ENABLED", "true").lower() == "true"
     ocr_languages: str = os.getenv("OCR_LANGUAGES", "vie+eng")
@@ -70,6 +85,14 @@ class Settings:
     # --- API Server ---
     api_host: str = os.getenv("API_HOST", "0.0.0.0")
     api_port: int = int(os.getenv("API_PORT", "8000"))
+
+    # --- Kafka (Event-Driven Ingestion) ---
+    kafka_bootstrap_servers: str = os.getenv("KAFKA_BOOTSTRAP_SERVERS", "kafka:9092")
+    kafka_topic_ingestion: str = os.getenv(
+        "KAFKA_TOPIC_INGESTION", "document-ingestion-events"
+    )
+    kafka_topic_dlq: str = os.getenv("KAFKA_TOPIC_DLQ", "document-ingestion-dlq")
+    kafka_consumer_group: str = os.getenv("KAFKA_CONSUMER_GROUP", "ingestion-group")
 
     # --- Conversational RAG ---
     # rag_min_score đã khai báo ở mục Retrieval (default 0.65) — không lặp lại.
