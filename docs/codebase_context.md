@@ -163,7 +163,7 @@ In a highly concurrent Celery worker environment, debugging specific jobs is dif
 - `run_project.sh` provides a single-command wrapper executing `make up` for users unfamiliar with `make`.
 - Automatically checks environment (WSL2, Docker daemon, memory), launches the stack (`docker compose up -d`), waits for `/ready`, verifies and pulls required Ollama models (`llama3.2` & `nomic-embed-text`), and triggers initial document ingestion.
 ### R. Event-Driven Ingestion Pipeline with Apache Kafka
-**Files:** `src/app/clients/kafka_client.py`, `src/app/services/kafka_consumer.py`, `docker-compose.yml`, `docs/kafka_event_driven_ingestion.md`
+**Files:** `src/app/clients/kafka_client.py`, `src/app/services/kafka_consumer.py`, `docker-compose.yml`, `docs/ingestion_pipeline.md`
 - Implements an asynchronous Event-Driven Architecture (EDA) decoupling metadata event streams from heavy file ingestion workloads.
 - **Kafka Service:** Integrated via Docker Compose in KRaft mode listening on `document-ingestion-events` topic.
 - **Consumer Service:** `kafka_consumer.py` uses `aiokafka` to process metadata events asynchronously with At-Least-Once commit guarantees and Dead Letter Queue (`document-ingestion-dlq`) for unparseable payloads.

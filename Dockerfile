@@ -5,9 +5,9 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 
 WORKDIR /app
 
-# Binary hệ thống cho OCR: tesseract (+ gói ngôn ngữ vie/eng) và poppler (pdf2image).
+# Binary hệ thống cho OCR: tesseract (+ gói ngôn ngữ vie/eng), poppler (pdf2image) và rclone (Google Drive sync).
 RUN apt-get update && apt-get install -y --no-install-recommends \
-        tesseract-ocr tesseract-ocr-vie tesseract-ocr-eng poppler-utils \
+        tesseract-ocr tesseract-ocr-vie tesseract-ocr-eng poppler-utils rclone \
     && rm -rf /var/lib/apt/lists/*
 
 RUN pip install --no-cache-dir poetry

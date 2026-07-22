@@ -1,6 +1,6 @@
-# Kiến Trúc Kafka Event-Driven Ingestion Pipeline
+# Kiến Trúc Event-Driven Ingestion Pipeline
 
-Tài liệu này trình bày chi tiết về kiến trúc nạp dữ liệu bất đồng bộ hướng sự kiện (**Event-Driven Ingestion Pipeline**) sử dụng **Apache Kafka (KRaft mode)**, **Redis**, **Celery Workers** và **Qdrant Vector DB**.
+Tài liệu này trình bày chi tiết về kiến trúc nạp dữ liệu bất đồng bộ hướng sự kiện (**Event-Driven Ingestion Pipeline**) sử dụng **Apache Kafka (KRaft mode)**, **Rclone**, **Redis**, **Celery Workers** và **Qdrant Vector DB**.
 
 ---
 
@@ -9,7 +9,7 @@ Tài liệu này trình bày chi tiết về kiến trúc nạp dữ liệu bấ
 Hệ thống được thiết kế phân tách rõ ràng làm 2 luồng truyền tải độc lập nhằm tối ưu hóa băng thông mạng và hiệu năng xử lý:
 
 1. **Control/Metadata Stream (Luồng điều khiển nhẹ):** Truyền tải thông điệp sự kiện (Metadata JSON) qua Kafka.
-2. **Data Stream (Luồng dữ liệu tệp nặng):** Tệp tin được ghi trực tiếp vào Shared Storage / S3 Bucket và được Celery Worker chủ động tải về để xử lý nặng (OCR/Chunking/Embedding).
+2. **Data Stream (Luồng dữ liệu tệp nặng):** Tệp tin được ghi trực tiếp vào Shared Storage / S3 Bucket hoặc đồng bộ qua Rclone Connector và được Celery Worker chủ động tải về để xử lý nặng (OCR/Chunking/Embedding).
 
 ```mermaid
 flowchart TD
@@ -17,7 +17,7 @@ flowchart TD
         A1["REST API Ingress\n(FastAPI POST /ingest/run /event)"]
         A2["Database CDC\n(Debezium / Postgres WAL)"]
         A3["Cloud Storage Event\n(S3 / MinIO Webhook)"]
-        A4["Google Drive Sync Connector\n(Service Account / Celery Beat)"]
+        A4["Google Drive Rclone Sync Connector\n(Rclone CLI / Celery Beat)"]
     end
 
     subgraph Control_Metadata_Stream["1. Control / Metadata Stream (Luồng sự kiện nhẹ)"]
@@ -28,7 +28,7 @@ flowchart TD
     end
 
     subgraph Heavy_Data_Stream["2. Heavy Data Stream (Luồng tệp dung lượng lớn)"]
-        C1[("Shared Volume / S3 Storage\n(/app/data/inbox)")]
+        C1[("Shared Volume / Local Storage\n(/app/data/inbox/gdrive)")]
     end
 
     subgraph Worker_Execution_Tier["3. Celery Worker Execution Tier"]
@@ -51,7 +51,7 @@ flowchart TD
     D1 -- "Commit Offset (Sau khi Enqueue thành công)" --> B2
 
     %% Flow Heavy Data Stream
-    Multi_Sources -- "Upload / Save File" --> C1
+    Multi_Sources -- "Sync via Rclone / Save File" --> C1
     C1 -- "Read File Content" --> D2
     D1 -- "Fan-out Subtasks" --> D2
     D2 -- "Generate Vector" --> D3
@@ -109,45 +109,36 @@ Một `DocumentIngestionEvent` tiêu chuẩn phát qua Kafka Topic `document-ing
 
 ---
 
-## 4. Cơ Chế Đồng Bộ Google Drive (Namespace Isolation)
+## 4. Cơ Chế Đồng Bộ Google Drive bằng Rclone & Reconciliation Engine
 
-Tài liệu này mô tả chi tiết cơ chế đồng bộ dữ liệu từ Google Drive về hệ thống nội bộ (Ingestion Pipeline) được kích hoạt thông qua Kafka. Cơ chế này được thiết kế để giải quyết triệt để bài toán: **Đồng bộ tự động làm mất mát các dữ liệu được đẩy vào thủ công**.
+Tài liệu này mô tả chi tiết cơ chế đồng bộ dữ liệu từ Google Drive về hệ thống nội bộ (Ingestion Pipeline) bằng **Rclone**, kết hợp với **Namespace Isolation** và **Vector Reconciliation Engine**.
 
-### Vấn đề Cũ (Strict Mirror Sync)
-Ban đầu, hệ thống sử dụng thuật toán **Strict Mirror Sync** áp dụng lên toàn bộ thư mục `/data/inbox`.
-- Quá trình đồng bộ sẽ so sánh danh sách file trên Google Drive với toàn bộ file vật lý đang có trong `inbox`.
-- Bất cứ file nào nằm trong `/data/inbox` nhưng **không tồn tại** trên Google Drive đều bị coi là "rác" và bị xóa sạch khỏi ổ cứng cũng như xóa Vector lưu trong Qdrant.
-- **Hệ lụy:** Khi người dùng thả file thủ công (manual) vào `/data/inbox`, ở chu kỳ đồng bộ Google Drive tiếp theo, các file thủ công này sẽ bị xóa mất hoàn toàn.
+### 4.1 Kiến trúc Đồng bộ mới với Rclone
+Thay thế cho thư viện Python API cũ, hệ thống hiện tại sử dụng công cụ chuẩn doanh nghiệp **Rclone CLI**:
+- **Bảo mật & Cấu hình:** Mount file `./config/rclone.conf` từ host vào vị trí mặc định `/root/.config/rclone/rclone.conf:ro` trong container dưới dạng chỉ đọc (Read-Only).
+- **Xuất định dạng tự động:** Sử dụng cờ `--drive-export-formats pdf,csv,docx,xlsx` để Rclone tự động convert các file Google Docs/Sheets sang định dạng chuẩn trước khi tải về.
+- **Tối ưu hiệu năng:** Rclone chạy bằng Go đa luồng, tự động khôi phục truyền tải khi rớt mạng (Backoff Retry) và kiểm tra toàn vẹn dữ liệu qua checksum.
 
-### Giải Pháp Hiện Tại: Namespace Isolation (Phân Mảnh Thư Mục)
+### 4.2 Namespace Isolation (Phân Mảnh Thư Mục)
+Để tránh việc đồng bộ xóa nhầm các tài liệu được thả thủ công vào hệ thống, không gian lưu trữ đầu vào (`inbox`) được phân mảnh thành các namespace riêng biệt:
 
-Để khắc phục, chúng tôi áp dụng cơ chế **Namespace Isolation**:
-Chia nhỏ không gian lưu trữ đầu vào (`inbox`) thành các "ngăn" (namespace) riêng biệt theo từng nguồn (source).
-
-#### Cấu trúc Thư Mục Mới
 ```text
 data/inbox/
-├── gdrive/       <-- Nơi luồng Google Drive Sync hoạt động
+├── gdrive/       <-- Rclone chỉ thao tác duy nhất trong phạm vi thư mục này
 ├── manual/       <-- Dành cho người dùng đẩy file thủ công
-├── s3/           <-- Dành cho AWS S3 (Mở rộng sau này)
-└── (các file nạp trực tiếp)
+├── s3/           <-- Dành cho AWS S3 / Cloud Storage khác
+└── (file nạp trực tiếp)
 ```
 
-#### Cách Thuật Toán Đồng Bộ Hoạt Động
-1. Luồng Google Drive Sync được cấp phát một `destination_path` bị khóa cứng vào bên trong thư mục `gdrive/` (`/data/inbox/gdrive`).
-2. Quá trình tải file (Download) chỉ diễn ra bên trong `gdrive/`.
-3. Thuật toán Dọn Rác (`_reconcile_deletions`) được tái kích hoạt. Tuy nhiên, nó chỉ được phép quét và so sánh dữ liệu **bên trong ranh giới** thư mục `gdrive/`.
-4. Mọi dữ liệu do người dùng đưa vào `manual/` hoặc ném trực tiếp ngoài `inbox/` đều nằm ngoài tầm quét của luồng dọn rác và được **bảo vệ an toàn tuyệt đối**.
+### 4.3 Pre/Post-Sync Difference Tracking & Vector Purging
+Để phát hiện chính xác các file đã bị xóa trên Google Drive nhằm giải phóng Vector DB (Qdrant):
+1. **Pre-Sync Snaphot:** Trước khi gọi `rclone sync`, hệ thống ghi nhận tập hợp tất cả các file local đang tồn tại trong `data/inbox/gdrive/`.
+2. **Rclone Execution:** Thực thi `rclone sync gdrive: <destination_path> --drive-root-folder-id <folder_id>`.
+3. **Post-Sync Snapshot:** Ghi nhận lại tập hợp các file local sau khi đồng bộ xong.
+4. **Deletion Reconciliation:** Lấy hiệu của 2 tập hợp (`Pre-Sync - Post-Sync`). Các file vắng mặt ở Post-Sync chính là các file đã bị xóa trên Google Drive.
+5. **Purge Qdrant Vectors:** Hệ thống tự động duyệt qua tập hợp các file bị xóa và gọi `QdrantClient.delete_by_source(file_path)` để gỡ toàn bộ điểm vector tương ứng khỏi Qdrant DB.
 
-#### Cơ Chế Ingestion Pipeline (Nạp Tài Liệu) và Kafka
-Mặc dù dữ liệu bị phân mảnh thành nhiều thư mục con, tiến trình Ingestion Pipeline cốt lõi vẫn không hề bị ảnh hưởng và được tự động kích hoạt nhờ vào **Kafka**:
-1. Ngay sau khi quá trình đồng bộ tải file hoặc dọn rác hoàn tất, hệ thống sẽ đẩy một sự kiện (event) vào **Kafka Topic** (ví dụ: `document-ingestion-events`).
-2. Thông điệp này chứa đường dẫn tĩnh (target_dir) trỏ thẳng vào thư mục `/data/inbox/gdrive/`.
-3. Worker Consumer của Kafka (ở nền) sẽ bắt được sự kiện này, và tự động gọi luồng Ingestion.
-4. Trong `reader_service.py`, thuật toán nạp file sử dụng hàm quét đệ quy `rglob("*")` quét trên gốc `/data/inbox` (hoặc `/data/inbox/gdrive`).
-5. Do đó, hệ thống lập tức tự động lùng sục ra các file mới tải về và nạp toàn bộ vào Vector DB một cách đồng nhất, hoàn toàn tự động từ A-Z mà không cần tác động thủ công.
-
-#### Tổng Kết
-Với kiến trúc này, hệ thống hiện tại đảm bảo 2 yếu tố:
-1. Google Drive vẫn duy trì được tính năng Mirror Sync "sạch sẽ" (Xóa file trên mây thì file local tự động biến mất theo).
-2. Tích hợp tốt với các luồng nạp dữ liệu từ nguồn khác (Upload API, Manual File Drop) mà không bao giờ xảy ra xung đột hay xóa nhầm dữ liệu.
+### 4.4 Kích hoạt Ingestion Pipeline qua Kafka
+Sau khi Rclone hoàn tất quá trình tải mới/cập nhật:
+1. Hệ thống phát một `FolderIngestionRequested` event vào **Kafka Topic** `document-ingestion-events`.
+2. Kafka Consumer bắt event và phân phối công việc cho Celery Worker tiến hành Parse ➔ Chunk ➔ Embed ➔ Index vào Qdrant.
