@@ -64,8 +64,13 @@ class GoogleDriveSyncService:
         """
         key_path = Path(settings.gdrive_credentials_path)
         if not key_path.is_absolute():
-            # Nếu là đường dẫn tương đối, lấy từ root project
-            project_root = Path(__file__).parent.parent.parent.parent
+            # Nếu chạy trong Docker, thư mục gốc là /app
+            if Path("/app").exists():
+                project_root = Path("/app")
+            else:
+                # Nếu chạy local, lùi 4 cấp để ra root project
+                # (vượt qua src/app/services/)
+                project_root = Path(__file__).parent.parent.parent.parent
             key_path = project_root / settings.gdrive_credentials_path
 
         if key_path.exists():
@@ -120,10 +125,10 @@ class GoogleDriveSyncService:
                 "files_downloaded": 0,
             }
 
-        destination_path = Path(target_dir or settings.ingest_folder)
+        destination_path = Path(target_dir or settings.ingest_folder) / "gdrive"
         if str(destination_path).startswith("/app") and not Path("/app").exists():
             project_root = Path(__file__).parent.parent.parent.parent
-            destination_path = project_root / "data" / "inbox"
+            destination_path = project_root / "data" / "inbox" / "gdrive"
 
         destination_path.mkdir(parents=True, exist_ok=True)
 
@@ -141,6 +146,8 @@ class GoogleDriveSyncService:
                 current_local_dir=destination_path,
                 active_drive_files=active_drive_files,
             )
+
+            # Kích hoạt lại tính năng xóa nhưng CHỈ XÓA bên trong data/inbox/gdrive
             deleted_count = self._reconcile_deletions(
                 destination_path, active_drive_files
             )
@@ -175,9 +182,9 @@ class GoogleDriveSyncService:
         # Nạp QdrantClient để xóa vector nếu khả dụng
         qdrant_client = None
         try:
-            from app.clients.qdrant_client import qdrant_client as _qc
+            from app.clients.qdrant_client import QdrantClient
 
-            qdrant_client = _qc
+            qdrant_client = QdrantClient()
         except Exception as exc:
             logger.warning("Không thể nạp QdrantClient để xóa vector: %s", exc)
 

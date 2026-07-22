@@ -71,8 +71,8 @@ Bạn có thể chuyển đổi chế độ Reranker linh hoạt trong file `.en
 # 1. Tắt toàn bộ hệ thống
 make down   # Hoặc docker compose down
 
-# 2. Xóa sạch các volume dữ liệu cũ (giữ lại fptwsl_ollama_models để tránh tải lại AI model)
-docker volume rm fptwsl_qdrant_storage fptwsl_redis_data fptwsl_flower_data
+# 2. Xóa sạch các volume dữ liệu cũ (giữ lại hoibantron-document-ingestion-pipeline-with-monitoring_ollama_models để tránh tải lại AI model)
+docker volume rm hoibantron-document-ingestion-pipeline-with-monitoring_qdrant_storage hoibantron-document-ingestion-pipeline-with-monitoring_redis_data hoibantron-document-ingestion-pipeline-with-monitoring_flower_data
 
 # 3. Tạo file .env nếu chưa có
 cp .env.example .env

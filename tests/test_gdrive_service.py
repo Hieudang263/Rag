@@ -26,6 +26,13 @@ def test_gdrive_sync_folder_missing_creds(mocker):
 
 
 def test_gdrive_sync_folder_missing_folder_id(mocker):
+    mocker.patch(
+        "app.services.gdrive_service.settings",
+        gdrive_folder_id="",
+        ingest_folder="/tmp",
+        gdrive_credentials_path="non_existent.json",
+        gdrive_service_account_json=None,
+    )
     service = GoogleDriveSyncService()
     service.service = MagicMock()
     res = service.sync_folder("", "/tmp/test_dir")
@@ -74,11 +81,14 @@ def test_gdrive_reconcile_deletions(mocker, tmp_path):
     service.service = MagicMock()
     service.service.files.return_value = mock_files
 
-    # Create a local file in tmp_path that was previously synced but deleted on Drive
-    deleted_local_file = tmp_path / "old_doc.pdf"
+    # Create a local file in tmp_path/gdrive that was previously synced but deleted on Drive
+    gdrive_dir = tmp_path / "gdrive"
+    gdrive_dir.mkdir(parents=True, exist_ok=True)
+    deleted_local_file = gdrive_dir / "old_doc.pdf"
     deleted_local_file.write_text("dummy content")
 
-    mock_qdrant = mocker.patch("app.clients.qdrant_client.qdrant_client")
+    mock_qdrant_cls = mocker.patch("app.clients.qdrant_client.QdrantClient")
+    mock_qdrant = mock_qdrant_cls.return_value
 
     res = service.sync_folder("fake_folder_123", str(tmp_path))
 

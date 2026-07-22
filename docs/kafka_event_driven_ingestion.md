@@ -109,26 +109,45 @@ Một `DocumentIngestionEvent` tiêu chuẩn phát qua Kafka Topic `document-ing
 
 ---
 
-## 4. Hướng Dẫn Vận Hành & Kiểm Thử
+## 4. Cơ Chế Đồng Bộ Google Drive (Namespace Isolation)
 
-### Khởi động hệ thống
-```bash
-make up
-# Hoặc docker compose up --build -d
+Tài liệu này mô tả chi tiết cơ chế đồng bộ dữ liệu từ Google Drive về hệ thống nội bộ (Ingestion Pipeline) được kích hoạt thông qua Kafka. Cơ chế này được thiết kế để giải quyết triệt để bài toán: **Đồng bộ tự động làm mất mát các dữ liệu được đẩy vào thủ công**.
+
+### Vấn đề Cũ (Strict Mirror Sync)
+Ban đầu, hệ thống sử dụng thuật toán **Strict Mirror Sync** áp dụng lên toàn bộ thư mục `/data/inbox`.
+- Quá trình đồng bộ sẽ so sánh danh sách file trên Google Drive với toàn bộ file vật lý đang có trong `inbox`.
+- Bất cứ file nào nằm trong `/data/inbox` nhưng **không tồn tại** trên Google Drive đều bị coi là "rác" và bị xóa sạch khỏi ổ cứng cũng như xóa Vector lưu trong Qdrant.
+- **Hệ lụy:** Khi người dùng thả file thủ công (manual) vào `/data/inbox`, ở chu kỳ đồng bộ Google Drive tiếp theo, các file thủ công này sẽ bị xóa mất hoàn toàn.
+
+### Giải Pháp Hiện Tại: Namespace Isolation (Phân Mảnh Thư Mục)
+
+Để khắc phục, chúng tôi áp dụng cơ chế **Namespace Isolation**:
+Chia nhỏ không gian lưu trữ đầu vào (`inbox`) thành các "ngăn" (namespace) riêng biệt theo từng nguồn (source).
+
+#### Cấu trúc Thư Mục Mới
+```text
+data/inbox/
+├── gdrive/       <-- Nơi luồng Google Drive Sync hoạt động
+├── manual/       <-- Dành cho người dùng đẩy file thủ công
+├── s3/           <-- Dành cho AWS S3 (Mở rộng sau này)
+└── (các file nạp trực tiếp)
 ```
 
-### Theo dõi log tiêu thụ của Kafka Consumer
-```bash
-make logs-kafka-consumer
-```
+#### Cách Thuật Toán Đồng Bộ Hoạt Động
+1. Luồng Google Drive Sync được cấp phát một `destination_path` bị khóa cứng vào bên trong thư mục `gdrive/` (`/data/inbox/gdrive`).
+2. Quá trình tải file (Download) chỉ diễn ra bên trong `gdrive/`.
+3. Thuật toán Dọn Rác (`_reconcile_deletions`) được tái kích hoạt. Tuy nhiên, nó chỉ được phép quét và so sánh dữ liệu **bên trong ranh giới** thư mục `gdrive/`.
+4. Mọi dữ liệu do người dùng đưa vào `manual/` hoặc ném trực tiếp ngoài `inbox/` đều nằm ngoài tầm quét của luồng dọn rác và được **bảo vệ an toàn tuyệt đối**.
 
-### Kiểm thử phát Event nạp tài liệu
-```bash
-curl -X POST http://localhost:8000/ingest/event \
-  -H "Content-Type: application/json" \
-  -d '{
-    "event_type": "DocumentUploadedEvent",
-    "source_type": "REST_API",
-    "folder_path": "/app/data/inbox"
-  }'
-```
+#### Cơ Chế Ingestion Pipeline (Nạp Tài Liệu) và Kafka
+Mặc dù dữ liệu bị phân mảnh thành nhiều thư mục con, tiến trình Ingestion Pipeline cốt lõi vẫn không hề bị ảnh hưởng và được tự động kích hoạt nhờ vào **Kafka**:
+1. Ngay sau khi quá trình đồng bộ tải file hoặc dọn rác hoàn tất, hệ thống sẽ đẩy một sự kiện (event) vào **Kafka Topic** (ví dụ: `document-ingestion-events`).
+2. Thông điệp này chứa đường dẫn tĩnh (target_dir) trỏ thẳng vào thư mục `/data/inbox/gdrive/`.
+3. Worker Consumer của Kafka (ở nền) sẽ bắt được sự kiện này, và tự động gọi luồng Ingestion.
+4. Trong `reader_service.py`, thuật toán nạp file sử dụng hàm quét đệ quy `rglob("*")` quét trên gốc `/data/inbox` (hoặc `/data/inbox/gdrive`).
+5. Do đó, hệ thống lập tức tự động lùng sục ra các file mới tải về và nạp toàn bộ vào Vector DB một cách đồng nhất, hoàn toàn tự động từ A-Z mà không cần tác động thủ công.
+
+#### Tổng Kết
+Với kiến trúc này, hệ thống hiện tại đảm bảo 2 yếu tố:
+1. Google Drive vẫn duy trì được tính năng Mirror Sync "sạch sẽ" (Xóa file trên mây thì file local tự động biến mất theo).
+2. Tích hợp tốt với các luồng nạp dữ liệu từ nguồn khác (Upload API, Manual File Drop) mà không bao giờ xảy ra xung đột hay xóa nhầm dữ liệu.

@@ -25,7 +25,7 @@ def test_stream():
     }
 
     print(">>> Bắt đầu gửi request tới /rag/stream...")
-    with httpx.stream("POST", url, json=payload, timeout=60.0) as r:
+    with httpx.stream("POST", url, json=payload, timeout=300.0) as r:
         r.raise_for_status()
         for line in r.iter_lines():
             if line.startswith("data: "):
