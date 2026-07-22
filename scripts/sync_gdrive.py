@@ -36,7 +36,8 @@ def main() -> None:
         sys.exit(1)
 
     print(
-        f"✅ Đã đồng bộ xong! Tải mới: {res.get('downloaded', 0)} files, Bỏ qua: {res.get('skipped', 0)} files."
+        f"✅ Đã đồng bộ xong! Tải mới: {res.get('downloaded', 0)} files, "
+        f"Bỏ qua: {res.get('skipped', 0)} files, Xóa: {res.get('deleted', 0)} files."
     )
 
     print("⚡ Đang kích hoạt Ingestion Pipeline...")

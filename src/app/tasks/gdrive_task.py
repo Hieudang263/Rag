@@ -30,7 +30,12 @@ def sync_gdrive_task(self, folder_id: str | None = None) -> dict:
         return res
 
     downloaded = res.get("downloaded", 0)
-    logger.info("Đã đồng bộ xong %s file mới từ Google Drive.", downloaded)
+    deleted = res.get("deleted", 0)
+    logger.info(
+        "Đã đồng bộ xong: %s file mới/cập nhật, %s file đã xóa.",
+        downloaded,
+        deleted,
+    )
 
     # Kích hoạt Ingest Ingress (Kafka Event / Celery Fallback)
     job_id = str(uuid.uuid4())

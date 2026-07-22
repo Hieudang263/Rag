@@ -52,8 +52,37 @@ def test_gdrive_sync_recursive_mock(mocker, tmp_path):
     service.service.files.return_value = mock_files
 
     # Mock download file
-    mocker.patch.object(service, "_download_file", return_value="downloaded")
+    mocker.patch.object(
+        service,
+        "_download_file",
+        return_value=(tmp_path / "test_doc.pdf", "downloaded"),
+    )
 
     res = service.sync_folder("fake_folder_123", str(tmp_path))
     assert res["status"] == "success"
     assert res["downloaded"] == 1
+    assert res["deleted"] == 0
+
+
+def test_gdrive_reconcile_deletions(mocker, tmp_path):
+    service = GoogleDriveSyncService()
+    mock_files = MagicMock()
+
+    # Drive has NO files active
+    mock_files.list().execute.return_value = {"files": []}
+
+    service.service = MagicMock()
+    service.service.files.return_value = mock_files
+
+    # Create a local file in tmp_path that was previously synced but deleted on Drive
+    deleted_local_file = tmp_path / "old_doc.pdf"
+    deleted_local_file.write_text("dummy content")
+
+    mock_qdrant = mocker.patch("app.clients.qdrant_client.qdrant_client")
+
+    res = service.sync_folder("fake_folder_123", str(tmp_path))
+
+    assert res["status"] == "success"
+    assert res["deleted"] == 1
+    assert not deleted_local_file.exists()
+    mock_qdrant.delete_by_source.assert_called_once_with(str(deleted_local_file))

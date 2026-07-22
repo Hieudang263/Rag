@@ -130,19 +130,26 @@ class GoogleDriveSyncService:
         downloaded_count = 0
         skipped_count = 0
         failed_count = 0
+        deleted_count = 0
 
         logger.info("Bắt đầu đồng bộ Google Drive Folder ID: %s", target_folder_id)
 
         try:
+            active_drive_files: set[Path] = set()
             downloaded_count, skipped_count, failed_count = self._sync_recursive(
                 parent_id=target_folder_id,
                 current_local_dir=destination_path,
+                active_drive_files=active_drive_files,
+            )
+            deleted_count = self._reconcile_deletions(
+                destination_path, active_drive_files
             )
             return {
                 "status": "success",
                 "folder_id": target_folder_id,
                 "downloaded": downloaded_count,
                 "skipped": skipped_count,
+                "deleted": deleted_count,
                 "failed": failed_count,
             }
         except Exception as exc:
@@ -152,11 +159,76 @@ class GoogleDriveSyncService:
                 "message": str(exc),
                 "downloaded": downloaded_count,
                 "skipped": skipped_count,
+                "deleted": deleted_count,
                 "failed": failed_count,
             }
 
+    def _reconcile_deletions(self, root_dir: Path, active_files: set[Path]) -> int:
+        """
+        Xóa các tệp local và purge vector trong Qdrant
+        nếu tệp đó không còn tồn tại trên Google Drive.
+        """
+        deleted_count = 0
+        if not root_dir.exists():
+            return 0
+
+        # Nạp QdrantClient để xóa vector nếu khả dụng
+        qdrant_client = None
+        try:
+            from app.clients.qdrant_client import qdrant_client as _qc
+
+            qdrant_client = _qc
+        except Exception as exc:
+            logger.warning("Không thể nạp QdrantClient để xóa vector: %s", exc)
+
+        for path in list(root_dir.rglob("*")):
+            if path.is_file():
+                ext = path.suffix.lower()
+                if ext in SUPPORTED_EXTENSIONS:
+                    resolved_path = path.resolve()
+                    if resolved_path not in active_files:
+                        logger.info(
+                            "Phát hiện file đã bị xóa trên Google Drive: %s. "
+                            "Tiến hành xóa local và purge vector Qdrant...",
+                            path,
+                        )
+                        # 1. Purge vector points trong Qdrant DB
+                        if qdrant_client:
+                            try:
+                                qdrant_client.delete_by_source(str(path))
+                                logger.info(
+                                    "Đã xóa vector của file '%s' trong Qdrant.", path
+                                )
+                            except Exception as exc:
+                                logger.warning(
+                                    "Không thể xóa vector của file '%s' "
+                                    "trong Qdrant: %s",
+                                    path,
+                                    exc,
+                                )
+
+                        # 2. Xóa file local
+                        try:
+                            path.unlink()
+                            deleted_count += 1
+                        except Exception as exc:
+                            logger.error("Xóa file local '%s' thất bại: %s", path, exc)
+
+        # Xóa các thư mục con rỗng còn sót lại
+        for path in sorted(root_dir.rglob("*"), reverse=True):
+            if path.is_dir() and not any(path.iterdir()):
+                try:
+                    path.rmdir()
+                except Exception:
+                    pass
+
+        return deleted_count
+
     def _sync_recursive(
-        self, parent_id: str, current_local_dir: Path
+        self,
+        parent_id: str,
+        current_local_dir: Path,
+        active_drive_files: set[Path],
     ) -> tuple[int, int, int]:
         """Duyệt đệ quy và tải toàn bộ file/subfolder."""
         downloaded = 0
@@ -190,7 +262,7 @@ class GoogleDriveSyncService:
                 if mime_type == "application/vnd.google-apps.folder":
                     sub_dir = current_local_dir / name
                     sub_dir.mkdir(parents=True, exist_ok=True)
-                    d, s, f = self._sync_recursive(file_id, sub_dir)
+                    d, s, f = self._sync_recursive(file_id, sub_dir, active_drive_files)
                     downloaded += d
                     skipped += s
                     failed += f
@@ -198,7 +270,9 @@ class GoogleDriveSyncService:
 
                 # Nếu là file -> Tải về nếu hợp lệ
                 try:
-                    res = self._download_file(item, current_local_dir)
+                    file_path, res = self._download_file(item, current_local_dir)
+                    if file_path:
+                        active_drive_files.add(file_path.resolve())
                     if res == "downloaded":
                         downloaded += 1
                     elif res == "skipped":
@@ -213,7 +287,7 @@ class GoogleDriveSyncService:
 
         return downloaded, skipped, failed
 
-    def _download_file(self, item: dict, local_dir: Path) -> str:
+    def _download_file(self, item: dict, local_dir: Path) -> tuple[Path | None, str]:
         """Tải 1 file cụ thể về ổ cứng."""
         file_id = item["id"]
         name = item["name"]
@@ -232,7 +306,7 @@ class GoogleDriveSyncService:
         ext = local_file_path.suffix.lower()
         if ext not in SUPPORTED_EXTENSIONS:
             logger.debug("Bỏ qua file '%s' không đúng định dạng hỗ trợ (%s)", name, ext)
-            return "skipped"
+            return None, "skipped"
 
         # Tải file từ Drive
         if export_mime:
@@ -254,8 +328,8 @@ class GoogleDriveSyncService:
         if local_file_path.exists():
             if local_file_path.read_bytes() == content:
                 logger.debug("File '%s' đã tồn tại và không thay đổi → Skip", name)
-                return "skipped"
+                return local_file_path, "skipped"
 
         local_file_path.write_bytes(content)
         logger.info("Đã đồng bộ file từ Google Drive: %s", local_file_path)
-        return "downloaded"
+        return local_file_path, "downloaded"
