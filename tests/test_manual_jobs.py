@@ -2,15 +2,32 @@ import sys
 import uuid
 from pathlib import Path
 
+import pytest
 import requests
 
 # Thêm thư mục src vào sys.path để import được module app
 sys.path.insert(0, str(Path(__file__).parent.parent / "src"))
 
-# Đảm bảo bạn đã bật server FastAPI (uvicorn src.app.main:app --reload --port 8000)
+import socket
+
 BASE_URL = "http://localhost:8000"
 
 
+def _is_services_running() -> bool:
+    try:
+        with (
+            socket.create_connection(("localhost", 8000), timeout=0.5),
+            socket.create_connection(("localhost", 6379), timeout=0.5),
+        ):
+            return True
+    except OSError:
+        return False
+
+
+@pytest.mark.skipif(
+    not _is_services_running(),
+    reason="Docker Redis/API chưa bật. Hãy chạy 'make up' để kích hoạt bài test tích hợp này.",
+)
 def test_api_manually():
     print("--- 1. TẠO DỮ LIỆU FAKE TRONG REDIS ---")
     import os

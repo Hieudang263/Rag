@@ -71,6 +71,14 @@ class Settings:
     api_host: str = os.getenv("API_HOST", "0.0.0.0")
     api_port: int = int(os.getenv("API_PORT", "8000"))
 
+    # --- Kafka (Event-Driven Ingestion) ---
+    kafka_bootstrap_servers: str = os.getenv("KAFKA_BOOTSTRAP_SERVERS", "kafka:9092")
+    kafka_topic_ingestion: str = os.getenv(
+        "KAFKA_TOPIC_INGESTION", "document-ingestion-events"
+    )
+    kafka_topic_dlq: str = os.getenv("KAFKA_TOPIC_DLQ", "document-ingestion-dlq")
+    kafka_consumer_group: str = os.getenv("KAFKA_CONSUMER_GROUP", "ingestion-group")
+
     # --- Conversational RAG ---
     # rag_min_score đã khai báo ở mục Retrieval (default 0.65) — không lặp lại.
     multi_query_word_threshold: int = int(os.getenv("MULTI_QUERY_WORD_THRESHOLD", "10"))

@@ -1,8 +1,22 @@
 import json
+import socket
 
 import httpx
+import pytest
 
 
+def _is_backend_running() -> bool:
+    try:
+        with socket.create_connection(("localhost", 8000), timeout=0.5):
+            return True
+    except OSError:
+        return False
+
+
+@pytest.mark.skipif(
+    not _is_backend_running(),
+    reason="Docker API chưa bật. Hãy chạy 'make up' để bật Docker container cho bài E2E test này.",
+)
 def test_stream():
     url = "http://localhost:8000/rag/stream"
     payload = {

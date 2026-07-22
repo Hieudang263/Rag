@@ -4,6 +4,46 @@ Tài liệu này tổng hợp lý thuyết nền tảng và cách áp dụng th�
 
 ---
 
+## 0. So Sánh Tổng Quan: Basic RAG vs. Advanced RAG
+
+Sơ đồ dưới đây minh họa sự khác biệt kiến trúc giữa mô hình RAG cơ bản (Basic RAG) và mô hình RAG Nâng cao (Advanced RAG) đang được triển khai trong dự án này:
+
+```mermaid
+flowchart TD
+    subgraph Basic["Basic RAG Pipeline (Truyền thống)"]
+        direction LR
+        BQ("Câu hỏi") --> BRet["Dense Retrieval\n(Vector Search)"]
+        BRet --> BTopK["Top-K Chunks"]
+        BTopK --> BLLM["LLM Generation"]
+        BLLM --> BAns("Câu trả lời")
+    end
+
+    subgraph Advanced["Advanced RAG Pipeline (Dự án hiện tại)"]
+        direction TB
+
+        subgraph Phase1["Phase 1: Retrieval (Tìm kiếm & Truy xuất)"]
+            direction LR
+            AQ("Câu hỏi") --> AMem["Conversational Memory"]
+            AMem --> AHyb{"Hybrid Search\n(Dense + BM25)"}
+            AHyb --> ARRF["RRF Fusion\n(Trộn hạng)"]
+        end
+
+        subgraph Phase2["Phase 2: Rerank & Generation (Tinh lọc & Sinh)"]
+            direction LR
+            ARerank["Cross-Encoder\nReranker"] --> ATopK["Top-K Chunks\n(Chính xác)"]
+            ATopK --> AGuard{"Confidence\nGuardrail"}
+            AGuard -- "Pass" --> ALLM["LLM Generation\n(Streaming SSE)"]
+            AGuard -. "Fail" .-> AFail["Báo 'Không tìm thấy'"]
+            ALLM --> AAns("Câu trả lời\n(Citations)")
+        end
+
+        %% Nối 2 phase lại với nhau (tạo đường gấp khúc)
+        ARRF ==> ARerank
+    end
+```
+
+---
+
 ## 1. Lý Thuyết Hybrid Search: Dense Vector vs. Sparse Vector (BM25)
 
 ### 1.1 Nguyên lý

@@ -121,6 +121,7 @@ Chi tiết theo từng module (Chạy độc lập để debug nhanh):
 - **Parsing & OCR:** `poetry run pytest tests/test_parser_service.py tests/test_reader_service.py tests/test_ocr_service.py -v`
 - **RAG & Guardrail:** `poetry run pytest tests/test_rag_service.py tests/test_rag_guardrail.py -v`
 - **RAG Streaming:** `poetry run pytest tests/test_rag_stream.py -v`
+- **Kafka Event Streaming:** `poetry run pytest tests/test_kafka.py -v`
 - **Batch Embedding & Ingest:** `poetry run pytest tests/test_embedding_service.py tests/test_ingest_pipeline.py -v`
 
 ---
@@ -292,6 +293,12 @@ Dưới đây là danh sách các tính năng **đã được implement thành c
 ### Tự Động Hóa Kiểm Thử (Testing)
 - **CLI Q&A Testing:** Viết script `test_rag.sh` mô phỏng kịch bản Q&A end-to-end (ingest → ask → verify citation) qua dòng lệnh.
 - **Python E2E Test:** Lập trình kịch bản E2E Test tự động bằng Python (`test_chat_e2e.py`).
+
+### Event-Driven Ingestion (Kafka Streaming)
+- **Kafka Broker (KRaft Mode):** Tích hợp Apache Kafka chạy chế độ KRaft không phụ thuộc Zookeeper.
+- **Async Consumer Service (`aiokafka`):** Tiêu thụ tin nhắn event theo cơ chế **At-Least-Once Commit Semantics** (chỉ commit offset SAU KHI Celery enqueue job thành công).
+- **Dead Letter Queue (DLQ):** Tự động chuyển các tin nhắn bị lỗi/hỏng JSON sang topic `document-ingestion-dlq`.
+- **FastAPI Producer Ingress:** Endpoint `POST /ingest/run` đóng vai trò Producer đẩy event vào Kafka, và endpoint `POST /ingest/event` hỗ trợ nhận webhook từ S3/CDC.
 
 ---
 

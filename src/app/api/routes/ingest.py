@@ -49,22 +49,17 @@ def chunk_document(body: ChunkRequest) -> ChunkResponse:
 @router.post(
     "/run",
     status_code=status.HTTP_200_OK,
-    summary="Chạy ingestion bất đồng bộ từ folder mount",
+    summary="Chạy ingestion bất đồng bộ từ folder mount (Kafka/Celery Ingress)",
     description=(
-        "Đọc toàn bộ file TXT/MD từ thư mục `INGEST_FOLDER`, "
+        "Đọc toàn bộ file từ thư mục `INGEST_FOLDER`, "
         "chunk, sinh embedding qua Ollama và upsert vào Qdrant. "
-        "Xử lý bất đồng bộ (Celery Fan-out), trả về job_id dưới 500ms. "
-        "Với `dry_run=true`: chạy đồng bộ toàn bộ pipeline (đọc, chunk, embed) "
-        "nhưng KHÔNG ghi vào Qdrant, trả về ước tính ngay lập tức."
+        "Phát event vào Kafka Topic 'document-ingestion-events' (hoặc fallback Celery)."
     ),
 )
-def ingest_run(
+async def ingest_run(
     dry_run: bool = Query(
         default=False,
-        description=(
-            "Nếu true, ước tính những gì sẽ xảy ra (files mới/thay đổi/trùng, "
-            "số chunk/vector) mà không ghi gì vào Qdrant."
-        ),
+        description="Nếu true, trả về ước tính xem trước mà không ghi vào Qdrant.",
     ),
 ) -> dict:
     if dry_run:
@@ -72,27 +67,97 @@ def ingest_run(
 
     job_id = str(uuid.uuid4())
 
-    # Check lock before creating Job
-    if not job_store.acquire_folder_lock(settings.ingest_folder, job_id):
-        raise HTTPException(
-            status_code=status.HTTP_409_CONFLICT,
-            detail="A job is already running for this folder.",
-        )
-
-    job_store.create_job(job_id)
+    event_payload = {
+        "event_type": "FolderIngestionRequested",
+        "job_id": job_id,
+        "folder_path": settings.ingest_folder,
+        "source_type": "REST_API",
+    }
 
     try:
-        ingest_task.apply_async(
-            kwargs={"job_id": job_id, "folder_path": settings.ingest_folder}
-        )
-    except Exception as exc:
-        job_store.release_folder_lock(settings.ingest_folder, job_id)
-        job_store.update_job_status(
-            job_id, "failed", error_message=f"failed to enqueue: {exc}"
-        )
-        return {"job_id": job_id, "status": "failed", "error": "Broker unavailable"}
+        from app.clients.kafka_client import kafka_producer
 
-    return {"job_id": job_id, "status": "queued"}
+        await kafka_producer.send_event(
+            topic=settings.kafka_topic_ingestion,
+            value=event_payload,
+            key=job_id,
+        )
+        return {
+            "job_id": job_id,
+            "status": "queued",
+            "mode": "kafka_event_stream",
+            "topic": settings.kafka_topic_ingestion,
+        }
+    except Exception as kafka_exc:
+        # Fallback trực tiếp sang Celery nếu Kafka unavailable
+        if not job_store.acquire_folder_lock(settings.ingest_folder, job_id):
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="A job is already running for this folder.",
+            ) from kafka_exc
+
+        job_store.create_job(job_id)
+
+        try:
+            ingest_task.apply_async(
+                kwargs={"job_id": job_id, "folder_path": settings.ingest_folder}
+            )
+        except Exception as exc:
+            job_store.release_folder_lock(settings.ingest_folder, job_id)
+            job_store.update_job_status(
+                job_id, "failed", error_message=f"failed to enqueue: {exc}"
+            )
+            return {
+                "job_id": job_id,
+                "status": "failed",
+                "error": f"Kafka & Celery unavailable: {kafka_exc} | {exc}",
+            }
+
+        return {
+            "job_id": job_id,
+            "status": "queued",
+            "mode": "celery_fallback",
+        }
+
+
+@router.post(
+    "/event",
+    status_code=status.HTTP_202_ACCEPTED,
+    summary="Đẩy trực tiếp event nạp tài liệu vào Kafka (CDC / S3 / External Hook)",
+)
+async def ingest_event(event: dict) -> dict:
+    """
+    **POST /ingest/event**
+    Nhận payload event dạng JSON và phát trực tiếp vào Kafka Topic
+    `document-ingestion-events`.
+    """
+    if "event_type" not in event:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Payload thiếu trường bắt buộc 'event_type'.",
+        )
+
+    job_id = event.get("job_id") or str(uuid.uuid4())
+    event["job_id"] = job_id
+
+    try:
+        from app.clients.kafka_client import kafka_producer
+
+        await kafka_producer.send_event(
+            topic=settings.kafka_topic_ingestion,
+            value=event,
+            key=job_id,
+        )
+        return {
+            "job_id": job_id,
+            "status": "accepted",
+            "topic": settings.kafka_topic_ingestion,
+        }
+    except Exception as exc:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail=f"Không thể phát event vào Kafka: {exc}",
+        ) from exc
 
 
 @router.get(
