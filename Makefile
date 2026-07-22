@@ -169,9 +169,13 @@ shell-api:
 	@docker exec -it fpt-api /bin/bash
 
 # ── Chất lượng ───────────────────────────────────────────────────────────────
-## test: Chạy toàn bộ unit test (pytest)
+## test: Chạy unit test (nhanh, xác định — bỏ qua E2E cần service sống)
 test:
-	@python3 -m pytest tests/ -q
+	@poetry run pytest tests/ -q
+
+## test-integration: Chạy E2E test (cần 'make up' trước — API/Redis/Ollama sống)
+test-integration:
+	@poetry run pytest tests/ -q -m integration
 
 ## lint: Kiểm tra code bằng ruff
 lint:

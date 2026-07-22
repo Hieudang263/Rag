@@ -80,7 +80,7 @@ class CohereReranker(BaseReranker):
         import cohere  # lazy
 
         key = api_key if api_key is not None else settings.cohere_api_key
-        if not key:
+        if not key or key.startswith("#"):
             raise ValueError(
                 "COHERE_API_KEY trống — không khởi tạo được CohereReranker."
             )
