@@ -118,8 +118,10 @@ class GoogleDriveSyncService:
         # Tìm các file bị xóa bởi rclone (có trong pre_sync nhưng vắng trong post_sync)
         deleted_files = pre_sync_files - post_sync_files
 
-        # Thực hiện gọi QdrantClient để xóa vector
-        deleted_count = self._reconcile_deletions(deleted_files)
+        # Gọi QdrantClient purge vector (bao gồm vector mồ côi)
+        deleted_count = self._reconcile_deletions(
+            deleted_files, destination_path, post_sync_files
+        )
 
         # Đếm số lượng thay đổi cơ bản
         new_files_count = len(post_sync_files - pre_sync_files)
@@ -134,15 +136,16 @@ class GoogleDriveSyncService:
             "failed": 0,
         }
 
-    def _reconcile_deletions(self, deleted_files: set[Path]) -> int:
+    def _reconcile_deletions(
+        self,
+        deleted_files: set[Path],
+        destination_path: Path,
+        post_sync_files: set[Path] | None = None,
+    ) -> int:
         """
-        Gọi lệnh purge vector trong Qdrant cho các file đã bị rclone xóa.
+        Gọi lệnh purge vector trong Qdrant cho các file đã bị rclone xóa
+        hoặc các vector mồ côi không còn tồn tại trên local.
         """
-        deleted_count = 0
-        if not deleted_files:
-            return 0
-
-        # Nạp QdrantClient để xóa vector
         qdrant_client = None
         try:
             from app.clients.qdrant_client import QdrantClient
@@ -151,23 +154,54 @@ class GoogleDriveSyncService:
         except Exception as exc:
             logger.warning("Không thể nạp QdrantClient để xóa vector: %s", exc)
 
+        ingest_root = destination_path.parent  # /app/data/inbox
+
+        active_rel_sources = set()
+        if post_sync_files:
+            for p in post_sync_files:
+                try:
+                    active_rel_sources.add(str(p.relative_to(ingest_root)))
+                except ValueError:
+                    active_rel_sources.add(p.name)
+
+        sources_to_purge = set()
+        unique_deleted_files = set()
+
+        # 1. Các file bị xóa trực tiếp trong đợt sync này
         for path in deleted_files:
-            logger.info(
-                "Phát hiện file đã bị xóa trên Google Drive: %s. "
-                "Tiến hành purge vector Qdrant...",
-                path,
-            )
-            # Purge vector points trong Qdrant DB
+            unique_deleted_files.add(path.name)
+            try:
+                rel_src = str(path.relative_to(ingest_root))
+            except ValueError:
+                rel_src = str(path)
+            sources_to_purge.add(rel_src)
+            sources_to_purge.add(str(path))
+            sources_to_purge.add(path.name)
+
+        # 2. Reconcile với tất cả vector đang có trong Qdrant thuộc namespace gdrive/
+        if qdrant_client:
+            try:
+                indexed_gdrive_sources = qdrant_client.get_all_sources(prefix="gdrive/")
+                for indexed_src in indexed_gdrive_sources:
+                    if indexed_src not in active_rel_sources:
+                        logger.info(
+                            "Phát hiện vector mồ côi trong Qdrant: '%s'. Purge...",
+                            indexed_src,
+                        )
+                        sources_to_purge.add(indexed_src)
+                        unique_deleted_files.add(indexed_src.split("/")[-1])
+            except Exception as exc:
+                logger.warning("Không thể quét danh sách source trong Qdrant: %s", exc)
+
+        if not sources_to_purge:
+            return 0
+
+        for src in sources_to_purge:
             if qdrant_client:
                 try:
-                    qdrant_client.delete_by_source(str(path))
-                    logger.info("Đã xóa vector của file '%s' trong Qdrant.", path)
+                    qdrant_client.delete_by_source(src)
+                    logger.info("Đã xóa vector của source_file '%s' trong Qdrant.", src)
                 except Exception as exc:
-                    logger.warning(
-                        "Không thể xóa vector của file '%s' trong Qdrant: %s",
-                        path,
-                        exc,
-                    )
-            deleted_count += 1
+                    logger.warning("Lỗi xóa vector '%s': %s", src, exc)
 
-        return deleted_count
+        return len(unique_deleted_files)
