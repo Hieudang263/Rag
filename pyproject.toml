@@ -30,6 +30,7 @@ pytesseract = "0.3.13"
 pillow = ">=10.3.0,<12.0.0"
 pdf2image = "1.17.0"
 fastembed = ">=0.6.0,<0.8.0"
+onnxruntime = ">=1.17.0,<1.21.0"
 cohere = "5.13.11"
 aiokafka = "^0.11.0"
 google-api-python-client = "^2.198.0"
@@ -52,6 +53,13 @@ select = ["E", "F", "I", "B", "UP"]
 pythonpath = ["src"]
 testpaths = ["tests"]
 asyncio_mode = "auto"
+# Mặc định CHỈ chạy unit test (nhanh, xác định). Các E2E cần service sống
+# (Docker up) được đánh marker 'integration' và loại ở đây; chạy riêng bằng:
+#   pytest -m integration      (hoặc: make test-integration)
+addopts = "-m 'not integration'"
+markers = [
+    "integration: E2E test cần service sống (Docker: API/Redis/Ollama...). Loại khỏi 'pytest' mặc định.",
+]
 filterwarnings = [
     "ignore::DeprecationWarning",
     "ignore::pytest.PytestConfigWarning"
