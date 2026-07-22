@@ -15,6 +15,7 @@ from typing import Any
 
 from app.clients.qdrant_client import QdrantPoint, make_doc_id, make_point_id
 from app.services.chunking_service import Chunker
+from app.services.sparse_encoder import SparseEncoder
 
 
 def process_document_file(
@@ -71,6 +72,7 @@ def process_document_file(
 
     points: list[QdrantPoint] = []
     BATCH_SIZE = 100
+    sparse_encoder = SparseEncoder()
 
     for i in range(0, len(split_result.chunks), BATCH_SIZE):
         batch_chunks = split_result.chunks[i : i + BATCH_SIZE]
@@ -82,10 +84,13 @@ def process_document_file(
 
         for chunk, vector in zip(batch_chunks, embeddings, strict=False):
             point_id = make_point_id(source, chunk.index)
+            # Sparse BM25 cho Hybrid Search (thuần Python, không gọi mạng).
+            sparse = sparse_encoder.encode_document(chunk.text)
             points.append(
                 QdrantPoint(
                     id=point_id,
                     vector=vector,
+                    sparse=sparse,
                     payload={
                         "source_file": source,
                         "chunk_index": chunk.index,

@@ -7,7 +7,9 @@ from app.clients.qdrant_client import QdrantClient
 from app.core.config import settings
 from app.core.http_client import HttpClientManager
 from app.core.ollama_client import OllamaClient
+from app.services.evaluation_service import record_interaction
 from app.services.multi_query_service import MultiQueryService
+from app.services.reranker import apply_rerank
 
 logger = logging.getLogger(__name__)
 
@@ -173,9 +175,20 @@ class RagService:
                 0.0,
             )
 
-        chunks, sub_queries, mq_token_usage = await self._search_chunks(question, top_k)
+        # Lấy nhiều ứng viên hơn khi bật rerank để cross-encoder chọn lọc.
+        retrieve_k = (
+            settings.rerank_top_n if settings.reranker_type != "none" else top_k
+        )
+        chunks, sub_queries, mq_token_usage = await self._search_chunks(
+            question, retrieve_k
+        )
 
-        top_score = chunks[0]["score"] if chunks else 0.0
+        # Rerank (cross-encoder) → cắt còn top_k, TRƯỚC guardrail & prompt.
+        chunks = apply_rerank(question, chunks, top_k)
+
+        # Hybrid xếp theo RRF nên chunks[0] chưa chắc có cosine cao nhất → dùng max
+        # cosine làm tín hiệu guardrail (giữ nguyên ý nghĩa chống hallucination).
+        top_score = max((c["score"] for c in chunks), default=0.0)
         if top_score < settings.rag_min_score:
             logger.info(
                 f"Guardrail triggered: top_score={top_score} < {settings.rag_min_score}"
@@ -241,6 +254,9 @@ class RagService:
         )
         confidence = "high" if top_score >= 0.8 else "medium"
 
+        # Ghi ngầm lượt RAG vào buffer để RAG Triad chấm điểm định kỳ (best-effort).
+        record_interaction(question, [c["text"] for c in truncated_chunks], answer)
+
         return (
             answer,
             sources,
@@ -269,12 +285,20 @@ class RagService:
 
         start_time = time.perf_counter()
 
+        retrieve_k = (
+            settings.rerank_top_n if settings.reranker_type != "none" else top_k
+        )
         results, sub_queries, mq_token_usage = self.multi_query.retrieve_and_merge(
-            question, top_k
+            question, retrieve_k
         )
         chunks = self._results_to_chunks(results)
 
-        top_score = chunks[0]["score"] if chunks else 0.0
+        # Rerank (cross-encoder) → cắt còn top_k, TRƯỚC guardrail & prompt.
+        chunks = apply_rerank(question, chunks, top_k)
+
+        # Hybrid xếp theo RRF nên chunks[0] chưa chắc có cosine cao nhất → dùng max
+        # cosine làm tín hiệu guardrail (giữ nguyên ý nghĩa chống hallucination).
+        top_score = max((c["score"] for c in chunks), default=0.0)
         if top_score < settings.rag_min_score:
             logger.info(
                 "Guardrail block: top_score %.4f < %.4f",
@@ -335,9 +359,15 @@ class RagService:
                     }
                     yield f"data: {json.dumps(final_payload, ensure_ascii=False)}\n\n"
 
+                    final_text = "".join(full_answer)
                     if session_id:
-                        final_text = "".join(full_answer)
                         MemoryService().add_turn(session_id, question, final_text)
+                    # Ghi ngầm lượt RAG cho RAG Triad (best-effort).
+                    record_interaction(
+                        question,
+                        [c["text"] for c in truncated_chunks],
+                        final_text,
+                    )
                 else:
                     chunk_payload = {
                         "content": response_text,

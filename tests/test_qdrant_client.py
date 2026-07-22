@@ -80,9 +80,33 @@ def test_delete_by_source_calls_delete_endpoint(mock_urlopen, client):
 
 @patch("app.clients.qdrant_client.urlopen")
 def test_search_returns_result_list(mock_urlopen, client):
+    # Query API trả về {"result": {"points": [...]}}
     hits = [{"id": "1", "score": 0.9, "payload": {"text": "hello"}}]
-    mock_urlopen.return_value = _fake_response({"result": hits})
+    mock_urlopen.return_value = _fake_response({"result": {"points": hits}})
     assert client.search([0.1, 0.2], top_k=5) == hits
+
+
+@patch("app.clients.qdrant_client.urlopen")
+def test_search_sparse_skips_empty_vector(mock_urlopen, client):
+    # Sparse rỗng → không gọi Qdrant, trả [] ngay
+    assert client.search_sparse({"indices": [], "values": []}, top_k=5) == []
+    mock_urlopen.assert_not_called()
+
+
+@patch("app.clients.qdrant_client.urlopen")
+def test_upsert_uses_named_vectors_with_sparse(mock_urlopen, client):
+    mock_urlopen.return_value = _fake_response({"result": {}})
+    pt = QdrantPoint(
+        id="p1",
+        vector=[0.1, 0.2],
+        sparse={"indices": [3, 7], "values": [1.0, 2.0]},
+        payload={"text": "x"},
+    )
+    client.upsert([pt])
+    body = json.loads(mock_urlopen.call_args[0][0].data.decode())
+    vec = body["points"][0]["vector"]
+    assert vec["dense"] == [0.1, 0.2]
+    assert vec["bm25"] == {"indices": [3, 7], "values": [1.0, 2.0]}
 
 
 @patch("app.clients.qdrant_client.urlopen")
@@ -94,9 +118,7 @@ def test_search_returns_empty_list_when_collection_missing(mock_urlopen, client)
 @patch("app.clients.qdrant_client.urlopen")
 def test_upsert_splits_into_batches(mock_urlopen, client):
     mock_urlopen.return_value = _fake_response({"result": {}})
-    points = [
-        QdrantPoint(id=str(i), vector=[0.0], payload={}) for i in range(120)
-    ]
+    points = [QdrantPoint(id=str(i), vector=[0.0], payload={}) for i in range(120)]
     client.upsert(points)
 
     # 120 điểm / batch 50 -> 3 lần gọi PUT (50, 50, 20)

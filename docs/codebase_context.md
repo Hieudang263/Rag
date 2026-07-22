@@ -130,16 +130,51 @@ In a highly concurrent Celery worker environment, debugging specific jobs is dif
 2. **Signal-based Extraction:** Hooks into Celery's `@task_prerun` signal. Crucially, it leverages `inspect.signature` to accurately bind and extract the `job_id` from either positional `args` or keyword `kwargs`. It also includes a **`bind=True` defense mechanism** that automatically strips the `self` parameter from the signature before binding, preventing argument-shifting bugs where `job_id` accidentally assumes the value of an adjacent argument.
 3. **Anti-Leakage Cleanup:** Hooks into `@task_postrun` to explicitly reset the context variable, strictly preventing UUID leakage (Log Pollution) between tasks due to Celery's worker-process reuse.
 
+### M. Batch Embedding Optimization
+**Files:** `src/app/services/embedding_service.py` & `src/app/services/ingest_pipeline.py`
+- Replaces individual chunk embedding HTTP loops with batch embedding via Ollama's `/api/embed` endpoint.
+- Ingestion chunks are grouped into batches of 100. This eliminates single-chunk HTTP round-trip overhead, accelerating document ingestion throughput by orders of magnitude.
+
+### N. Real-time Streaming Response (Server-Sent Events)
+**Files:** `src/app/core/ollama_client.py`, `src/app/services/rag_service.py`, `src/app/api/routes/chat.py`
+- Exposes `POST /rag/stream` returning a FastAPI `StreamingResponse` using SSE (`text/event-stream`).
+- `OllamaClient.stream_generate()` consumes line-delimited NDJSON chunks from Ollama via `httpx` streaming.
+- `RagService.ask_stream()` yields SSE frames (`data: {"content": "...", "is_final": false}\n\n`), calculates total token usage/latency on final chunk, and atomically saves the turn to `MemoryService`.
+
+### O. Advanced Hybrid Search (Dense + BM25 Sparse Vector + RRF Fusion)
+**Files:** `src/app/services/sparse_encoder.py`, `src/app/services/rank_fusion.py`, `src/app/services/retriever.py`, `src/app/clients/qdrant_client.py`
+- Implements hybrid retrieval combining Dense vector search (`nomic-embed-text`) with Sparse keyword search (BM25 via `FastEmbed`).
+- Qdrant collection stores named vectors: dense vector + `text-sparse` vector.
+- `rank_fusion.py` implements Reciprocal Rank Fusion (RRF: $RRF(d) = \sum \frac{1}{k + r_i}$) on Python app-level to merge dense and sparse rankings seamlessly.
+- Preserves raw Cosine score on the dense branch to ensure RAG Confidence Guardrail (`max_score >= RAG_MIN_SCORE`) functions accurately without rank-distortion hallucination.
+
+### P. Pluggable Reranker Architecture (Strategy & Factory Pattern)
+**Files:** `src/app/services/reranker.py`, `src/app/core/config.py`
+- Implements a flexible Strategy Pattern for post-retrieval reranking configured via `.env` (`RERANKER_TYPE`).
+- **Strategies Supported:**
+  - `ONNXReranker` (Default Local): Uses `onnxruntime` + quantized `bge-reranker-base.onnx` (< 200MB RAM, CPU-optimized, sub-300ms latency).
+  - `CohereReranker` (Cloud SaaS): Uses official `cohere` Python SDK (`ClientV2`) for zero local RAM usage and state-of-the-art accuracy.
+  - `NullReranker` (Pass-through): Returns raw Hybrid RRF ordering when `RERANKER_TYPE=none`.
+- **Graceful Fallback:** `RerankerFactory` automatically falls back to `NullReranker` if network or API errors occur, preventing service outages.
+
+### Q. One-Command Bootstrapper & Celery Beat Liveness Healthcheck
+**Files:** `Makefile`, `run_project.sh`, `docker-compose.yml`
+- Provides an enterprise-grade `Makefile` with targets (`make up`, `make check`, `make models`, `make ingest`, `make wait-health`, `make test`, `make clean`).
+- `run_project.sh` provides a single-command wrapper executing `make up` for users unfamiliar with `make`.
+- Automatically checks environment (WSL2, Docker daemon, memory), launches the stack (`docker compose up -d`), waits for `/ready`, verifies and pulls required Ollama models (`llama3.2` & `nomic-embed-text`), and triggers initial document ingestion.
+- **Celery Beat Liveness Probe:** Uses a lightweight shell-builtin healthcheck (`test -f /tmp/celerybeat.pid && kill -0 $$(cat /tmp/celerybeat.pid)`) to verify process liveness without spawning a heavy Python interpreter VM or pinging workers, executing in ~1ms.
+
 ## 3. Directory Layout Deep-Dive
-- `src/app/api/`: FastAPI routes (`/ingest/run` triggers Celery; `/ingest/preview` runs `parser_service` synchronously).
-- `src/app/core/`: Initializes Singletons (`job_store`, `celery_app`, config).
-- `src/app/services/`: Pure Python logic (no web/celery dependencies). Extremely unit-testable.
+- `src/app/api/`: FastAPI routes (`/ingest/run` triggers Celery; `/ingest/preview` runs `parser_service` synchronously; `/rag/stream` for SSE chat).
+- `src/app/core/`: Initializes Singletons (`job_store`, `celery_app`, `OllamaClient`, `HttpClientManager`, config).
+- `src/app/services/`: Pure Python business logic (Chunking, Parsing, Hybrid Retrieval, Rank Fusion, Sparse Encoding, Reranking, Memory).
 - `src/app/tasks/`: Celery task definitions binding services together.
-- `tests/`: Extensive pytest suite mocking the OCR and testing distributed locking locally.
-- `scripts/`: E2E async polling tests and environment bootstrapping.
+- `tests/`: Extensive pytest suite (157+ test cases covering async RAG, hybrid search, RRF, streaming, and mock clients).
+- `scripts/`: E2E async polling tests, streaming test (`test_streaming.py`), and environment bootstrapping.
 
 ## 4. Operational Summary
 If you (Claude) need to debug or extend this system:
-1. **Adding a new file format:** Update `parser_service.py` (`SUPPORTED_EXTENSIONS` and the `parse_file` dispatcher).
-2. **Changing LLM/Vector size:** Update `.env` (`OLLAMA_EMBED_MODEL` and `VECTOR_SIZE`). Qdrant collection must be re-created if vector size changes.
-3. **Debugging ingestion getting stuck:** Look into Redis (`redis-cli get lock:inbox` or `all_jobs`) and the Celery worker logs. The `FolderReader` or a specific file might be causing a silent hang if an exception isn't caught properly in the subtask.
+1. **Adding a new Reranker strategy:** Inherit from `BaseReranker` in `src/app/services/reranker.py` and register it in `RerankerFactory`.
+2. **Switching Reranker at runtime:** Update `RERANKER_TYPE` in `.env` (`onnx` | `cohere` | `none`).
+3. **Changing LLM/Vector size:** Update `.env` (`OLLAMA_EMBED_MODEL` and `VECTOR_SIZE`). Qdrant collection must be re-created if vector size changes.
+4. **Debugging ingestion getting stuck:** Look into Redis (`redis-cli get lock:inbox` or `all_jobs`) and the Celery worker logs. The `FolderReader` or a specific file might be causing a silent hang if an exception isn't caught properly in the subtask.

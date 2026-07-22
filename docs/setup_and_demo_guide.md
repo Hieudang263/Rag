@@ -45,11 +45,31 @@ bash scripts/bootstrap.sh    # check WSL2 active, Docker daemon, RAM >= 3GB
 
 ## 1. Khởi động & Kiểm tra sức khỏe
 
-Để đảm bảo hệ thống ở trạng thái hoàn toàn sạch sẽ, không bị ảnh hưởng bởi dữ liệu cũ, thực hiện dọn dẹp trước khi khởi động:
+### 🚀 Khởi động một-chạm (One-Command Bootstrapper — Khuyên dùng)
+Hệ thống hỗ trợ khởi động toàn bộ Stack, kiểm tra môi trường, chờ dịch vụ và tự động pull 2 AI models (`llama3.2` & `nomic-embed-text`) chỉ với **ĐÚNG 1 CÂU LỆNH**:
+
+```bash
+make up
+# Hoặc chạy qua shell script:
+./run_project.sh
+```
+
+---
+
+### 🛠 Cấu hình Reranker linh hoạt (`.env`)
+Bạn có thể chuyển đổi chế độ Reranker linh hoạt trong file `.env` ([config.py](file:///home/hieudang2603/bach%20khoa/FPT%20wsl/src/app/core/config.py)):
+- `RERANKER_TYPE=onnx` *(Mặc định local - Dùng ONNX Quantized BGE-Reranker, RAM < 200MB)*
+- `RERANKER_TYPE=cohere` *(Cloud SaaS API - Dùng Cohere SDK `cohere.ClientV2`, 0MB RAM)*
+- `RERANKER_TYPE=none` *(Tắt Reranker, giữ nguyên thứ hạng Hybrid RRF)*
+
+---
+
+### 🧹 Khởi động thủ công (Manual Setup)
+Để đảm bảo hệ thống ở trạng thái hoàn toàn sạch sẽ, không bị ảnh hưởng bởi dữ liệu cũ:
 
 ```bash
 # 1. Tắt toàn bộ hệ thống
-docker compose down
+make down   # Hoặc docker compose down
 
 # 2. Xóa sạch các volume dữ liệu cũ (giữ lại fptwsl_ollama_models để tránh tải lại AI model)
 docker volume rm fptwsl_qdrant_storage fptwsl_redis_data fptwsl_flower_data
@@ -58,14 +78,16 @@ docker volume rm fptwsl_qdrant_storage fptwsl_redis_data fptwsl_flower_data
 cp .env.example .env
 
 # 4. Khởi động và build lại toàn bộ Stack
-docker compose up --build -d
+make up
 ```
 
 > [!IMPORTANT]
 > Sau khi sửa code (đặc biệt phần **OCR**) phải **rebuild image**: `docker compose up --build -d`.
 
-**Pull model (chỉ 1 lần):**
+**Pull model (chỉ 1 lần nếu không dùng `make up`):**
 ```bash
+make models
+# Hoặc thủ công:
 docker exec -it fpt-ollama ollama pull llama3.2
 docker exec -it fpt-ollama ollama pull nomic-embed-text
 docker exec fpt-ollama ollama list   # phải thấy cả hai model
@@ -210,6 +232,18 @@ python3 scripts/test_chat_e2e.py
 curl -N -X POST http://localhost:8000/rag/stream \
   -H "Content-Type: application/json" \
   -d '{"question": "Chào bạn, hãy giới thiệu sơ lược về bản thân."}'
+```
+
+### Bước 11: Demo Hybrid Search & Pluggable Rerankers
+**Tính năng:** Tìm kiếm kết hợp ngữ nghĩa (Dense Vector) và từ khóa chính xác (BM25 Sparse Vector) thông qua RRF Fusion, sau đó tinh lọc qua Cross-Encoder Reranker.
+```bash
+# 1. Chạy test suite riêng cho Hybrid Search & RRF Fusion:
+poetry run pytest tests/test_hybrid_retrieve.py -v
+
+# 2. Thử nghiệm thay đổi RERANKER_TYPE trong file .env:
+# Đổi RERANKER_TYPE=onnx  -> Chạy BGE-Reranker ONNX local (RAM < 200MB)
+# Đổi RERANKER_TYPE=cohere-> Chạy Cohere Cloud Rerank API (0MB RAM)
+# Đổi RERANKER_TYPE=none  -> Tắt Reranker, dùng thứ hạng Hybrid RRF
 ```
 
 ---

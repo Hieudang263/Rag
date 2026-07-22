@@ -60,8 +60,18 @@ celery_app = Celery(
     "worker",
     broker=broker_url,
     backend=result_backend,
-    include=["app.tasks.ingest"],  # You can add the modules containing your tasks here
+    # Các module chứa task (ingest + đánh giá RAG Triad định kỳ)
+    include=["app.tasks.ingest", "app.tasks.evaluation"],
 )
+
+# Lịch chạy ngầm cho RAG Triad Evaluation (Celery beat).
+_eval_interval = float(os.environ.get("EVAL_INTERVAL_SECONDS", "900"))
+celery_app.conf.beat_schedule = {
+    "rag-triad-eval": {
+        "task": "app.tasks.evaluation.run_rag_triad_eval",
+        "schedule": _eval_interval,
+    }
+}
 
 celery_app.conf.update(
     task_serializer="json",
