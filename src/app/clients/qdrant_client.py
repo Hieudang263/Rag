@@ -20,8 +20,16 @@ from app.core.config import settings
 @dataclass
 class QdrantPoint:
     id: str  # UUID string
-    vector: list[float]
+    vector: list[float]  # dense vector
     payload: dict[str, Any] = field(default_factory=dict)
+    # sparse vector BM25 (Hybrid Search): {"indices": [...], "values": [...]}
+    # None nếu chunk rỗng token → chỉ upsert dense.
+    sparse: dict[str, list] | None = None
+
+
+# Tên vector trong collection (named vectors cho Hybrid Search).
+DENSE_VECTOR_NAME = "dense"
+SPARSE_VECTOR_NAME = "bm25"
 
 
 _UPSERT_BATCH_SIZE = 50  # tránh Broken pipe khi 1 file sinh quá nhiều chunk
@@ -66,10 +74,17 @@ class QdrantClient:
                     "PUT",
                     f"/collections/{self.collection}",
                     {
+                        # Named dense vector + sparse vector BM25 cho Hybrid Search.
+                        # modifier=idf → Qdrant tự tính IDF phía server.
                         "vectors": {
-                            "size": self.vector_size,
-                            "distance": "Cosine",
-                        }
+                            DENSE_VECTOR_NAME: {
+                                "size": self.vector_size,
+                                "distance": "Cosine",
+                            }
+                        },
+                        "sparse_vectors": {
+                            SPARSE_VECTOR_NAME: {"modifier": "idf"},
+                        },
                     },
                 )
                 # Lấy lại thông tin sau khi tạo thành công
@@ -117,12 +132,7 @@ class QdrantClient:
         try:
             for i in range(0, len(points), _UPSERT_BATCH_SIZE):
                 batch = points[i : i + _UPSERT_BATCH_SIZE]
-                payload = {
-                    "points": [
-                        {"id": p.id, "vector": p.vector, "payload": p.payload}
-                        for p in batch
-                    ]
-                }
+                payload = {"points": [self._point_to_dict(p) for p in batch]}
                 self._request(
                     "PUT",
                     f"/collections/{self.collection}/points?wait=true",
@@ -130,6 +140,15 @@ class QdrantClient:
                 )
         except (HTTPError, URLError) as exc:
             raise RuntimeError(f"Qdrant upsert failed: {exc}") from exc
+
+    @staticmethod
+    def _point_to_dict(p: QdrantPoint) -> dict:
+        """Chuyển QdrantPoint sang định dạng named-vector của Qdrant.
+        Luôn có dense; kèm sparse BM25 nếu chunk có token."""
+        vector: dict[str, Any] = {DENSE_VECTOR_NAME: p.vector}
+        if p.sparse:
+            vector[SPARSE_VECTOR_NAME] = p.sparse
+        return {"id": p.id, "vector": vector, "payload": p.payload}
 
     def find_by_source(self, source_file: str) -> dict | None:
         """
@@ -203,18 +222,63 @@ class QdrantClient:
         except URLError as exc:
             raise RuntimeError(f"Qdrant unreachable: {exc.reason}") from exc
 
-    def search(self, vector: list[float], top_k: int) -> list[dict]:
-        """Tìm kiếm top-k điểm gần nhất; trả về ``[]`` nếu collection chưa tồn tại."""
-        body = {"vector": vector, "limit": top_k, "with_payload": True}
+    def _query(self, body: dict) -> list[dict]:
+        """Gọi Query API (/points/query) và chuẩn hoá về list điểm.
+        Trả về ``[]`` nếu collection chưa tồn tại."""
         try:
             resp = self._request(
-                "POST", f"/collections/{self.collection}/points/search", body
+                "POST", f"/collections/{self.collection}/points/query", body
             )
         except HTTPError as exc:
             if exc.code == 404:
                 return []
-            raise RuntimeError(f"Qdrant search failed: {exc}") from exc
+            raise RuntimeError(f"Qdrant query failed: {exc}") from exc
         except URLError as exc:
             raise RuntimeError(f"Qdrant unreachable: {exc.reason}") from exc
 
-        return resp.get("result", [])
+        return resp.get("result", {}).get("points", [])
+
+    def search_dense(self, vector: list[float], top_k: int) -> list[dict]:
+        """Tìm top-k theo dense vector (cosine). Mỗi điểm: id/score/payload."""
+        return self._query(
+            {
+                "query": vector,
+                "using": DENSE_VECTOR_NAME,
+                "limit": top_k,
+                "with_payload": True,
+            }
+        )
+
+    def search_sparse(self, sparse: dict[str, list], top_k: int) -> list[dict]:
+        """Tìm top-k theo sparse vector BM25 (IDF áp dụng phía server).
+        ``sparse`` = {"indices": [...], "values": [...]}."""
+        if not sparse or not sparse.get("indices"):
+            return []
+        return self._query(
+            {
+                "query": sparse,
+                "using": SPARSE_VECTOR_NAME,
+                "limit": top_k,
+                "with_payload": True,
+            }
+        )
+
+    # Alias giữ tương thích ngược cho các caller cũ (dense-only).
+    def search(self, vector: list[float], top_k: int) -> list[dict]:
+        """Tìm kiếm dense top-k (tương thích ngược). Xem ``search_dense``."""
+        return self.search_dense(vector, top_k)
+
+    def count_points(self) -> int:
+        """
+        Đếm tổng số điểm vector hiện có trong collection
+        (dùng để check index rỗng).
+        """
+        try:
+            resp = self._request("GET", f"/collections/{self.collection}")
+        except HTTPError as exc:
+            if exc.code == 404:
+                return 0
+            raise RuntimeError(f"Qdrant get collection failed: {exc}") from exc
+        except URLError as exc:
+            raise RuntimeError(f"Qdrant unreachable: {exc.reason}") from exc
+        return resp.get("result", {}).get("points_count", 0) or 0

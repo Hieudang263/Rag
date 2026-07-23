@@ -60,6 +60,60 @@ services:
       timeout: 5s
       retries: 5
 
+  kafka:
+    image: apache/kafka:latest
+    container_name: fpt-kafka
+    restart: unless-stopped
+    ports:
+      - "9092:9092"
+    environment:
+      KAFKA_NODE_ID: 1
+      KAFKA_PROCESS_ROLES: broker,controller
+      KAFKA_LISTENERS: PLAINTEXT://:9092,CONTROLLER://:9093
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka:9092
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@localhost:9093
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+      KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
+      KAFKA_LOG_DIRS: /tmp/kraft-combined-logs
+      CLUSTER_ID: MkU3OEVBNTcwNTJENDM2Qk
+    networks:
+      - ragnet
+    healthcheck:
+      test: ["CMD-SHELL", "bash -c 'cat < /dev/null > /dev/tcp/127.0.0.1/9092'"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  kafka-consumer:
+    build:
+      context: .
+    container_name: fpt-kafka-consumer
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      KAFKA_BOOTSTRAP_SERVERS: kafka:9092
+      REDIS_URL: redis://redis:6379/0
+      CELERY_BROKER_URL: redis://redis:6379/0
+      CELERY_RESULT_BACKEND: redis://redis:6379/0
+      TZ: Asia/Ho_Chi_Minh
+    command: python -m app.services.kafka_consumer
+    depends_on:
+      kafka:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    networks:
+      - ragnet
+      - backend
+    volumes:
+      - ./data/inbox:/app/data/inbox
+      - ./capable-pixel-502006-s9-9c063f70552b.json:/app/capable-pixel-502006-s9-9c063f70552b.json:ro
+
   worker:
     build:
       context: .
@@ -70,6 +124,7 @@ services:
     environment:
       CELERY_BROKER_URL: redis://redis:6379/0
       CELERY_RESULT_BACKEND: redis://redis:6379/0
+      TZ: Asia/Ho_Chi_Minh
     depends_on:
       redis:
         condition: service_healthy
@@ -79,6 +134,39 @@ services:
       - backend
     volumes:
       - ./data/inbox:/app/data/inbox
+      - ./capable-pixel-502006-s9-9c063f70552b.json:/app/capable-pixel-502006-s9-9c063f70552b.json:ro
+
+  # Celery beat: lên lịch chạy RAG Triad Evaluation định kỳ (chấm điểm ngầm).
+  beat:
+    build:
+      context: .
+    container_name: fpt-beat
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      CELERY_BROKER_URL: redis://redis:6379/0
+      CELERY_RESULT_BACKEND: redis://redis:6379/0
+      TZ: Asia/Ho_Chi_Minh
+    depends_on:
+      redis:
+        condition: service_healthy
+    # rm pidfile cũ (tránh lỗi "pidfile exists" khi restart trong cùng container),
+    # rồi exec beat để nó thành PID chính, ghi pidfile phục vụ healthcheck.
+    command: >
+      sh -c "rm -f /tmp/celerybeat.pid &&
+      exec python -m celery -A app.core.celery_app beat --loglevel=info
+      --pidfile=/tmp/celerybeat.pid"
+    healthcheck:
+      # Liveness: pidfile tồn tại (test -f, guard sạch) + PID beat còn sống
+      # (kill -0, builtin của sh — không cần procps). Nhẹ, chạy ~1ms.
+      test: ["CMD-SHELL", "test -f /tmp/celerybeat.pid && kill -0 $$(cat /tmp/celerybeat.pid)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
+    networks:
+      - ragnet
 
   api:
     build:
@@ -91,10 +179,18 @@ services:
       QDRANT_URL: http://qdrant:6333
       OLLAMA_URL: http://ollama:11434
       REDIS_URL: redis://redis:6379/0
+      TZ: Asia/Ho_Chi_Minh
+      # Cache model reranker (fastembed/HuggingFace) → không tải lại khi restart.
+      HF_HOME: /app/.cache/huggingface
+      FASTEMBED_CACHE_PATH: /app/.cache/fastembed
     ports:
       - "8000:8000"
     volumes:
       - ./data/inbox:/app/data/inbox
+      - ./tests:/app/tests
+      - ./src/app:/app/app
+      - model_cache:/app/.cache
+      - ./capable-pixel-502006-s9-9c063f70552b.json:/app/capable-pixel-502006-s9-9c063f70552b.json:ro
     depends_on:
       qdrant:
         condition: service_healthy
@@ -124,14 +220,19 @@ services:
     container_name: fpt-flower
     restart: unless-stopped
     environment:
+      PYTHONPATH: /app
       CELERY_BROKER_URL: redis://redis:6379/0
       CELERY_RESULT_BACKEND: redis://redis:6379/0
       FLOWER_BASIC_AUTH: ${FLOWER_BASIC_AUTH:-admin:admin123}
-    command: celery flower --persistent=True --db=/data/flower_db
+      TZ: Asia/Ho_Chi_Minh
+      CELERY_TIMEZONE: Asia/Ho_Chi_Minh
+      CELERY_ENABLE_UTC: "False"
+    command: celery --config=flower_celeryconfig flower --persistent=True --db=/data/flower_db
     ports:
       - "127.0.0.1:5555:5555"
     volumes:
       - flower_data:/data
+      - ./flower_custom/flower_celeryconfig.py:/app/flower_celeryconfig.py
     networks:
       - ragnet
     depends_on:
@@ -143,6 +244,7 @@ volumes:
   ollama_models:
   redis_data:
   flower_data:
+  model_cache:   # cache model reranker (fastembed/HF) để không tải lại khi restart
 
 networks:
   frontend:

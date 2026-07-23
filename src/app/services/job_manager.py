@@ -1,4 +1,4 @@
-from datetime import datetime, timezone
+from datetime import datetime
 from typing import Any
 
 import redis
@@ -119,15 +119,15 @@ class JobManager:
             )
 
         job.status = new_status
-        job.updated_at = datetime.now(timezone.utc)
+        job.updated_at = datetime.now().astimezone()
 
         if new_status == JobStatus.RUNNING and job.started_at is None:
-            job.started_at = datetime.now(timezone.utc)
+            job.started_at = datetime.now().astimezone()
         elif (
             new_status in {JobStatus.SUCCEEDED, JobStatus.FAILED}
             and job.finished_at is None
         ):
-            job.finished_at = datetime.now(timezone.utc)
+            job.finished_at = datetime.now().astimezone()
         if result is not None:
             job.result = result
         if error is not None:

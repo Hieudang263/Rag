@@ -1,8 +1,10 @@
 import hashlib
 import os
-from datetime import datetime, timezone
+from datetime import datetime
 
 import redis
+
+from app.core.config import settings
 
 LUA_STATE_TRANSITION = """
 local job_key = KEYS[1]
@@ -52,7 +54,9 @@ end
 
 
 def get_redis_client():
-    redis_url = os.environ.get("CELERY_BROKER_URL", "redis://redis:6379/0")
+    redis_url = os.environ.get(
+        "CELERY_BROKER_URL", os.environ.get("REDIS_URL", settings.redis_url)
+    )
     return redis.from_url(redis_url)
 
 
@@ -76,7 +80,7 @@ class JobStore:
         return bool(self._release_lock_script(keys=[lock_key], args=[job_id]))
 
     def _now(self):
-        return datetime.now(timezone.utc).isoformat()
+        return datetime.now().astimezone().isoformat()
 
     def create_job(self, job_id: str, retry_of: str = ""):
         job_data = {

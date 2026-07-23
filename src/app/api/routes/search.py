@@ -27,7 +27,10 @@ router = APIRouter(tags=["search"])
 def search(
     q: str = Query(..., min_length=1, description="Câu truy vấn cần tìm kiếm."),
     top_k: int | None = Query(
-        default=None, gt=0, le=20, description="Số kết quả tối đa (mặc định TOP_K, tối đa 20)."
+        default=None,
+        gt=0,
+        le=20,
+        description="Số kết quả tối đa (mặc định TOP_K, tối đa 20).",
     ),
 ) -> list[SearchResultItem]:
     effective_top_k = top_k if top_k is not None else settings.top_k

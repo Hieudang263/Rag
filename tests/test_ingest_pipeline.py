@@ -5,8 +5,6 @@ và dry_run chỉ bỏ qua bước Upserter (không có side effect lên Qdrant)
 
 from __future__ import annotations
 
-import pytest
-
 from app.services.ingest_pipeline import process_document_file
 
 IDENTITY_V1 = {
@@ -20,11 +18,17 @@ IDENTITY_V2 = {**IDENTITY_V1, "content_hash": "hash-v2"}
 
 class FakeEmbedder:
     def __init__(self):
-        self.calls = 0
+        self.calls = 0  # tổng số text đã nhúng (cả embed lẻ lẫn embed_batch)
+        self.batch_calls = 0  # số lần gọi embed_batch (đo mức gom lô)
 
     def embed(self, text: str) -> list[float]:
         self.calls += 1
         return [0.1, 0.2, 0.3]
+
+    def embed_batch(self, texts: list[str]) -> list[list[float]]:
+        self.batch_calls += 1
+        self.calls += len(texts)
+        return [[0.1, 0.2, 0.3] for _ in texts]
 
 
 class FakeQdrantClient:
@@ -84,7 +88,9 @@ def test_new_file_creates_points_with_full_payload():
 
 def test_unchanged_file_is_skipped_as_duplicate_without_embedding():
     embedder = FakeEmbedder()
-    qdrant = FakeQdrantClient(existing={"content_hash": "hash-v1", "doc_id": "d1", "version": 1})
+    qdrant = FakeQdrantClient(
+        existing={"content_hash": "hash-v1", "doc_id": "d1", "version": 1}
+    )
 
     result = process_document_file(
         source="a.txt",

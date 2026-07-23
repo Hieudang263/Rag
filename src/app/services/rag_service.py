@@ -1,0 +1,391 @@
+import asyncio
+import logging
+import time
+from typing import Any
+
+from app.clients.qdrant_client import QdrantClient
+from app.core.config import settings
+from app.core.http_client import HttpClientManager
+from app.core.ollama_client import OllamaClient
+from app.services.evaluation_service import record_interaction
+from app.services.multi_query_service import MultiQueryService
+from app.services.reranker import apply_rerank
+
+logger = logging.getLogger(__name__)
+
+MAX_CONTEXT_CHARS = 3000
+EMPTY_INDEX_MESSAGE = "Chưa có tài liệu, vui lòng POST /ingest/run trước"
+
+
+class RagService:
+    def __init__(self):
+        self.ollama_url = settings.ollama_url
+        self.model_name = settings.ollama_llm_model
+        self.top_k = settings.top_k
+        self.timeout = 60.0
+        self.multi_query = MultiQueryService()
+
+        self.system_prompt = (
+            "Bạn là một trợ lý ảo chuyên gia. Hãy trả lời câu hỏi của người dùng "
+            "CHỈ DỰA VÀO các ngữ cảnh (context) được cung cấp bên dưới. "
+            "Nếu ngữ cảnh không chứa thông tin để trả lời, "
+            "hãy nói rõ là bạn không biết, "
+            "tuyệt đối KHÔNG ĐƯỢC bịa đặt thông tin (no hallucination)."
+        )
+
+    def _results_to_chunks(self, results: list) -> list[dict[str, Any]]:
+        """
+        Chuyển list[SearchResultItem] về dict dùng chung
+        cho truncate_context/build_prompt.
+        """
+        return [
+            {
+                "chunk_id": r.chunk_id,
+                "doc_id": r.doc_id,
+                "source_file": r.source_file,
+                "text": r.excerpt,
+                "score": r.score,
+            }
+            for r in results
+        ]
+
+    async def _search_chunks(
+        self, question: str, top_k: int
+    ) -> tuple[list[dict[str, Any]], list[str], dict]:
+        """Sử dụng MultiQueryService để lấy kết quả (chạy trong threadpool)."""
+
+        def _sync_search():
+            results, sub_queries, token_usage = self.multi_query.retrieve_and_merge(
+                question, top_k
+            )
+            return self._results_to_chunks(results), sub_queries, token_usage
+
+        return await asyncio.to_thread(_sync_search)
+
+    def _estimate_token_count(self, text: str) -> int:
+        if not text:
+            return 0
+        return len(text) // 4
+
+    def truncate_context(
+        self,
+        chunks: list[dict[str, Any]],
+        question: str,
+        history: list[dict] | None = None,
+        max_tokens: int = 3000,
+    ) -> tuple[list[dict[str, Any]], int]:
+
+        base_prompt = (
+            f"[System Prompt]\n{self.system_prompt}\n\n"
+            f"[Context]\n\n\n"
+            f"[History]\n\n\n"
+            f"[User Question]\n{question}"
+        )
+        current_tokens = self._estimate_token_count(base_prompt)
+
+        if history:
+            for msg in history:
+                current_tokens += self._estimate_token_count(msg.get("content", "")) + 5
+
+        truncated_chunks = []
+        for i, chunk in enumerate(chunks, 1):
+            chunk_text = f"--- Nguồn {i} [{chunk['source_file']}] ---\n{chunk['text']}"
+            delimiter_tokens = (
+                self._estimate_token_count("\n\n") if truncated_chunks else 0
+            )
+            chunk_tokens = self._estimate_token_count(chunk_text) + delimiter_tokens
+
+            if current_tokens + chunk_tokens > max_tokens:
+                logger.info(
+                    "Context window limit reached. "
+                    f"Truncating {len(chunks) - len(truncated_chunks)} chunks."
+                )
+                break
+
+            truncated_chunks.append(chunk)
+            current_tokens += chunk_tokens
+
+        return truncated_chunks, current_tokens
+
+    def build_prompt(
+        self,
+        chunks: list[dict[str, Any]],
+        question: str,
+        history: list[dict] | None = None,
+    ) -> str:
+        context_texts = []
+        for i, c in enumerate(chunks, 1):
+            context_texts.append(f"--- Nguồn {i} [{c['source_file']}] ---\n{c['text']}")
+
+        context_str = (
+            "\n\n".join(context_texts) if context_texts else "Không tìm thấy ngữ cảnh."
+        )
+
+        history_str = ""
+        if history:
+            h_lines = []
+            for msg in history:
+                role = "User" if msg.get("role") == "user" else "AI"
+                h_lines.append(f"{role}: {msg.get('content', '')}")
+            history_str = "[History]\n" + "\n".join(h_lines) + "\n\n"
+
+        prompt = (
+            f"[System Prompt]\n{self.system_prompt}\n\n"
+            f"[Context]\n{context_str}\n\n"
+            f"{history_str}"
+            f"[User Question]\n{question}"
+        )
+        return prompt
+
+    @staticmethod
+    def _build_sources(chunks: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        """3.2.1: mỗi source đủ 5 trường, excerpt là text GỐC của chunk (≤200),
+        KHÔNG do LLM sinh. 3.2.2: sắp xếp giảm dần theo score."""
+        sources = [
+            {
+                "source_file": c["source_file"],
+                "doc_id": c.get("doc_id", ""),
+                "chunk_id": c["chunk_id"],
+                "score": round(c["score"], 4),
+                "excerpt": c.get("text", "")[:200],
+            }
+            for c in chunks
+        ]
+        sources.sort(key=lambda s: s["score"], reverse=True)
+        return sources
+
+    async def ask(
+        self, question: str, history: list[dict] | None = None, top_k: int = 5
+    ) -> tuple[
+        str, list[dict[str, Any]], float, str, dict[str, int], str, float, list[str]
+    ]:
+        guardrail_start_time = time.perf_counter()
+
+        # Task 3.4.1: Graceful empty-index handling — nếu chưa có tài liệu
+        # nào được ingest, trả lời ngay bằng message hướng dẫn, không gọi Ollama.
+        if QdrantClient().count_points() == 0:
+            latency_ms = (time.perf_counter() - guardrail_start_time) * 1000.0
+            return (
+                EMPTY_INDEX_MESSAGE,
+                [],
+                latency_ms,
+                self.model_name,
+                {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0},
+                "no_data",
+                0.0,
+            )
+
+        # Lấy nhiều ứng viên hơn khi bật rerank để cross-encoder chọn lọc.
+        retrieve_k = (
+            settings.rerank_top_n if settings.reranker_type != "none" else top_k
+        )
+        chunks, sub_queries, mq_token_usage = await self._search_chunks(
+            question, retrieve_k
+        )
+
+        # Rerank (cross-encoder) → cắt còn top_k, TRƯỚC guardrail & prompt.
+        chunks = apply_rerank(question, chunks, top_k)
+
+        # Hybrid xếp theo RRF nên chunks[0] chưa chắc có cosine cao nhất → dùng max
+        # cosine làm tín hiệu guardrail (giữ nguyên ý nghĩa chống hallucination).
+        top_score = max((c["score"] for c in chunks), default=0.0)
+        if top_score < settings.rag_min_score:
+            logger.info(
+                f"Guardrail triggered: top_score={top_score} < {settings.rag_min_score}"
+            )
+            latency_ms = (time.perf_counter() - guardrail_start_time) * 1000.0
+            return (
+                "Không tìm thấy thông tin đủ tin cậy trong tài liệu "
+                "để trả lời câu hỏi của bạn.",
+                [],
+                latency_ms,
+                self.model_name,
+                mq_token_usage,
+                "low",
+                top_score,
+                sub_queries,
+            )
+
+        truncated_chunks, estimated_tokens = self.truncate_context(
+            chunks, question, history, max_tokens=3000
+        )
+
+        sources = self._build_sources(truncated_chunks)
+
+        prompt = self.build_prompt(truncated_chunks, question, history)
+
+        answer = ""
+        token_usage = mq_token_usage.copy()
+        payload = {"model": self.model_name, "prompt": prompt, "stream": False}
+
+        try:
+            client = HttpClientManager.get_client()
+            api_start_time = time.perf_counter()
+            response = await client.post(
+                f"{self.ollama_url}/api/generate", json=payload, timeout=self.timeout
+            )
+            response.raise_for_status()
+            api_end_time = time.perf_counter()
+
+            data = response.json()
+            answer = data.get("response", "")
+
+            prompt_eval_count = data.get("prompt_eval_count", 0)
+            eval_count = data.get("eval_count", 0)
+
+            token_usage["prompt_tokens"] = (
+                token_usage.get("prompt_tokens", 0) + prompt_eval_count
+            )
+            token_usage["completion_tokens"] = (
+                token_usage.get("completion_tokens", 0) + eval_count
+            )
+            token_usage["total_tokens"] = (
+                token_usage.get("total_tokens", 0) + prompt_eval_count + eval_count
+            )
+
+        except Exception as e:
+            logger.error(f"Error calling Ollama API: {e}")
+            raise RuntimeError(f"Ollama generation failed: {e}") from e
+
+        latency_ms = (
+            (api_end_time - api_start_time) * 1000.0
+            if "api_end_time" in locals()
+            else (time.perf_counter() - guardrail_start_time) * 1000.0
+        )
+        confidence = "high" if top_score >= 0.8 else "medium"
+
+        # Ghi ngầm lượt RAG vào buffer để RAG Triad chấm điểm định kỳ (best-effort).
+        record_interaction(question, [c["text"] for c in truncated_chunks], answer)
+
+        return (
+            answer,
+            sources,
+            latency_ms,
+            self.model_name,
+            token_usage,
+            confidence,
+            top_score,
+            sub_queries,
+        )
+
+    def ask_stream(
+        self,
+        question: str,
+        session_id: str | None = None,
+        history: list[dict] | None = None,
+        top_k: int = 5,
+    ) -> Any:
+        """
+        Streaming pipeline: Trả về Generator yield các dòng Server-Sent Events (SSE).
+        Sử dụng cho endpoint /rag/stream.
+        """
+        import json
+
+        from app.services.memory_service import MemoryService
+
+        start_time = time.perf_counter()
+
+        retrieve_k = (
+            settings.rerank_top_n if settings.reranker_type != "none" else top_k
+        )
+        results, sub_queries, mq_token_usage = self.multi_query.retrieve_and_merge(
+            question, retrieve_k
+        )
+        chunks = self._results_to_chunks(results)
+
+        # Rerank (cross-encoder) → cắt còn top_k, TRƯỚC guardrail & prompt.
+        chunks = apply_rerank(question, chunks, top_k)
+
+        # Hybrid xếp theo RRF nên chunks[0] chưa chắc có cosine cao nhất → dùng max
+        # cosine làm tín hiệu guardrail (giữ nguyên ý nghĩa chống hallucination).
+        top_score = max((c["score"] for c in chunks), default=0.0)
+        if top_score < settings.rag_min_score:
+            logger.info(
+                "Guardrail block: top_score %.4f < %.4f",
+                top_score,
+                settings.rag_min_score,
+            )
+            answer = "Tôi không tìm thấy thông tin này trong tài liệu."
+            payload = {
+                "content": answer,
+                "is_final": True,
+                "sources": [],
+                "sub_queries": sub_queries,
+            }
+            yield f"data: {json.dumps(payload, ensure_ascii=False)}\n\n"
+            if session_id:
+                MemoryService().add_turn(session_id, question, answer)
+            return
+
+        truncated_chunks, _ = self.truncate_context(
+            chunks, question, history, max_tokens=3000
+        )
+        sources = self._build_sources(truncated_chunks)
+        prompt = self.build_prompt(truncated_chunks, question, history)
+
+        payload = {
+            "model": self.model_name,
+            "prompt": prompt,
+            "stream": True,
+        }
+
+        full_answer = []
+        try:
+            for chunk_data in OllamaClient.stream_generate(payload):
+                response_text = chunk_data.get("response", "")
+                full_answer.append(response_text)
+
+                if chunk_data.get("done", False):
+                    prompt_tokens = chunk_data.get("prompt_eval_count", 0)
+                    completion_tokens = chunk_data.get("eval_count", 0)
+                    token_usage = {
+                        "prompt_tokens": mq_token_usage.get("prompt_tokens", 0)
+                        + prompt_tokens,
+                        "completion_tokens": mq_token_usage.get("completion_tokens", 0)
+                        + completion_tokens,
+                        "total_tokens": mq_token_usage.get("total_tokens", 0)
+                        + prompt_tokens
+                        + completion_tokens,
+                    }
+                    latency_ms = (time.perf_counter() - start_time) * 1000.0
+
+                    final_payload = {
+                        "content": response_text,
+                        "is_final": True,
+                        "sources": sources,
+                        "sub_queries": sub_queries,
+                        "token_usage": token_usage,
+                        "latency_ms": latency_ms,
+                    }
+                    yield f"data: {json.dumps(final_payload, ensure_ascii=False)}\n\n"
+
+                    final_text = "".join(full_answer)
+                    if session_id:
+                        MemoryService().add_turn(session_id, question, final_text)
+                    # Ghi ngầm lượt RAG cho RAG Triad (best-effort).
+                    record_interaction(
+                        question,
+                        [c["text"] for c in truncated_chunks],
+                        final_text,
+                    )
+                else:
+                    chunk_payload = {
+                        "content": response_text,
+                        "is_final": False,
+                    }
+                    yield f"data: {json.dumps(chunk_payload, ensure_ascii=False)}\n\n"
+
+        except Exception:
+            logger.exception("RAG stream generate failed")
+            yield (
+                "data: "
+                + json.dumps(
+                    {
+                        "content": "Lỗi kết nối AI",
+                        "is_error": True,
+                        "is_final": True,
+                    },
+                    ensure_ascii=False,
+                )
+                + "\n\n"
+            )
