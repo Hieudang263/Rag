@@ -30,13 +30,13 @@ services:
     networks:
       - backend
       - frontend # Cho phép Ollama kết nối Internet để tải mô hình
-    deploy:
-      resources:
-        reservations:
-          devices:
-            - driver: nvidia
-              count: all
-              capabilities: [gpu]
+    # deploy:
+    #   resources:
+    #     reservations:
+    #       devices:
+    #         - driver: nvidia
+    #           count: all
+    #           capabilities: [gpu]
     healthcheck:
       test: ["CMD-SHELL", "bash -c 'cat < /dev/null > /dev/tcp/127.0.0.1/11434'"]
       interval: 20s
@@ -112,7 +112,9 @@ services:
       - backend
     volumes:
       - ./data/inbox:/app/data/inbox
+      - ./src/app:/app/app
       - ./capable-pixel-502006-s9-9c063f70552b.json:/app/capable-pixel-502006-s9-9c063f70552b.json:ro
+      - ./config/rclone.conf:/root/.config/rclone/rclone.conf:ro
 
   worker:
     build:
@@ -134,7 +136,9 @@ services:
       - backend
     volumes:
       - ./data/inbox:/app/data/inbox
+      - ./src/app:/app/app
       - ./capable-pixel-502006-s9-9c063f70552b.json:/app/capable-pixel-502006-s9-9c063f70552b.json:ro
+      - ./config/rclone.conf:/root/.config/rclone/rclone.conf:ro
 
   # Celery beat: lên lịch chạy RAG Triad Evaluation định kỳ (chấm điểm ngầm).
   beat:
@@ -191,6 +195,7 @@ services:
       - ./src/app:/app/app
       - model_cache:/app/.cache
       - ./capable-pixel-502006-s9-9c063f70552b.json:/app/capable-pixel-502006-s9-9c063f70552b.json:ro
+      - ./config/rclone.conf:/root/.config/rclone/rclone.conf:ro
     depends_on:
       qdrant:
         condition: service_healthy

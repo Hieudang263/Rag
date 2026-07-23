@@ -186,9 +186,9 @@ fmt:
 	@python3 -m ruff format src tests
 	@python3 -m ruff check --fix src tests
 
-## sync-gdrive: Đồng bộ file từ Google Drive về inbox và kích hoạt ingestion
+## sync-gdrive: Đồng bộ file từ Google Drive về inbox (ví dụ: make sync-gdrive FOLDER_ID=xxx)
 sync-gdrive:
-	@poetry run python scripts/sync_gdrive.py
+	@poetry run python scripts/sync_gdrive.py $(FOLDER_ID)
 
 ## clean: Dừng & xoá container KÈM volume (MẤT dữ liệu Qdrant/Redis)
 clean:

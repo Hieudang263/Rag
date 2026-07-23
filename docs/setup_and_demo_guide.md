@@ -167,18 +167,18 @@ curl -s http://localhost:8000/jobs/<job_id> | python3 -m json.tool
 ```
 *(Tùy chọn) Chạy script E2E tự động: `bash scripts/test_e2e_async.sh`*
 
-### Bước 3b: Đồng bộ & Nạp tự động từ Google Drive (Google Drive Sync Connector)
-**Tính năng:** Tải đệ quy toàn bộ tài liệu từ Google Drive (`GDRIVE_FOLDER_ID`) về `data/inbox/` qua Service Account và tự động bắn Kafka Event kích hoạt Ingestion Pipeline.
+### Bước 3b: Đồng bộ & Nạp tự động từ Google Drive (Google Drive Sync Connector bằng Rclone)
+**Tính năng:** Tải đệ quy toàn bộ tài liệu từ Google Drive (`GDRIVE_FOLDER_ID`) về `data/inbox/gdrive/` qua Rclone CLI (mount file `./config/rclone.conf`) và tự động bắn Kafka Event kích hoạt Ingestion Pipeline + Purge Vector nếu file bị xóa.
 
 ```bash
-# 1. Kích hoạt đồng bộ bằng 1 câu lệnh Makefile duy nhất (khuyên dùng)
+# 1. Kích hoạt đồng bộ bằng Makefile (dùng Folder ID mặc định trong .env):
 make sync-gdrive
 
-# 2. Hoặc kích hoạt qua REST API:
-curl -X POST http://localhost:8000/ingest/gdrive
+# 2. Hoặc truyền trực tiếp FOLDER_ID tùy chỉnh:
+make sync-gdrive FOLDER_ID=12RVkpFhAmcMjs50-25Xj_BV7-wLSVjqW
 
-# 3. Hoặc chạy script CLI Python:
-poetry run python scripts/sync_gdrive.py
+# 3. Hoặc chạy script CLI Python trực tiếp:
+poetry run python scripts/sync_gdrive.py <folder_id>
 ```
 
 ### Bước 4: Tìm kiếm ngữ nghĩa (Vector Search — Sprint 2, task 2.7)
@@ -314,11 +314,11 @@ Dưới đây là danh sách các tính năng **đã được implement thành c
 - **Dead Letter Queue (DLQ):** Tự động chuyển các tin nhắn bị lỗi/hỏng JSON sang topic `document-ingestion-dlq`.
 - **FastAPI Producer Ingress:** Endpoint `POST /ingest/run` đóng vai trò Producer đẩy event vào Kafka, và endpoint `POST /ingest/event` hỗ trợ nhận webhook từ S3/CDC.
 
-### Google Drive Sync Connector (Tích hợp Service Account)
-- **Xác thực linh hoạt (Dual Auth):** Ưu tiên nạp key từ file `.json` local (chặn commit qua `.gitignore`); tự động fallback sang chuỗi JSON/Base64 trong biến môi trường `GDRIVE_SERVICE_ACCOUNT_JSON` (phù hợp chia sẻ cho team/CI-CD).
-- **Đồng bộ đệ quy & Chống nạp trùng:** Quét đệ quy toàn bộ file/subfolder từ Google Drive (`GDRIVE_FOLDER_ID`), tải về `data/inbox/` và tự động kích hoạt nạp Ingestion vào Qdrant DB.
-- **Trigger đa dạng:** Hỗ trợ lệnh một-chạm `make sync-gdrive`, API `POST /ingest/gdrive`, và lịch chạy ngầm định kỳ qua Celery Beat.
-- **Graceful Fallback:** Nếu thiếu credentials hoặc `GDRIVE_ENABLED=false`, hệ thống tự động bỏ qua an toàn mà không làm crash ứng dụng.
+### Google Drive Sync Connector (Tích hợp Rclone & Reconciliation Engine)
+- **Tối ưu hiệu năng bằng Rclone:** Sử dụng Rclone binary mạnh mẽ để đồng bộ đa luồng đệ quy toàn bộ file/subfolder từ Google Drive (`GDRIVE_FOLDER_ID`) về `data/inbox/gdrive/`. Cấu hình Rclone được mount từ `./config/rclone.conf` vào container.
+- **Pre/Post-Sync Vector Reconciliation:** Tự động phát hiện các file bị xóa trên Google Drive bằng thuật toán so sánh tập hợp file trước/sau khi Rclone chạy, từ đó gọi `QdrantClient` gỡ bỏ sạch sẽ các vector tương ứng.
+- **Trigger đa dạng:** Hỗ trợ lệnh một-chạm `make sync-gdrive` (có thể truyền `FOLDER_ID=...`), API `POST /ingest/gdrive`, và lịch chạy ngầm định kỳ qua Celery Beat.
+- **Graceful Fallback:** Nếu thiếu `rclone.conf` hoặc `GDRIVE_ENABLED=false`, hệ thống tự động bỏ qua an toàn mà không làm crash ứng dụng.
 
 ---
 

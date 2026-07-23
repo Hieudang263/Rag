@@ -211,6 +211,35 @@ class QdrantClient:
         except URLError as exc:
             raise RuntimeError(f"Qdrant unreachable: {exc.reason}") from exc
 
+    def get_all_sources(self, prefix: str = "") -> set[str]:
+        """Lấy tất cả các unique source_file hiện có trong Qdrant collection."""
+        sources = set()
+        next_offset = None
+        while True:
+            body: dict[str, Any] = {
+                "limit": 100,
+                "with_payload": ["source_file"],
+                "with_vector": False,
+            }
+            if next_offset:
+                body["offset"] = next_offset
+            try:
+                resp = self._request(
+                    "POST", f"/collections/{self.collection}/points/scroll", body
+                )
+            except Exception:
+                break
+            result = resp.get("result", {})
+            points = result.get("points", [])
+            for p in points:
+                src = p.get("payload", {}).get("source_file")
+                if src and (not prefix or src.startswith(prefix)):
+                    sources.add(src)
+            next_offset = result.get("next_page_offset")
+            if not next_offset or not points:
+                break
+        return sources
+
     def _query(self, body: dict) -> list[dict]:
         """Gọi Query API (/points/query) và chuẩn hoá về list điểm.
         Trả về ``[]`` nếu collection chưa tồn tại."""

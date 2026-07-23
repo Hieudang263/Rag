@@ -2,26 +2,19 @@
 Google Drive Sync Service
 =========================
 Đồng bộ đệ quy tài liệu từ Google Drive về thư mục local inbox
-thông qua Google Service Account.
+thông qua Rclone.
 """
 
 from __future__ import annotations
 
-import io
-import json
 import logging
+import subprocess
 from pathlib import Path
 from typing import Any
-
-from google.oauth2 import service_account
-from googleapiclient.discovery import build
-from googleapiclient.http import MediaIoBaseDownload
 
 from app.core.config import settings
 
 logger = logging.getLogger(__name__)
-
-SCOPES = ["https://www.googleapis.com/auth/drive.readonly"]
 
 SUPPORTED_EXTENSIONS = {
     ".pdf",
@@ -36,93 +29,34 @@ SUPPORTED_EXTENSIONS = {
     ".bmp",
 }
 
-# Google Workspace Native MIME types export mapping
-GOOGLE_MIME_EXPORTS = {
-    "application/vnd.google-apps.document": (
-        "application/pdf",
-        ".pdf",
-    ),
-    "application/vnd.google-apps.spreadsheet": (
-        "text/csv",
-        ".csv",
-    ),
-}
-
 
 class GoogleDriveSyncService:
     def __init__(self) -> None:
-        self.creds = self._load_credentials()
-        self.service = (
-            build("drive", "v3", credentials=self.creds) if self.creds else None
-        )
+        pass
 
-    def _load_credentials(self) -> service_account.Credentials | None:
-        """
-        Nạp credentials theo thứ tự ưu tiên:
-        1. File JSON theo settings.gdrive_credentials_path
-        2. Chuỗi JSON từ settings.gdrive_service_account_json (env var)
-        """
-        key_path = Path(settings.gdrive_credentials_path)
-        if not key_path.is_absolute():
-            # Nếu chạy trong Docker, thư mục gốc là /app
-            if Path("/app").exists():
-                project_root = Path("/app")
-            else:
-                # Nếu chạy local, lùi 4 cấp để ra root project
-                # (vượt qua src/app/services/)
-                project_root = Path(__file__).parent.parent.parent.parent
-            key_path = project_root / settings.gdrive_credentials_path
-
-        if key_path.exists():
-            logger.info("Nạp Google Drive credentials từ file: %s", key_path)
-            try:
-                return service_account.Credentials.from_service_account_file(
-                    str(key_path), scopes=SCOPES
-                )
-            except Exception as exc:
-                logger.error(
-                    "Không thể đọc credentials từ file '%s': %s", key_path, exc
-                )
-                return None
-
-        if settings.gdrive_service_account_json:
-            logger.info("Nạp Google Drive credentials từ biến môi trường JSON")
-            try:
-                info = json.loads(settings.gdrive_service_account_json)
-                return service_account.Credentials.from_service_account_info(
-                    info, scopes=SCOPES
-                )
-            except json.JSONDecodeError as exc:
-                logger.error("GDRIVE_SERVICE_ACCOUNT_JSON không hợp lệ: %s", exc)
-                return None
-
-        logger.warning(
-            "Không tìm thấy Google Drive credentials (file '%s' hoặc biến env).",
-            settings.gdrive_credentials_path,
-        )
-        return None
+    def _get_local_files(self, directory: Path) -> set[Path]:
+        """Lấy danh sách các file được hỗ trợ trong thư mục."""
+        files = set()
+        if not directory.exists():
+            return files
+        for path in directory.rglob("*"):
+            if path.is_file() and path.suffix.lower() in SUPPORTED_EXTENSIONS:
+                files.add(path.resolve())
+        return files
 
     def sync_folder(
         self, folder_id: str | None = None, target_dir: str | None = None
     ) -> dict[str, Any]:
         """
-        Đồng bộ toàn bộ file từ Google Drive folder về target_dir.
+        Đồng bộ toàn bộ file từ Google Drive folder về target_dir bằng rclone.
         """
-        if not self.service:
-            logger.error("Google Drive Service chưa được khởi tạo (thiếu credentials).")
-            return {
-                "status": "error",
-                "message": "Missing credentials",
-                "files_downloaded": 0,
-            }
-
         target_folder_id = folder_id or settings.gdrive_folder_id
         if not target_folder_id:
             logger.error("GDRIVE_FOLDER_ID chưa được cấu hình.")
             return {
                 "status": "error",
                 "message": "Missing folder_id",
-                "files_downloaded": 0,
+                "downloaded": 0,
             }
 
         destination_path = Path(target_dir or settings.ingest_folder) / "gdrive"
@@ -132,54 +66,86 @@ class GoogleDriveSyncService:
 
         destination_path.mkdir(parents=True, exist_ok=True)
 
-        downloaded_count = 0
-        skipped_count = 0
-        failed_count = 0
-        deleted_count = 0
+        logger.info(
+            "Bắt đầu đồng bộ Google Drive Folder ID: %s bằng Rclone", target_folder_id
+        )
 
-        logger.info("Bắt đầu đồng bộ Google Drive Folder ID: %s", target_folder_id)
+        # Lấy danh sách file trước khi đồng bộ (dùng để detect file bị xóa)
+        pre_sync_files = self._get_local_files(destination_path)
+
+        # Chạy rclone
+        # Lưu ý: Remote config trong rclone.conf cần được đặt tên là 'gdrive'
+        cmd = [
+            "rclone",
+            "sync",
+            "gdrive:",
+            str(destination_path),
+            "--drive-root-folder-id",
+            target_folder_id,
+            "--drive-export-formats",
+            "pdf,csv,docx,xlsx",
+            "-v",
+        ]
 
         try:
-            active_drive_files: set[Path] = set()
-            downloaded_count, skipped_count, failed_count = self._sync_recursive(
-                parent_id=target_folder_id,
-                current_local_dir=destination_path,
-                active_drive_files=active_drive_files,
-            )
-
-            # Kích hoạt lại tính năng xóa nhưng CHỈ XÓA bên trong data/inbox/gdrive
-            deleted_count = self._reconcile_deletions(
-                destination_path, active_drive_files
-            )
-            return {
-                "status": "success",
-                "folder_id": target_folder_id,
-                "downloaded": downloaded_count,
-                "skipped": skipped_count,
-                "deleted": deleted_count,
-                "failed": failed_count,
-            }
-        except Exception as exc:
-            logger.error("Lỗi trong quá trình đồng bộ Google Drive: %s", exc)
+            # Chạy rclone và chờ kết quả
+            result = subprocess.run(cmd, capture_output=True, text=True, check=True)
+            logger.debug("Rclone output:\n%s", result.stderr)
+        except subprocess.CalledProcessError as exc:
+            logger.error("Lỗi khi chạy rclone: %s\nOutput: %s", exc, exc.stderr)
             return {
                 "status": "error",
-                "message": str(exc),
-                "downloaded": downloaded_count,
-                "skipped": skipped_count,
-                "deleted": deleted_count,
-                "failed": failed_count,
+                "message": f"Rclone error: {exc.stderr}",
+                "downloaded": 0,
+                "skipped": 0,
+                "deleted": 0,
+                "failed": 1,
+            }
+        except FileNotFoundError:
+            logger.error("Không tìm thấy lệnh rclone. Vui lòng cài đặt rclone.")
+            return {
+                "status": "error",
+                "message": "rclone command not found",
+                "downloaded": 0,
+                "skipped": 0,
+                "deleted": 0,
+                "failed": 1,
             }
 
-    def _reconcile_deletions(self, root_dir: Path, active_files: set[Path]) -> int:
-        """
-        Xóa các tệp local và purge vector trong Qdrant
-        nếu tệp đó không còn tồn tại trên Google Drive.
-        """
-        deleted_count = 0
-        if not root_dir.exists():
-            return 0
+        # Lấy danh sách file sau khi đồng bộ
+        post_sync_files = self._get_local_files(destination_path)
 
-        # Nạp QdrantClient để xóa vector nếu khả dụng
+        # Tìm các file bị xóa bởi rclone (có trong pre_sync nhưng vắng trong post_sync)
+        deleted_files = pre_sync_files - post_sync_files
+
+        # Gọi QdrantClient purge vector (bao gồm vector mồ côi)
+        deleted_count = self._reconcile_deletions(
+            deleted_files, destination_path, post_sync_files
+        )
+
+        # Đếm số lượng thay đổi cơ bản
+        new_files_count = len(post_sync_files - pre_sync_files)
+        skipped_count = len(post_sync_files.intersection(pre_sync_files))
+
+        return {
+            "status": "success",
+            "folder_id": target_folder_id,
+            "downloaded": new_files_count,
+            "skipped": skipped_count,
+            "deleted": deleted_count,
+            "failed": 0,
+        }
+
+    def _reconcile_deletions(
+        self,
+        deleted_files: set[Path],
+        destination_path: Path,
+        post_sync_files: set[Path] | None = None,
+    ) -> int:
+        """
+        Gọi lệnh purge vector trong Qdrant cho các file đã bị rclone xóa
+        hoặc các vector mồ côi không còn tồn tại trên local.
+        """
         qdrant_client = None
         try:
             from app.clients.qdrant_client import QdrantClient
@@ -188,155 +154,54 @@ class GoogleDriveSyncService:
         except Exception as exc:
             logger.warning("Không thể nạp QdrantClient để xóa vector: %s", exc)
 
-        for path in list(root_dir.rglob("*")):
-            if path.is_file():
-                ext = path.suffix.lower()
-                if ext in SUPPORTED_EXTENSIONS:
-                    resolved_path = path.resolve()
-                    if resolved_path not in active_files:
+        ingest_root = destination_path.parent  # /app/data/inbox
+
+        active_rel_sources = set()
+        if post_sync_files:
+            for p in post_sync_files:
+                try:
+                    active_rel_sources.add(str(p.relative_to(ingest_root)))
+                except ValueError:
+                    active_rel_sources.add(p.name)
+
+        sources_to_purge = set()
+        unique_deleted_files = set()
+
+        # 1. Các file bị xóa trực tiếp trong đợt sync này
+        for path in deleted_files:
+            unique_deleted_files.add(path.name)
+            try:
+                rel_src = str(path.relative_to(ingest_root))
+            except ValueError:
+                rel_src = str(path)
+            sources_to_purge.add(rel_src)
+            sources_to_purge.add(str(path))
+            sources_to_purge.add(path.name)
+
+        # 2. Reconcile với tất cả vector đang có trong Qdrant thuộc namespace gdrive/
+        if qdrant_client:
+            try:
+                indexed_gdrive_sources = qdrant_client.get_all_sources(prefix="gdrive/")
+                for indexed_src in indexed_gdrive_sources:
+                    if indexed_src not in active_rel_sources:
                         logger.info(
-                            "Phát hiện file đã bị xóa trên Google Drive: %s. "
-                            "Tiến hành xóa local và purge vector Qdrant...",
-                            path,
+                            "Phát hiện vector mồ côi trong Qdrant: '%s'. Purge...",
+                            indexed_src,
                         )
-                        # 1. Purge vector points trong Qdrant DB
-                        if qdrant_client:
-                            try:
-                                qdrant_client.delete_by_source(str(path))
-                                logger.info(
-                                    "Đã xóa vector của file '%s' trong Qdrant.", path
-                                )
-                            except Exception as exc:
-                                logger.warning(
-                                    "Không thể xóa vector của file '%s' "
-                                    "trong Qdrant: %s",
-                                    path,
-                                    exc,
-                                )
+                        sources_to_purge.add(indexed_src)
+                        unique_deleted_files.add(indexed_src.split("/")[-1])
+            except Exception as exc:
+                logger.warning("Không thể quét danh sách source trong Qdrant: %s", exc)
 
-                        # 2. Xóa file local
-                        try:
-                            path.unlink()
-                            deleted_count += 1
-                        except Exception as exc:
-                            logger.error("Xóa file local '%s' thất bại: %s", path, exc)
+        if not sources_to_purge:
+            return 0
 
-        # Xóa các thư mục con rỗng còn sót lại
-        for path in sorted(root_dir.rglob("*"), reverse=True):
-            if path.is_dir() and not any(path.iterdir()):
+        for src in sources_to_purge:
+            if qdrant_client:
                 try:
-                    path.rmdir()
-                except Exception:
-                    pass
-
-        return deleted_count
-
-    def _sync_recursive(
-        self,
-        parent_id: str,
-        current_local_dir: Path,
-        active_drive_files: set[Path],
-    ) -> tuple[int, int, int]:
-        """Duyệt đệ quy và tải toàn bộ file/subfolder."""
-        downloaded = 0
-        skipped = 0
-        failed = 0
-
-        query = f"'{parent_id}' in parents and trashed = false"
-        page_token = None
-
-        while True:
-            response = (
-                self.service.files()
-                .list(
-                    q=query,
-                    spaces="drive",
-                    fields=(
-                        "nextPageToken, files(id, name, mimeType, md5Checksum, size)"
-                    ),
-                    pageToken=page_token,
-                )
-                .execute()
-            )
-
-            items = response.get("files", [])
-            for item in items:
-                file_id = item["id"]
-                name = item["name"]
-                mime_type = item["mimeType"]
-
-                # Nếu là folder -> Duyệt đệ quy
-                if mime_type == "application/vnd.google-apps.folder":
-                    sub_dir = current_local_dir / name
-                    sub_dir.mkdir(parents=True, exist_ok=True)
-                    d, s, f = self._sync_recursive(file_id, sub_dir, active_drive_files)
-                    downloaded += d
-                    skipped += s
-                    failed += f
-                    continue
-
-                # Nếu là file -> Tải về nếu hợp lệ
-                try:
-                    file_path, res = self._download_file(item, current_local_dir)
-                    if file_path:
-                        active_drive_files.add(file_path.resolve())
-                    if res == "downloaded":
-                        downloaded += 1
-                    elif res == "skipped":
-                        skipped += 1
+                    qdrant_client.delete_by_source(src)
+                    logger.info("Đã xóa vector của source_file '%s' trong Qdrant.", src)
                 except Exception as exc:
-                    logger.error("Tải file '%s' (%s) thất bại: %s", name, file_id, exc)
-                    failed += 1
+                    logger.warning("Lỗi xóa vector '%s': %s", src, exc)
 
-            page_token = response.get("nextPageToken", None)
-            if not page_token:
-                break
-
-        return downloaded, skipped, failed
-
-    def _download_file(self, item: dict, local_dir: Path) -> tuple[Path | None, str]:
-        """Tải 1 file cụ thể về ổ cứng."""
-        file_id = item["id"]
-        name = item["name"]
-        mime_type = item["mimeType"]
-
-        local_file_path = local_dir / name
-
-        # Xử lý Google Workspace docs/sheets (export sang pdf/csv)
-        export_mime = None
-        if mime_type in GOOGLE_MIME_EXPORTS:
-            export_mime, ext = GOOGLE_MIME_EXPORTS[mime_type]
-            if not name.endswith(ext):
-                name += ext
-            local_file_path = local_dir / name
-
-        ext = local_file_path.suffix.lower()
-        if ext not in SUPPORTED_EXTENSIONS:
-            logger.debug("Bỏ qua file '%s' không đúng định dạng hỗ trợ (%s)", name, ext)
-            return None, "skipped"
-
-        # Tải file từ Drive
-        if export_mime:
-            request = self.service.files().export_media(
-                fileId=file_id, mimeType=export_mime
-            )
-        else:
-            request = self.service.files().get_media(fileId=file_id)
-
-        fh = io.BytesIO()
-        downloader = MediaIoBaseDownload(fh, request)
-        done = False
-        while not done:
-            _, done = downloader.next_chunk()
-
-        content = fh.getvalue()
-
-        # Kiểm tra nếu file local đã có sẵn và nội dung y hệt -> Skip
-        if local_file_path.exists():
-            if local_file_path.read_bytes() == content:
-                logger.debug("File '%s' đã tồn tại và không thay đổi → Skip", name)
-                return local_file_path, "skipped"
-
-        local_file_path.write_bytes(content)
-        logger.info("Đã đồng bộ file từ Google Drive: %s", local_file_path)
-        return local_file_path, "downloaded"
+        return len(unique_deleted_files)
