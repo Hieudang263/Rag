@@ -230,6 +230,23 @@ class JobStore:
                 if folder_path:
                     self.release_folder_lock(folder_path, job_id)
 
+    def set_file_status(self, job_id: str, filename: str, status: str) -> None:
+        """Lưu/cập nhật trạng thái của từng file trong job."""
+        if not job_id or not filename:
+            return
+        files_key = f"job_files:{job_id}"
+        self.redis.hset(files_key, filename, status)
+        self.redis.expire(files_key, 86400)
+
+    def get_job_files(self, job_id: str) -> dict[str, str]:
+        """Lấy toàn bộ danh sách trạng thái từng file của một job."""
+        if not job_id:
+            return {}
+        data = self.redis.hgetall(f"job_files:{job_id}")
+        if not data:
+            return {}
+        return {k.decode("utf-8"): v.decode("utf-8") for k, v in data.items()}
+
     def get_job(self, job_id: str) -> dict | None:
         data = self.redis.hgetall(f"job:{job_id}")
         if not data:
@@ -266,6 +283,14 @@ class JobStore:
                 jobs.append(job_info)
         jobs.sort(key=lambda j: j.get("created_at", ""), reverse=True)
         return jobs
+
+    def has_running_jobs(self, prefix: str = "") -> bool:
+        """Kiểm tra có job nào đang running hoặc queued không."""
+        for key in self.redis.scan_iter(f"job:{prefix}*"):
+            status = self.redis.hget(key, "status")
+            if status and status.decode("utf-8") in ("running", "queued"):
+                return True
+        return False
 
 
 job_store = JobStore()

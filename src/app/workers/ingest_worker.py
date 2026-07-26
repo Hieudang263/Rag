@@ -194,6 +194,17 @@ class IngestWorker:
             return "updated"
         return "skipped"  # skipped_duplicate / skipped_empty
 
+    @staticmethod
+    def _clear_in_flight(source_path: str) -> None:
+        """Xóa cờ in_flight trong Redis sau khi xử lý xong (hoặc đẩy DLQ)."""
+        if source_path.startswith("gdrive/"):
+            rel_path = source_path[len("gdrive/") :]
+            try:
+                job_store.redis.delete(f"gdrive:in_flight:{rel_path}")
+                logger.debug("Đã xóa cờ in_flight cho '%s'", rel_path)
+            except Exception as exc:
+                logger.warning("Lỗi xóa cờ in_flight '%s': %s", rel_path, exc)
+
     async def _process_one(self, msg: Any) -> bool:
         """Xử lý 1 message, KHÔNG commit. Trả ``True`` nếu AN TOÀN để commit (đã nạp
         xong hoặc đã chủ động đẩy DLQ), ``False`` nếu gặp lỗi NGOÀI dự kiến (Kafka/DLQ
@@ -208,6 +219,14 @@ class IngestWorker:
                 msg.value.decode("utf-8", errors="ignore"), f"Invalid event: {exc}"
             )
             return True
+
+        filename = (
+            event.source_path[len("gdrive/") :]
+            if event.source_path.startswith("gdrive/")
+            else event.source_path
+        )
+        if event.job_id:
+            job_store.set_file_status(event.job_id, filename, "processing")
 
         result_label = "failed"
         try:
@@ -234,12 +253,15 @@ class IngestWorker:
 
             # 3. Cộng dồn counter job (chỉ khi event thuộc 1 batch job)
             if event.job_id:
+                job_store.set_file_status(event.job_id, filename, result_label)
                 await asyncio.to_thread(
                     job_store.increment_and_maybe_finalize,
                     event.job_id,
                     result_label,
                     settings.ingest_folder,
                 )
+            # 4. Xóa cờ in_flight khi đã xử lý xong hoặc đẩy sang DLQ
+            self._clear_in_flight(event.source_path)
             return True
 
         except Exception as exc:  # noqa: BLE001 - lỗi ngoài dự kiến (vd Kafka/DLQ hỏng)

@@ -8,6 +8,11 @@ from app.core.job_store import job_store
 router = APIRouter(prefix="/jobs", tags=["jobs"])
 
 
+class JobFileStatus(BaseModel):
+    filename: str
+    status: str
+
+
 class JobDetailResponse(BaseModel):
     job_id: str
     status: str
@@ -21,6 +26,13 @@ class JobDetailResponse(BaseModel):
     docs_skipped: int = 0
     docs_updated: int = 0
     error_message: str | None = None
+    files: list[JobFileStatus] = []
+
+
+class JobFilesResponse(BaseModel):
+    job_id: str
+    total_files: int
+    files: list[JobFileStatus]
 
 
 class JobListResponse(BaseModel):
@@ -30,7 +42,7 @@ class JobListResponse(BaseModel):
     offset: int
 
 
-def map_job_info(job_info: dict) -> JobDetailResponse:
+def map_job_info(job_info: dict, include_files: bool = False) -> JobDetailResponse:
     # Handle datetime conversion for optional fields which might be empty string
     started_at = None
     if job_info.get("started_at"):
@@ -39,6 +51,13 @@ def map_job_info(job_info: dict) -> JobDetailResponse:
     finished_at = None
     if job_info.get("finished_at"):
         finished_at = datetime.fromisoformat(job_info["finished_at"])
+
+    files: list[JobFileStatus] = []
+    if include_files:
+        files_map = job_store.get_job_files(job_info["job_id"])
+        files = [
+            JobFileStatus(filename=f, status=s) for f, s in sorted(files_map.items())
+        ]
 
     return JobDetailResponse(
         job_id=job_info["job_id"],
@@ -53,6 +72,7 @@ def map_job_info(job_info: dict) -> JobDetailResponse:
         docs_skipped=job_info.get("docs_skipped", 0),
         docs_updated=job_info.get("docs_updated", 0),
         error_message=job_info.get("error_message") or None,
+        files=files,
     )
 
 
@@ -88,7 +108,7 @@ def list_jobs(
     response_model=JobDetailResponse,
     status_code=status.HTTP_200_OK,
     summary="Lấy thông tin chi tiết tác vụ",
-    description="Trả về JSON gồm 10 trường thông tin chi tiết của một job.",
+    description="Trả về JSON thông tin chi tiết job kèm danh sách file.",
 )
 def get_job(job_id: str) -> JobDetailResponse:
     job = job_store.get_job(job_id)
@@ -97,7 +117,30 @@ def get_job(job_id: str) -> JobDetailResponse:
             status_code=status.HTTP_404_NOT_FOUND, detail=f"Job {job_id} not found."
         )
 
-    return map_job_info(job)
+    return map_job_info(job, include_files=True)
+
+
+@router.get(
+    "/{job_id}/files",
+    response_model=JobFilesResponse,
+    status_code=status.HTTP_200_OK,
+    summary="Lấy trạng thái chi tiết của từng file trong tác vụ",
+    description="Trả về danh sách từng file trong job kèm trạng thái xử lý.",
+)
+def get_job_files(job_id: str) -> JobFilesResponse:
+    job = job_store.get_job(job_id)
+    if not job:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND, detail=f"Job {job_id} not found."
+        )
+
+    files_map = job_store.get_job_files(job_id)
+    files = [JobFileStatus(filename=f, status=s) for f, s in sorted(files_map.items())]
+    return JobFilesResponse(
+        job_id=job_id,
+        total_files=len(files),
+        files=files,
+    )
 
 
 class RetryJobResponse(BaseModel):

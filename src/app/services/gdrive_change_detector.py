@@ -22,12 +22,13 @@ from __future__ import annotations
 import json
 import logging
 import subprocess
+import time
 from typing import NamedTuple
 
 from app.clients.kafka_client import kafka_producer
 from app.clients.qdrant_client import QdrantClient, make_doc_id
 from app.core.config import settings
-from app.core.job_store import get_redis_client
+from app.core.job_store import get_redis_client, job_store
 from app.schemas.streaming import ChangeType, FileIngestEvent
 from app.services.reader_service import SUPPORTED_EXTENSIONS
 
@@ -113,13 +114,25 @@ class GDriveChangeDetector:
         except Exception as exc:
             logger.warning("Lỗi lấy danh sách sources từ Qdrant: %s", exc)
 
+        has_running = job_store.has_running_jobs(prefix="gdrive-sync-")
+
         changed: list[_Change] = []
         for rel, key in current.items():
             source_path = self._source_path(rel)
-            # Nạp lại nếu hash thay đổi HOẶC file thiếu vector trong Qdrant
-            if seen.get(rel) != key or (
-                indexed_sources and source_path not in indexed_sources
+            # Kiểm tra cờ in_flight: nếu đang được worker xử lý thì bỏ qua
+            if self.redis.exists(f"gdrive:in_flight:{rel}"):
+                logger.debug("Bỏ qua '%s' vì đang trong trạng thái in_flight", rel)
+                continue
+
+            if seen.get(rel) != key:
+                # File mới hoặc đổi MD5 hash -> luôn thêm vào changed
+                changed.append(_Change(rel, key))
+            elif (
+                not has_running
+                and indexed_sources
+                and source_path not in indexed_sources
             ):
+                # Self-healing: không kích hoạt khi có job đang chạy
                 changed.append(_Change(rel, key))
 
         # File bị xóa trên Drive HOẶC vector mồ côi trong Qdrant
@@ -128,7 +141,10 @@ class GDriveChangeDetector:
             for src in indexed_sources:
                 if src.startswith("gdrive/"):
                     rel = src[len("gdrive/") :]
-                    if rel not in current:
+                    # Vector mồ côi: không có trên Drive và KHÔNG phải đang in_flight
+                    if rel not in current and not self.redis.exists(
+                        f"gdrive:in_flight:{rel}"
+                    ):
                         removed_set.add(rel)
 
         return changed, list(removed_set)
@@ -154,7 +170,11 @@ class GDriveChangeDetector:
         )
         # Chỉ ghi state SAU KHI event đã ack bền (emit-then-mark).
         self.redis.hset(self.seen_key, change.rel_path, change.change_key)
-        logger.info("Detector phát CREATED %s", source)
+        # Đánh dấu cờ in-flight (TTL 1 giờ phòng crash mồ côi)
+        self.redis.setex(f"gdrive:in_flight:{change.rel_path}", 3600, str(time.time()))
+        if job_id:
+            job_store.set_file_status(job_id, change.rel_path, "queued")
+        logger.info("Detector phát CREATED %s [set in_flight]", source)
 
     async def emit_removed(self, rel_path: str, job_id: str | None = None) -> None:
         source = self._source_path(rel_path)
@@ -170,4 +190,6 @@ class GDriveChangeDetector:
             key=event.doc_id,
         )
         self.redis.hdel(self.seen_key, rel_path)
+        if job_id:
+            job_store.set_file_status(job_id, rel_path, "queued")
         logger.info("Detector phát REMOVED %s", source)
