@@ -207,3 +207,13 @@ def test_increment_no_finalize_before_running(job_store):
     job_store.set_docs_total("j3", 1)
     job_store.increment_and_maybe_finalize("j3", "processed")
     assert job_store.get_job("j3")["status"] == "queued"
+
+
+def test_set_and_get_file_status(job_store):
+    job_store.set_file_status("j10", "book1.pdf", "processing")
+    job_store.set_file_status("j10", "book2.docx", "processed")
+    files_map = job_store.get_job_files("j10")
+    assert files_map == {"book1.pdf": "processing", "book2.docx": "processed"}
+
+    # empty when job_id doesn't exist
+    assert job_store.get_job_files("non_existent") == {}

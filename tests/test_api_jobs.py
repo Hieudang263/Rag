@@ -146,3 +146,34 @@ def test_list_jobs(mock_list_jobs, client):
     assert response.status_code == 200
     assert response.json()["total_count"] == 1
     assert response.json()["items"][0]["job_id"] == "job2"
+
+
+@patch("app.api.routes.jobs.job_store.get_job")
+def test_get_job_files_not_found(mock_get_job, client):
+    mock_get_job.return_value = None
+    response = client.get("/jobs/non-existent-id/files")
+    assert response.status_code == 404
+    assert "Job non-existent-id not found" in response.json()["detail"]
+
+
+@patch("app.api.routes.jobs.job_store.get_job_files")
+@patch("app.api.routes.jobs.job_store.get_job")
+def test_get_job_files_success(mock_get_job, mock_get_job_files, client):
+    mock_get_job.return_value = {
+        "job_id": "job-100",
+        "status": "running",
+        "created_at": "2026-07-07T10:00:00.000000+00:00",
+    }
+    mock_get_job_files.return_value = {
+        "book1.pdf": "processing",
+        "book2.docx": "processed",
+    }
+
+    response = client.get("/jobs/job-100/files")
+    assert response.status_code == 200
+    data = response.json()
+    assert data["job_id"] == "job-100"
+    assert data["total_files"] == 2
+    assert len(data["files"]) == 2
+    assert data["files"][0] == {"filename": "book1.pdf", "status": "processing"}
+    assert data["files"][1] == {"filename": "book2.docx", "status": "processed"}

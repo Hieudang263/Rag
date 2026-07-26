@@ -3,7 +3,10 @@ from threading import Lock
 
 
 class MetricsState:
-    """Lưu số liệu runtime trong bộ nhớ (reset khi container restart, chấp nhận được cho task này)."""
+    """Lưu số liệu runtime trong bộ nhớ.
+
+    Reset khi container restart — chấp nhận được cho task này.
+    """
 
     def __init__(self):
         self._start_time = time.time()

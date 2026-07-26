@@ -9,8 +9,10 @@ POST /ingest/run enumerate folder rồi phát per-file event (RAM bounded).
 from __future__ import annotations
 
 import asyncio
+from pathlib import Path
+from typing import Annotated
 
-from fastapi import APIRouter, HTTPException, Query, status
+from fastapi import APIRouter, File, HTTPException, Query, UploadFile, status
 
 from app.clients.kafka_client import kafka_producer
 from app.controllers.ingest_controller import (
@@ -199,3 +201,58 @@ async def ingest_gdrive(
     result = await _run_batch(sources)
     result["sync"] = sync_res
     return result
+
+
+@router.post(
+    "/upload",
+    status_code=status.HTTP_200_OK,
+    summary="Tải lên tài liệu mới và kích hoạt nạp (hoặc dry-run)",
+    description=(
+        "Tải lên 1 hoặc nhiều tài liệu (PDF, DOCX, CSV, TXT, ảnh OCR,...) "
+        "vào thư mục `data/inbox/`. Có thể kích hoạt chạy nạp ngay lập tức "
+        "(auto_run=true) hoặc kiểm tra thử với `dry_run=true`."
+    ),
+)
+async def ingest_upload(
+    files: Annotated[list[UploadFile], File(...)],
+    auto_run: bool = Query(
+        default=True,
+        description="Tự động kích hoạt nạp tài liệu sau khi tải lên thành công.",
+    ),
+    dry_run: bool = Query(
+        default=False,
+        description=("Nếu true, chỉ xào ước tính chunk/vector mà không ghi Qdrant."),
+    ),
+) -> dict:
+    """Tải lên file vào `settings.ingest_folder` rồi tuỳ chọn nạp/dry_run."""
+    inbox_dir = Path(settings.ingest_folder)
+    inbox_dir.mkdir(parents=True, exist_ok=True)
+
+    saved_files = []
+    for f in files:
+        if not f.filename:
+            continue
+        dest_path = inbox_dir / f.filename
+        content = await f.read()
+        dest_path.write_bytes(content)
+        saved_files.append(f.filename)
+
+    if not saved_files:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Không có file hợp lệ nào được tải lên.",
+        )
+
+    response_data = {
+        "message": f"Đã tải lên {len(saved_files)} file thành công.",
+        "uploaded_files": saved_files,
+    }
+
+    if dry_run:
+        preview_result = run_ingest_preview(settings.ingest_folder)
+        response_data["dry_run_preview"] = preview_result
+    elif auto_run:
+        job_data = await _run_batch(saved_files)
+        response_data["job"] = job_data
+
+    return response_data
