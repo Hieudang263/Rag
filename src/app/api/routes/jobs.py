@@ -110,13 +110,19 @@ class RetryJobResponse(BaseModel):
     response_model=RetryJobResponse,
     status_code=status.HTTP_202_ACCEPTED,
     summary="Thử lại một tác vụ thất bại",
-    description="Tạo một job_id mới từ job thất bại và đẩy task vào Celery queue.",
+    description=(
+        "Tạo job_id mới (liên kết retry_of) và phát lại per-file event vào Kafka "
+        "`document-file-events`."
+    ),
 )
-def retry_job(job_id: str) -> RetryJobResponse:
-    import uuid
-
-    from app.core.celery_app import celery_app
+async def retry_job(job_id: str) -> RetryJobResponse:
     from app.core.config import settings
+    from app.services.ingestion_dispatch import (
+        FolderBusyError,
+        KafkaEmitError,
+        start_batch_ingestion,
+    )
+    from app.services.reader_service import FolderReader
 
     old_job = job_store.get_job(job_id)
     if not old_job:
@@ -138,16 +144,20 @@ def retry_job(job_id: str) -> RetryJobResponse:
             ),
         )
 
-    new_job_id = f"retry-{uuid.uuid4().hex[:8]}-{job_id}"
-    job_store.create_job(new_job_id, retry_of=job_id)
-
-    # Push task to celery
-    celery_app.send_task(
-        "app.tasks.ingest.ingest_task",
-        kwargs={"job_id": new_job_id, "folder_path": settings.ingest_folder},
-    )
+    sources = FolderReader(settings.ingest_folder).list_sources()
+    try:
+        result = await start_batch_ingestion(sources, retry_of=job_id)
+    except FolderBusyError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT, detail=str(exc)
+        ) from exc
+    except KafkaEmitError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail=f"Không thể phát event vào Kafka: {exc}",
+        ) from exc
 
     return RetryJobResponse(
-        new_job_id=new_job_id,
+        new_job_id=result["job_id"],
         message="Job retried and enqueued successfully.",
     )

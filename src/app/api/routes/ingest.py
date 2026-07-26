@@ -1,24 +1,49 @@
 """
 Ingest Router – các endpoint liên quan đến nạp và xử lý tài liệu.
+
+Kiến trúc Kafka-native (đã bỏ Celery): mọi ingestion đi qua topic
+``document-file-events`` — 1 event = 1 file — được ``IngestWorker`` tiêu thụ.
+POST /ingest/run enumerate folder rồi phát per-file event (RAM bounded).
 """
 
 from __future__ import annotations
 
-import uuid
+import asyncio
 
 from fastapi import APIRouter, HTTPException, Query, status
 
+from app.clients.kafka_client import kafka_producer
 from app.controllers.ingest_controller import (
     chunk_text,
     preview_ingestion,
     run_ingest_preview,
 )
 from app.core.config import settings
-from app.core.job_store import job_store
 from app.schemas.chunking import ChunkRequest, ChunkResponse
-from app.tasks.ingest import ingest_task
+from app.schemas.streaming import FileIngestEvent
+from app.services.ingestion_dispatch import (
+    FolderBusyError,
+    KafkaEmitError,
+    start_batch_ingestion,
+)
+from app.services.reader_service import FolderReader
 
 router = APIRouter(prefix="/ingest", tags=["ingestion"])
+
+
+async def _run_batch(sources: list[str]) -> dict:
+    """Gọi dispatch dùng chung, map lỗi domain → HTTP status."""
+    try:
+        return await start_batch_ingestion(sources)
+    except FolderBusyError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT, detail=str(exc)
+        ) from exc
+    except KafkaEmitError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail=f"Không thể phát event vào Kafka: {exc}",
+        ) from exc
 
 
 @router.post(
@@ -33,27 +58,19 @@ router = APIRouter(prefix="/ingest", tags=["ingestion"])
     ),
 )
 def chunk_document(body: ChunkRequest) -> ChunkResponse:
-    """
-    **POST /ingest/chunk**
-
-    - **text**: Nội dung văn bản cần chia nhỏ (bắt buộc).
-    - **source**: Tên / đường dẫn tài liệu gốc (tuỳ chọn, dùng cho metadata).
-    - **chunk_size**: Kích thước tối đa mỗi chunk tính bằng ký tự (tuỳ chọn,
-      mặc định lấy từ biến môi trường `CHUNK_SIZE`).
-    - **chunk_overlap**: Số ký tự trùng lặp giữa 2 chunk liền kề (tuỳ chọn,
-      mặc định lấy từ biến môi trường `CHUNK_OVERLAP`).
-    """
+    """**POST /ingest/chunk** – xem OpenAPI docs cho chi tiết tham số."""
     return chunk_text(body)
 
 
 @router.post(
     "/run",
     status_code=status.HTTP_200_OK,
-    summary="Chạy ingestion bất đồng bộ từ folder mount (Kafka/Celery Ingress)",
+    summary="Chạy ingestion streaming per-file từ folder mount",
     description=(
-        "Đọc toàn bộ file từ thư mục `INGEST_FOLDER`, "
-        "chunk, sinh embedding qua Ollama và upsert vào Qdrant. "
-        "Phát event vào Kafka Topic 'document-ingestion-events' (hoặc fallback Celery)."
+        "Enumerate toàn bộ file trong `INGEST_FOLDER` rồi phát 1 event/1 file vào "
+        "Kafka topic `document-file-events`. `IngestWorker` tiêu thụ per-file "
+        "(chunk → embed → upsert Qdrant), RAM bounded. Với `dry_run=true`: chạy đồng "
+        "bộ ước tính, KHÔNG ghi Qdrant."
     ),
 )
 async def ingest_run(
@@ -65,99 +82,46 @@ async def ingest_run(
     if dry_run:
         return run_ingest_preview(dry_run=True)
 
-    job_id = str(uuid.uuid4())
-
-    event_payload = {
-        "event_type": "FolderIngestionRequested",
-        "job_id": job_id,
-        "folder_path": settings.ingest_folder,
-        "source_type": "REST_API",
-    }
-
-    try:
-        from app.clients.kafka_client import kafka_producer
-
-        await kafka_producer.send_event(
-            topic=settings.kafka_topic_ingestion,
-            value=event_payload,
-            key=job_id,
-        )
-        return {
-            "job_id": job_id,
-            "status": "queued",
-            "mode": "kafka_event_stream",
-            "topic": settings.kafka_topic_ingestion,
-        }
-    except Exception as kafka_exc:
-        # Fallback trực tiếp sang Celery nếu Kafka unavailable
-        if not job_store.acquire_folder_lock(settings.ingest_folder, job_id):
-            raise HTTPException(
-                status_code=status.HTTP_409_CONFLICT,
-                detail="A job is already running for this folder.",
-            ) from kafka_exc
-
-        job_store.create_job(job_id)
-
-        try:
-            ingest_task.apply_async(
-                kwargs={"job_id": job_id, "folder_path": settings.ingest_folder}
-            )
-        except Exception as exc:
-            job_store.release_folder_lock(settings.ingest_folder, job_id)
-            job_store.update_job_status(
-                job_id, "failed", error_message=f"failed to enqueue: {exc}"
-            )
-            return {
-                "job_id": job_id,
-                "status": "failed",
-                "error": f"Kafka & Celery unavailable: {kafka_exc} | {exc}",
-            }
-
-        return {
-            "job_id": job_id,
-            "status": "queued",
-            "mode": "celery_fallback",
-        }
+    sources = FolderReader(settings.ingest_folder).list_sources()
+    return await _run_batch(sources)
 
 
 @router.post(
     "/event",
     status_code=status.HTTP_202_ACCEPTED,
-    summary="Đẩy trực tiếp event nạp tài liệu vào Kafka (CDC / S3 / External Hook)",
+    summary="Đẩy trực tiếp 1 per-file event vào Kafka (CDC / S3 / External Hook)",
+    description=(
+        "Nhận payload `FileIngestEvent` (doc_id, source_path, change_type...) và phát "
+        "vào topic `document-file-events`."
+    ),
 )
 async def ingest_event(event: dict) -> dict:
-    """
-    **POST /ingest/event**
-    Nhận payload event dạng JSON và phát trực tiếp vào Kafka Topic
-    `document-ingestion-events`.
-    """
-    if "event_type" not in event:
+    """**POST /ingest/event** – phát 1 per-file event tùy biến (CDC/S3/hook)."""
+    try:
+        file_event = FileIngestEvent.from_kafka_value(event)
+    except Exception as exc:  # noqa: BLE001 - validation
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Payload thiếu trường bắt buộc 'event_type'.",
-        )
-
-    job_id = event.get("job_id") or str(uuid.uuid4())
-    event["job_id"] = job_id
+            detail=f"Payload không phải FileIngestEvent hợp lệ: {exc}",
+        ) from exc
 
     try:
-        from app.clients.kafka_client import kafka_producer
-
         await kafka_producer.send_event(
-            topic=settings.kafka_topic_ingestion,
-            value=event,
-            key=job_id,
+            topic=settings.kafka_topic_file_events,
+            value=file_event.to_kafka_value(),
+            key=file_event.doc_id,
         )
-        return {
-            "job_id": job_id,
-            "status": "accepted",
-            "topic": settings.kafka_topic_ingestion,
-        }
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail=f"Không thể phát event vào Kafka: {exc}",
         ) from exc
+
+    return {
+        "doc_id": file_event.doc_id,
+        "status": "accepted",
+        "topic": settings.kafka_topic_file_events,
+    }
 
 
 @router.get(
@@ -194,37 +158,44 @@ def ingest_preview(
 @router.post(
     "/gdrive",
     status_code=status.HTTP_202_ACCEPTED,
-    summary="Đồng bộ file từ Google Drive và kích hoạt Ingestion",
+    summary="Đồng bộ Google Drive (rclone) rồi phát per-file event ingestion",
     description=(
-        "Kích hoạt Celery Task tải file từ Google Drive folder "
-        "về inbox và nạp vào Vector DB."
+        "Chạy rclone sync (download + reconcile vector mồ côi) đồng bộ, sau đó "
+        "enumerate thư mục `gdrive/` và phát per-file event vào Kafka."
     ),
 )
-def ingest_gdrive(
+async def ingest_gdrive(
     folder_id: str | None = Query(
         default=None,
-        description=(
-            "ID thư mục Google Drive "
-            "(nếu để trống sẽ dùng GDRIVE_FOLDER_ID trong env)."
-        ),
+        description="ID thư mục Google Drive (mặc định: GDRIVE_FOLDER_ID trong env).",
     ),
 ) -> dict:
-    from app.tasks.gdrive_task import sync_gdrive_task
+    from app.services.gdrive_service import GoogleDriveSyncService
 
     target_folder_id = folder_id or settings.gdrive_folder_id
     if not target_folder_id:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail=(
-                "Thiếu ID thư mục Google Drive. Vui lòng truyền tham số folder_id "
-                "hoặc cấu hình GDRIVE_FOLDER_ID trong file .env."
+                "Thiếu ID thư mục Google Drive. Truyền folder_id hoặc cấu hình "
+                "GDRIVE_FOLDER_ID trong .env."
             ),
         )
 
-    task = sync_gdrive_task.apply_async(kwargs={"folder_id": target_folder_id})
-    return {
-        "task_id": task.id,
-        "status": "queued",
-        "folder_id": target_folder_id,
-        "message": "Đã tạo task đồng bộ Google Drive ngầm.",
-    }
+    # rclone sync là blocking (subprocess) → chạy trong threadpool.
+    sync_service = GoogleDriveSyncService()
+    sync_res = await asyncio.to_thread(
+        sync_service.sync_folder, folder_id=target_folder_id
+    )
+    if sync_res.get("status") == "error":
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail=f"rclone sync thất bại: {sync_res.get('message')}",
+        )
+
+    # Chỉ phát event cho các file thuộc namespace gdrive/.
+    all_sources = FolderReader(settings.ingest_folder).list_sources()
+    sources = [s for s in all_sources if s.startswith("gdrive/")]
+    result = await _run_batch(sources)
+    result["sync"] = sync_res
+    return result

@@ -70,6 +70,37 @@ class FolderReader:
                 )
         return docs
 
+    def list_sources(self) -> list[str]:
+        """Liệt kê đường dẫn TƯƠNG ĐỐI của mọi file được hỗ trợ (KHÔNG đọc nội dung).
+
+        Dùng cho POST /ingest/run: enumerate nhẹ để phát per-file event, giữ RAM
+        bounded (worker mới là bên đọc nội dung từng file)."""
+        if not self.folder.exists():
+            return []
+        sources: list[str] = []
+        for path in sorted(self.folder.rglob("*")):
+            if path.is_file() and path.suffix.lower() in SUPPORTED_EXTENSIONS:
+                sources.append(str(path.relative_to(self.folder)))
+        return sources
+
+    def read_one(self, path: Path) -> DocumentFile | None:
+        """Đọc ĐÚNG 1 file (dùng cho streaming per-file). Trả ``None`` nếu file rỗng /
+        không hỗ trợ. Raise ``ParserError``/``OSError`` nếu corrupt để caller đẩy DLQ.
+
+        ``source`` được tính TƯƠNG ĐỐI so với ``self.folder`` để khớp khóa
+        ``source_file`` đã dùng lúc index (find/delete_by_source)."""
+        if path.suffix.lower() not in SUPPORTED_EXTENSIONS:
+            return None
+        try:
+            source = str(path.relative_to(self.folder))
+        except ValueError:
+            source = path.name
+        content = self._read_content(path, source)
+        identity = compute_file_identity(path)
+        if not content:
+            return None
+        return DocumentFile(source=source, content=content, identity=identity)
+
     def _read_content(self, path: Path, source: str) -> str:
         """Trả plain text của 1 file; chuỗi rỗng nếu file không có nội dung."""
         if path.suffix.lower() in TEXT_EXTENSIONS:

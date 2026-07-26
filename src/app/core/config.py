@@ -72,6 +72,19 @@ class Settings:
     gdrive_sync_interval_minutes: int = int(
         os.getenv("GDRIVE_SYNC_INTERVAL_MINUTES", "30")
     )
+    # Near-real-time: nếu set > 0, scheduler dùng chu kỳ GIÂY này (ưu tiên hơn phút).
+    # Vd 20 → poll rclone mỗi 20s. Mặc định 0 = dùng gdrive_sync_interval_minutes.
+    gdrive_sync_interval_seconds: int = int(
+        os.getenv("GDRIVE_SYNC_INTERVAL_SECONDS", "0")
+    )
+    # Ephemeral streaming: true → KHÔNG mirror toàn bộ về đĩa. Detector chỉ lsjson
+    # metadata + phát event tham chiếu; worker tải-tạm từng file rồi xóa (chịu corpus
+    # lớn > dung lượng đĩa). false = giữ hành vi rclone sync mirror cũ (fallback).
+    gdrive_stream_mode: bool = (
+        os.getenv("GDRIVE_STREAM_MODE", "false").lower() == "true"
+    )
+    # Thư mục tải-tạm cho stream mode; worker xóa file sau embed + quét dọn lúc start.
+    gdrive_temp_dir: str = os.getenv("GDRIVE_TEMP_DIR", "/app/data/tmp_ingest")
 
     # --- OCR ---
     ocr_enabled: bool = os.getenv("OCR_ENABLED", "true").lower() == "true"
@@ -93,6 +106,30 @@ class Settings:
     )
     kafka_topic_dlq: str = os.getenv("KAFKA_TOPIC_DLQ", "document-ingestion-dlq")
     kafka_consumer_group: str = os.getenv("KAFKA_CONSUMER_GROUP", "ingestion-group")
+
+    # --- Streaming per-file (Kafka-native, thay Celery) ---
+    # Topic mang 1 event = 1 file (xem schemas/streaming.py).
+    kafka_topic_file_events: str = os.getenv(
+        "KAFKA_TOPIC_FILE_EVENTS", "document-file-events"
+    )
+    kafka_topic_file_dlq: str = os.getenv("KAFKA_TOPIC_FILE_DLQ", "document-file-dlq")
+    ingest_consumer_group: str = os.getenv("INGEST_CONSUMER_GROUP", "file-ingest-group")
+    # Số lần retry tại chỗ trước khi đẩy 1 file lỗi sang DLQ.
+    ingest_max_retries: int = int(os.getenv("INGEST_MAX_RETRIES", "3"))
+    # Micro-batch embedding: số chunk gom mỗi lần gọi Ollama /api/embed.
+    embed_batch_size: int = int(os.getenv("EMBED_BATCH_SIZE", "64"))
+    # Số file xử lý SONG SONG trong 1 worker (Option C). Nên khớp OLLAMA_NUM_PARALLEL
+    # để không thừa/thiếu request lên Ollama. Cũng là max_records mỗi batch getmany.
+    ingest_max_concurrency: int = int(os.getenv("INGEST_MAX_CONCURRENCY", "4"))
+    # Ngưỡng Claim Check: payload lớn hơn thì ghi file tạm thay vì nhúng vào event.
+    claim_check_threshold_bytes: int = int(
+        os.getenv("CLAIM_CHECK_THRESHOLD_BYTES", str(512 * 1024))
+    )
+    # Watcher: thư mục theo dõi + debounce (giây) chống bắn event trùng khi ghi dở.
+    watch_folder: str = os.getenv(
+        "WATCH_FOLDER", os.getenv("INGEST_FOLDER", "/app/data/inbox")
+    )
+    watch_debounce_seconds: float = float(os.getenv("WATCH_DEBOUNCE_SECONDS", "2.0"))
 
     # --- Conversational RAG ---
     # rag_min_score đã khai báo ở mục Retrieval (default 0.65) — không lặp lại.

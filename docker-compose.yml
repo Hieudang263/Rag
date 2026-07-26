@@ -25,18 +25,22 @@ services:
     restart: unless-stopped
     expose:
       - "11434"
+    environment:
+      # Xử lý song song nhiều request embedding (dùng chung model weights trong RAM/VRAM)
+      # → tăng throughput micro-batching của IngestWorker.
+      OLLAMA_NUM_PARALLEL: 4
     volumes:
       - ollama_models:/root/.ollama
     networks:
       - backend
       - frontend # Cho phép Ollama kết nối Internet để tải mô hình
-    # deploy:
-    #   resources:
-    #     reservations:
-    #       devices:
-    #         - driver: nvidia
-    #           count: all
-    #           capabilities: [gpu]
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu]
     healthcheck:
       test: ["CMD-SHELL", "bash -c 'cat < /dev/null > /dev/tcp/127.0.0.1/11434'"]
       interval: 20s
@@ -79,6 +83,8 @@ services:
       KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
       KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
       KAFKA_LOG_DIRS: /tmp/kraft-combined-logs
+      # Tự tạo topic khi producer/consumer lần đầu chạm tới (document-file-events...).
+      KAFKA_AUTO_CREATE_TOPICS_ENABLE: "true"
       CLUSTER_ID: MkU3OEVBNTcwNTJENDM2Qk
     networks:
       - ragnet
@@ -88,89 +94,93 @@ services:
       timeout: 5s
       retries: 5
 
-  kafka-consumer:
+  # ── IngestWorker: consume document-file-events → process_document_file per-file ──
+  ingest-worker:
     build:
       context: .
-    container_name: fpt-kafka-consumer
+    container_name: fpt-ingest-worker
     restart: unless-stopped
     env_file:
       - .env
     environment:
-      KAFKA_BOOTSTRAP_SERVERS: kafka:9092
+      QDRANT_URL: http://qdrant:6333
+      OLLAMA_URL: http://ollama:11434
       REDIS_URL: redis://redis:6379/0
-      CELERY_BROKER_URL: redis://redis:6379/0
-      CELERY_RESULT_BACKEND: redis://redis:6379/0
+      KAFKA_BOOTSTRAP_SERVERS: kafka:9092
+      HF_HOME: /app/.cache/huggingface
+      FASTEMBED_CACHE_PATH: /app/.cache/fastembed
       TZ: Asia/Ho_Chi_Minh
-    command: python -m app.services.kafka_consumer
+    command: python -m app.workers.ingest_worker
     depends_on:
       kafka:
         condition: service_healthy
       redis:
         condition: service_healthy
+      qdrant:
+        condition: service_healthy
+      ollama:
+        condition: service_healthy
     networks:
+      - frontend # ephemeral stream: worker chạy rclone copyto → cần Internet gọi Drive
       - ragnet
       - backend
     volumes:
       - ./data/inbox:/app/data/inbox
       - ./src/app:/app/app
+      - model_cache:/app/.cache
+      # Stream mode: worker là bên tải-tạm từ Drive → cần config rclone + key Service Account.
       - ./capable-pixel-502006-s9-9c063f70552b.json:/app/capable-pixel-502006-s9-9c063f70552b.json:ro
       - ./config/rclone.conf:/root/.config/rclone/rclone.conf:ro
 
-  worker:
+  # ── FileWatcher (Nửa A): inotify data/inbox → phát per-file event vào Kafka ──
+  file-watcher:
     build:
       context: .
-    container_name: fpt-worker
+    container_name: fpt-file-watcher
     restart: unless-stopped
     env_file:
       - .env
     environment:
-      CELERY_BROKER_URL: redis://redis:6379/0
-      CELERY_RESULT_BACKEND: redis://redis:6379/0
+      KAFKA_BOOTSTRAP_SERVERS: kafka:9092
       TZ: Asia/Ho_Chi_Minh
+    command: python -m app.workers.file_watcher
+    depends_on:
+      kafka:
+        condition: service_healthy
+    networks:
+      - ragnet
+    volumes:
+      - ./data/inbox:/app/data/inbox
+      - ./src/app:/app/app
+
+  # ── Scheduler (thay Celery Beat): rclone sync + reconcile + RAG Triad eval ──
+  scheduler:
+    build:
+      context: .
+    container_name: fpt-scheduler
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      QDRANT_URL: http://qdrant:6333
+      OLLAMA_URL: http://ollama:11434
+      REDIS_URL: redis://redis:6379/0
+      TZ: Asia/Ho_Chi_Minh
+    command: python -m app.workers.scheduler
     depends_on:
       redis:
         condition: service_healthy
-    command: python -m celery -A app.core.celery_app worker --loglevel=info
+      qdrant:
+        condition: service_healthy
     networks:
-      - ragnet
+      - frontend # rclone cần Internet để gọi Google Drive
       - backend
+      - ragnet
     volumes:
       - ./data/inbox:/app/data/inbox
       - ./src/app:/app/app
       - ./capable-pixel-502006-s9-9c063f70552b.json:/app/capable-pixel-502006-s9-9c063f70552b.json:ro
       - ./config/rclone.conf:/root/.config/rclone/rclone.conf:ro
-
-  # Celery beat: lên lịch chạy RAG Triad Evaluation định kỳ (chấm điểm ngầm).
-  beat:
-    build:
-      context: .
-    container_name: fpt-beat
-    restart: unless-stopped
-    env_file:
-      - .env
-    environment:
-      CELERY_BROKER_URL: redis://redis:6379/0
-      CELERY_RESULT_BACKEND: redis://redis:6379/0
-      TZ: Asia/Ho_Chi_Minh
-    depends_on:
-      redis:
-        condition: service_healthy
-    # rm pidfile cũ (tránh lỗi "pidfile exists" khi restart trong cùng container),
-    # rồi exec beat để nó thành PID chính, ghi pidfile phục vụ healthcheck.
-    command: >
-      sh -c "rm -f /tmp/celerybeat.pid &&
-      exec python -m celery -A app.core.celery_app beat --loglevel=info
-      --pidfile=/tmp/celerybeat.pid"
-    healthcheck:
-      # Liveness: pidfile tồn tại (test -f, guard sạch) + PID beat còn sống
-      # (kill -0, builtin của sh — không cần procps). Nhẹ, chạy ~1ms.
-      test: ["CMD-SHELL", "test -f /tmp/celerybeat.pid && kill -0 $$(cat /tmp/celerybeat.pid)"]
-      interval: 30s
-      timeout: 5s
-      retries: 3
-      start_period: 15s
-    networks:
-      - ragnet
 
   api:
     build:
@@ -183,6 +193,7 @@ services:
       QDRANT_URL: http://qdrant:6333
       OLLAMA_URL: http://ollama:11434
       REDIS_URL: redis://redis:6379/0
+      KAFKA_BOOTSTRAP_SERVERS: kafka:9092
       TZ: Asia/Ho_Chi_Minh
       # Cache model reranker (fastembed/HuggingFace) → không tải lại khi restart.
       HF_HOME: /app/.cache/huggingface
@@ -203,10 +214,12 @@ services:
         condition: service_healthy
       redis:
         condition: service_healthy
-    # api nằm trên cả 2 network:
-    # - frontend: expose ra host (port 8000)
+      kafka:
+        condition: service_healthy
+    # api nằm trên cả 3 network:
+    # - frontend: expose ra host (port 8000) + rclone Internet cho /ingest/gdrive
     # - backend : nói chuyện với qdrant + ollama (đã cô lập khỏi host)
-    # - ragnet: nói chuyện với redis và celery worker
+    # - ragnet  : nói chuyện với redis + kafka
     networks:
       - frontend
       - backend
@@ -217,38 +230,10 @@ services:
       timeout: 5s
       retries: 5
 
-  flower:
-    build:
-      context: .
-      dockerfile: flower_custom/Dockerfile
-    image: fpt-flower-custom:2.0.1
-    container_name: fpt-flower
-    restart: unless-stopped
-    environment:
-      PYTHONPATH: /app
-      CELERY_BROKER_URL: redis://redis:6379/0
-      CELERY_RESULT_BACKEND: redis://redis:6379/0
-      FLOWER_BASIC_AUTH: ${FLOWER_BASIC_AUTH:-admin:admin123}
-      TZ: Asia/Ho_Chi_Minh
-      CELERY_TIMEZONE: Asia/Ho_Chi_Minh
-      CELERY_ENABLE_UTC: "False"
-    command: celery --config=flower_celeryconfig flower --persistent=True --db=/data/flower_db
-    ports:
-      - "127.0.0.1:5555:5555"
-    volumes:
-      - flower_data:/data
-      - ./flower_custom/flower_celeryconfig.py:/app/flower_celeryconfig.py
-    networks:
-      - ragnet
-    depends_on:
-      redis:
-        condition: service_healthy
-
 volumes:
   qdrant_storage:
   ollama_models:
   redis_data:
-  flower_data:
   model_cache:   # cache model reranker (fastembed/HF) để không tải lại khi restart
 
 networks:

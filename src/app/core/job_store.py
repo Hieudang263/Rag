@@ -94,6 +94,7 @@ class JobStore:
             "docs_processed": 0,
             "docs_failed": 0,
             "docs_skipped": 0,
+            "docs_updated": 0,
             "error_message": "",
             "retry_of": retry_of,
         }
@@ -171,6 +172,63 @@ class JobStore:
         job_key = f"job:{job_id}"
         if self.redis.exists(job_key):
             self.redis.hset(job_key, "docs_total", docs_total)
+
+    _RESULT_FIELD = {
+        "processed": "docs_processed",
+        "failed": "docs_failed",
+        "skipped": "docs_skipped",
+        "updated": "docs_updated",
+    }
+
+    def increment_and_maybe_finalize(
+        self, job_id: str, result: str, folder_path: str | None = None
+    ) -> None:
+        """Streaming per-file: cộng 1 vào counter tương ứng (``processed``/``failed``/
+        ``skipped``/``updated``), rồi TỰ finalize job (succeeded/failed) + nhả folder
+        lock khi tổng đã xử lý == ``docs_total``.
+
+        Thay cho cơ chế chord ``finalize_ingest_job`` của Celery. An toàn với nhiều
+        worker song song: ``HINCRBY`` atomic + state-machine Lua chỉ cho 1 lần
+        running→final, nên chỉ 1 worker finalize thật, các worker khác no-op."""
+        field = self._RESULT_FIELD.get(result)
+        if not field:
+            return
+        job_key = f"job:{job_id}"
+        if not self.redis.exists(job_key):
+            return
+
+        self.redis.hincrby(job_key, field, 1)
+        self.redis.expire(job_key, 86400)
+
+        raw = self.redis.hmget(
+            job_key,
+            [
+                "docs_total",
+                "docs_processed",
+                "docs_failed",
+                "docs_skipped",
+                "docs_updated",
+                "status",
+            ],
+        )
+
+        def _int(v) -> int:
+            try:
+                return int(v.decode("utf-8") if isinstance(v, bytes) else v)
+            except (ValueError, TypeError, AttributeError):
+                return 0
+
+        docs_total = _int(raw[0])
+        done_count = _int(raw[1]) + _int(raw[2]) + _int(raw[3]) + _int(raw[4])
+        failed = _int(raw[2])
+        status = raw[5].decode("utf-8") if isinstance(raw[5], bytes) else (raw[5] or "")
+
+        if docs_total > 0 and done_count >= docs_total and status == "running":
+            final_status = "failed" if failed > 0 else "succeeded"
+            # Lua đảm bảo chỉ transition 1 lần → chỉ 1 worker finalize thật.
+            if self.update_job_status(job_id, final_status):
+                if folder_path:
+                    self.release_folder_lock(folder_path, job_id)
 
     def get_job(self, job_id: str) -> dict | None:
         data = self.redis.hgetall(f"job:{job_id}")

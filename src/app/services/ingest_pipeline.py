@@ -14,6 +14,7 @@ from datetime import datetime
 from typing import Any
 
 from app.clients.qdrant_client import QdrantPoint, make_doc_id, make_point_id
+from app.core.config import settings
 from app.services.chunking_service import Chunker
 from app.services.sparse_encoder import SparseEncoder
 
@@ -71,7 +72,8 @@ def process_document_file(
     ingest_date = datetime.now().astimezone().isoformat()
 
     points: list[QdrantPoint] = []
-    BATCH_SIZE = 100
+    # Micro-batch embedding: gom EMBED_BATCH_SIZE chunk/lần gọi Ollama /api/embed.
+    BATCH_SIZE = settings.embed_batch_size
     sparse_encoder = SparseEncoder()
 
     for i in range(0, len(split_result.chunks), BATCH_SIZE):

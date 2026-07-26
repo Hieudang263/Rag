@@ -99,3 +99,42 @@ def test_preview_ingestion(tmp_path: Path, sample_docx: Path, monkeypatch):
     full = ingest_controller.preview_ingestion(source="note.txt")
     assert full["text"] == "Xin chào LLM."
     assert full["chars"] == len("Xin chào LLM.")
+
+
+def test_list_sources_enumerates_without_reading(tmp_path: Path):
+    """list_sources chỉ liệt kê đường dẫn tương đối, không đọc nội dung."""
+    inbox = tmp_path / "inbox"
+    (inbox / "sub").mkdir(parents=True)
+    (inbox / "a.txt").write_text("x", encoding="utf-8")
+    (inbox / "sub" / "b.md").write_text("y", encoding="utf-8")
+    (inbox / "ignore.zip").write_text("z", encoding="utf-8")  # không hỗ trợ
+
+    sources = FolderReader(str(inbox)).list_sources()
+    assert set(sources) == {"a.txt", "sub/b.md"}
+
+
+def test_read_one_returns_document_with_relative_source(tmp_path: Path):
+    """read_one đọc 1 file, source tương đối so với folder gốc."""
+    inbox = tmp_path / "inbox"
+    (inbox / "sub").mkdir(parents=True)
+    target = inbox / "sub" / "note.txt"
+    target.write_text("Xin chào streaming.", encoding="utf-8")
+
+    doc = FolderReader(str(inbox)).read_one(target)
+    assert doc is not None
+    assert doc.source == "sub/note.txt"
+    assert doc.content == "Xin chào streaming."
+    assert "content_hash" in doc.identity
+
+
+def test_read_one_none_for_empty_or_unsupported(tmp_path: Path):
+    inbox = tmp_path / "inbox"
+    inbox.mkdir()
+    empty = inbox / "empty.txt"
+    empty.write_text("   ", encoding="utf-8")
+    unsupported = inbox / "x.zip"
+    unsupported.write_text("data", encoding="utf-8")
+
+    reader = FolderReader(str(inbox))
+    assert reader.read_one(empty) is None
+    assert reader.read_one(unsupported) is None

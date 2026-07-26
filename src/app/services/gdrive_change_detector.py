@@ -1,0 +1,153 @@
+"""
+Google Drive Change Detector (Ephemeral streaming — thay rclone sync mirror)
+============================================================================
+Thay vì ``rclone sync`` (mirror TOÀN BỘ folder về đĩa → tràn dung lượng với corpus
+lớn), detector này chỉ:
+
+  1. ``rclone lsjson`` — lấy **metadata** (path, size, modtime, md5) của folder,
+     KHÔNG tải nội dung.
+  2. So (diff) với state đã thấy lần trước lưu ở Redis hash ``gdrive:seen``
+     (``rel_path -> change_key``) → tính file mới/đổi (CREATED) và file mất (REMOVED).
+  3. **Emit-then-mark**: phát ``FileIngestEvent`` (kèm ``remote_ref`` để worker
+     tải-tạm) vào Kafka TRƯỚC (send_and_wait = ack bền), rồi mới ghi state Redis. Nếu
+     crash giữa chừng → state chưa cập nhật → vòng poll sau re-emit → idempotency ở
+     worker lo phần trùng. Không mất file.
+
+Worker (``ingest_worker``) mới là bên tải bytes: ``rclone copyto <remote_ref> <temp>``
+→ chunk → embed → xóa temp. Nhờ vậy đĩa đỉnh ≈ (concurrency × file lớn nhất).
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import subprocess
+from typing import NamedTuple
+
+from app.clients.kafka_client import kafka_producer
+from app.clients.qdrant_client import make_doc_id
+from app.core.config import settings
+from app.core.job_store import get_redis_client
+from app.schemas.streaming import ChangeType, FileIngestEvent
+from app.services.reader_service import SUPPORTED_EXTENSIONS
+
+logger = logging.getLogger(__name__)
+
+# Cùng bộ cờ export như GoogleDriveSyncService để Google-native docs (Docs/Sheets)
+# hiện ra dưới dạng file nhị phân tải được. File nhị phân thường (pdf...) bỏ qua cờ này.
+_EXPORT_FORMATS = "pdf,docx,xlsx,csv"
+
+
+class _Change(NamedTuple):
+    rel_path: str  # đường dẫn tương đối trong folder Drive, vd "sub/a.pdf"
+    change_key: str  # md5 nếu có, else "modtime|size" — dùng để phát hiện thay đổi
+
+
+class GDriveChangeDetector:
+    """Phát hiện thay đổi trên Drive bằng lsjson-diff và phát event tham chiếu."""
+
+    def __init__(self, folder_id: str | None = None, remote: str = "gdrive") -> None:
+        self.folder_id = folder_id or settings.gdrive_folder_id
+        self.remote = remote  # tên remote trong rclone.conf
+        self.redis = get_redis_client()
+        self.seen_key = "gdrive:seen"
+
+    # ── Detection (blocking; gọi qua asyncio.to_thread từ scheduler) ──────────────
+    def _list_remote(self) -> dict[str, str]:
+        """Chạy ``rclone lsjson`` → {rel_path: change_key} cho file được hỗ trợ."""
+        cmd = [
+            "rclone",
+            "lsjson",
+            f"{self.remote}:",
+            "-R",  # đệ quy
+            "--drive-root-folder-id",
+            self.folder_id,
+            "--drive-export-formats",
+            _EXPORT_FORMATS,
+            "--files-only",
+            "--hash",  # điền Hashes.md5 (Drive trả md5Checksum sẵn → KHÔNG tải file)
+        ]
+        result = subprocess.run(cmd, capture_output=True, text=True, check=True)
+        entries = json.loads(result.stdout or "[]")
+
+        current: dict[str, str] = {}
+        for e in entries:
+            if e.get("IsDir"):
+                continue
+            rel_path = e.get("Path", "")
+            if not rel_path:
+                continue
+            # Lọc theo đuôi được hỗ trợ (giống reader_service).
+            dot = rel_path.rfind(".")
+            suffix = rel_path[dot:].lower() if dot != -1 else ""
+            if suffix not in SUPPORTED_EXTENSIONS:
+                continue
+            md5 = (e.get("Hashes") or {}).get("md5") or ""
+            # Google-native docs không có md5 → dùng modtime + size làm khóa thay đổi.
+            change_key = md5 or f"{e.get('ModTime', '')}|{e.get('Size', '')}"
+            current[rel_path] = change_key
+        return current
+
+    def compute_changes(self) -> tuple[list[_Change], list[str]]:
+        """Trả (changed, removed_rel_paths) bằng cách diff remote vs state Redis."""
+        if not self.folder_id:
+            logger.error("GDRIVE_FOLDER_ID chưa cấu hình → bỏ qua detect.")
+            return [], []
+
+        current = self._list_remote()
+        seen_raw = self.redis.hgetall(self.seen_key)
+        seen = {
+            (k.decode("utf-8") if isinstance(k, bytes) else k): (
+                v.decode("utf-8") if isinstance(v, bytes) else v
+            )
+            for k, v in seen_raw.items()
+        }
+
+        changed = [
+            _Change(rel, key)
+            for rel, key in current.items()
+            if seen.get(rel) != key  # mới hoặc đổi md5/modtime
+        ]
+        removed = [rel for rel in seen if rel not in current]
+        return changed, removed
+
+    # ── Emit-then-mark (async; gọi từ scheduler loop) ─────────────────────────────
+    def _source_path(self, rel_path: str) -> str:
+        """Khóa logic trong Qdrant, gắn tiền tố 'gdrive/' (khớp namespace cũ)."""
+        return f"gdrive/{rel_path}"
+
+    async def emit_changed(
+        self, change: _Change, job_id: str | None = None
+    ) -> None:
+        source = self._source_path(change.rel_path)
+        event = FileIngestEvent(
+            doc_id=make_doc_id(source),
+            source_path=source,
+            change_type=ChangeType.CREATED,
+            remote_ref=f"{self.remote}:{change.rel_path}",
+            job_id=job_id,
+        )
+        await kafka_producer.send_event(
+            topic=settings.kafka_topic_file_events,
+            value=event.to_kafka_value(),
+            key=event.doc_id,
+        )
+        # Chỉ ghi state SAU KHI event đã ack bền (emit-then-mark).
+        self.redis.hset(self.seen_key, change.rel_path, change.change_key)
+        logger.info("Detector phát CREATED %s", source)
+
+    async def emit_removed(self, rel_path: str, job_id: str | None = None) -> None:
+        source = self._source_path(rel_path)
+        event = FileIngestEvent(
+            doc_id=make_doc_id(source),
+            source_path=source,
+            change_type=ChangeType.REMOVED,
+            job_id=job_id,
+        )
+        await kafka_producer.send_event(
+            topic=settings.kafka_topic_file_events,
+            value=event.to_kafka_value(),
+            key=event.doc_id,
+        )
+        self.redis.hdel(self.seen_key, rel_path)
+        logger.info("Detector phát REMOVED %s", source)

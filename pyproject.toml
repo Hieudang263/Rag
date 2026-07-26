@@ -20,7 +20,6 @@ python = ">=3.10,<4.0"
 fastapi = "0.115.8"
 uvicorn = {extras = ["standard"], version = "0.34.0"}
 langchain-text-splitters = "^0.3.0"
-celery = "5.4.0"
 redis = "5.0.3"
 httpx = "0.27.0"
 tenacity = "8.3.0"
@@ -35,6 +34,7 @@ cohere = "5.13.11"
 aiokafka = "^0.11.0"
 google-api-python-client = "^2.198.0"
 google-auth = "^2.56.2"
+watchdog = "^6.0.0"
 
 [tool.poetry.group.dev.dependencies]
 pytest = "^8.0.0"
