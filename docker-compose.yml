@@ -14,7 +14,7 @@ services:
       - backend
       - frontend
     healthcheck:
-      test: ["CMD-SHELL", "bash -c 'cat < /dev/null > /dev/tcp/127.0.0.1/6333'"]
+      test: [ "CMD-SHELL", "bash -c 'cat < /dev/null > /dev/tcp/127.0.0.1/6333'" ]
       interval: 10s
       timeout: 5s
       retries: 5
@@ -40,9 +40,9 @@ services:
           devices:
             - driver: nvidia
               count: all
-              capabilities: [gpu]
+              capabilities: [ gpu ]
     healthcheck:
-      test: ["CMD-SHELL", "bash -c 'cat < /dev/null > /dev/tcp/127.0.0.1/11434'"]
+      test: [ "CMD-SHELL", "bash -c 'cat < /dev/null > /dev/tcp/127.0.0.1/11434'" ]
       interval: 20s
       timeout: 5s
       retries: 5
@@ -59,7 +59,7 @@ services:
     networks:
       - ragnet
     healthcheck:
-      test: ["CMD", "redis-cli", "ping"]
+      test: [ "CMD", "redis-cli", "ping" ]
       interval: 10s
       timeout: 5s
       retries: 5
@@ -89,7 +89,7 @@ services:
     networks:
       - ragnet
     healthcheck:
-      test: ["CMD-SHELL", "bash -c 'cat < /dev/null > /dev/tcp/127.0.0.1/9092'"]
+      test: [ "CMD-SHELL", "bash -c 'cat < /dev/null > /dev/tcp/127.0.0.1/9092'" ]
       interval: 10s
       timeout: 5s
       retries: 5
@@ -225,7 +225,7 @@ services:
       - backend
       - ragnet
     healthcheck:
-      test: ["CMD-SHELL", "python -c \"import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/ready').read()\""]
+      test: [ "CMD-SHELL", "python -c \"import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/ready').read()\"" ]
       interval: 15s
       timeout: 5s
       retries: 5
@@ -234,13 +234,14 @@ volumes:
   qdrant_storage:
   ollama_models:
   redis_data:
-  model_cache:   # cache model reranker (fastembed/HF) để không tải lại khi restart
+  model_cache:
+    # cache model reranker (fastembed/HF) để không tải lại khi restart
 
 networks:
   frontend:
     driver: bridge
   backend:
     driver: bridge
-    internal: true   # backend không có route ra Internet -> tăng cô lập
+    internal: true # backend không có route ra Internet -> tăng cô lập
   ragnet:
     driver: bridge

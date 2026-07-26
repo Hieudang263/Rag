@@ -25,7 +25,7 @@ import subprocess
 from typing import NamedTuple
 
 from app.clients.kafka_client import kafka_producer
-from app.clients.qdrant_client import make_doc_id
+from app.clients.qdrant_client import QdrantClient, make_doc_id
 from app.core.config import settings
 from app.core.job_store import get_redis_client
 from app.schemas.streaming import ChangeType, FileIngestEvent
@@ -51,6 +51,7 @@ class GDriveChangeDetector:
         self.remote = remote  # tên remote trong rclone.conf
         self.redis = get_redis_client()
         self.seen_key = "gdrive:seen"
+        self.qdrant = QdrantClient()
 
     # ── Detection (blocking; gọi qua asyncio.to_thread từ scheduler) ──────────────
     def _list_remote(self) -> dict[str, str]:
@@ -89,7 +90,9 @@ class GDriveChangeDetector:
         return current
 
     def compute_changes(self) -> tuple[list[_Change], list[str]]:
-        """Trả (changed, removed_rel_paths) bằng cách diff remote vs state Redis."""
+        """Trả (changed, removed_rel_paths) bằng cách
+        diff remote vs state Redis & Qdrant.
+        """
         if not self.folder_id:
             logger.error("GDRIVE_FOLDER_ID chưa cấu hình → bỏ qua detect.")
             return [], []
@@ -103,22 +106,39 @@ class GDriveChangeDetector:
             for k, v in seen_raw.items()
         }
 
-        changed = [
-            _Change(rel, key)
-            for rel, key in current.items()
-            if seen.get(rel) != key  # mới hoặc đổi md5/modtime
-        ]
-        removed = [rel for rel in seen if rel not in current]
-        return changed, removed
+        # Lấy danh sách các source_file hiện có trong Qdrant (self-healing)
+        indexed_sources: set[str] = set()
+        try:
+            indexed_sources = self.qdrant.get_all_sources(prefix="gdrive/")
+        except Exception as exc:
+            logger.warning("Lỗi lấy danh sách sources từ Qdrant: %s", exc)
+
+        changed: list[_Change] = []
+        for rel, key in current.items():
+            source_path = self._source_path(rel)
+            # Nạp lại nếu hash thay đổi HOẶC file thiếu vector trong Qdrant
+            if seen.get(rel) != key or (
+                indexed_sources and source_path not in indexed_sources
+            ):
+                changed.append(_Change(rel, key))
+
+        # File bị xóa trên Drive HOẶC vector mồ côi trong Qdrant
+        removed_set = {rel for rel in seen if rel not in current}
+        if indexed_sources:
+            for src in indexed_sources:
+                if src.startswith("gdrive/"):
+                    rel = src[len("gdrive/") :]
+                    if rel not in current:
+                        removed_set.add(rel)
+
+        return changed, list(removed_set)
 
     # ── Emit-then-mark (async; gọi từ scheduler loop) ─────────────────────────────
     def _source_path(self, rel_path: str) -> str:
         """Khóa logic trong Qdrant, gắn tiền tố 'gdrive/' (khớp namespace cũ)."""
         return f"gdrive/{rel_path}"
 
-    async def emit_changed(
-        self, change: _Change, job_id: str | None = None
-    ) -> None:
+    async def emit_changed(self, change: _Change, job_id: str | None = None) -> None:
         source = self._source_path(change.rel_path)
         event = FileIngestEvent(
             doc_id=make_doc_id(source),
