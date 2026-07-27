@@ -30,7 +30,7 @@ NC    := \033[0m
 
 .PHONY: help up down stop restart rebuild ps logs logs-api logs-ingest-worker \
         logs-watcher logs-scheduler logs-kafka \
-        check models ensure-collection ingest reindex wait-health \
+        check tunnel models ensure-collection ingest reindex wait-health \
         test lint fmt shell-api clean
 
 ## help: Hiển thị danh sách lệnh
@@ -41,8 +41,12 @@ help:
 		awk -F': ' '{printf "  $(GREEN)%-18s$(NC) %s\n", $$1, $$2}'
 
 # ── Một-chạm ─────────────────────────────────────────────────────────────────
+## tunnel: Kiểm tra & khởi động Cloudflare WARP & 6tunnel bridge cho Supabase IPv6 CDC
+tunnel:
+	@./scripts/setup_warp_tunnel.sh
+
 ## up: Dựng toàn bộ stack → pull model → ingest → sẵn sàng dùng ngay
-up: check
+up: check tunnel
 	@printf "$(CYAN)[1/5] Build & khởi động stack...$(NC)\n"
 	@$(COMPOSE) up -d --build
 	@$(MAKE) --no-print-directory wait-health

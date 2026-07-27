@@ -230,6 +230,46 @@ services:
       timeout: 5s
       retries: 5
 
+  debezium:
+    image: debezium/server:2.5.4.Final
+    container_name: fpt-debezium
+    restart: unless-stopped
+    environment:
+      # Sink Config -> Kafka
+      DEBEZIUM_SINK_TYPE: kafka
+      DEBEZIUM_SINK_KAFKA_PRODUCER_BOOTSTRAP_SERVERS: kafka:9092
+      DEBEZIUM_SINK_KAFKA_PRODUCER_KEY_SERIALIZER: org.apache.kafka.common.serialization.StringSerializer
+      DEBEZIUM_SINK_KAFKA_PRODUCER_VALUE_SERIALIZER: org.apache.kafka.common.serialization.StringSerializer
+
+      # Source Config -> Supabase Postgres
+      DEBEZIUM_SOURCE_CONNECTOR_CLASS: io.debezium.connector.postgresql.PostgresConnector
+      DEBEZIUM_SOURCE_OFFSET_STORAGE: org.apache.kafka.connect.storage.FileOffsetBackingStore
+      DEBEZIUM_SOURCE_OFFSET_STORAGE_FILE_FILENAME: /tmp/offsets.dat
+      DEBEZIUM_SOURCE_OFFSET_FLUSH_INTERVAL_MS: 1000
+
+      DEBEZIUM_SOURCE_DATABASE_HOSTNAME: ${SUPABASE_DB_HOST:-host.docker.internal}
+      DEBEZIUM_SOURCE_DATABASE_PORT: ${SUPABASE_DB_PORT:-5433}
+      DEBEZIUM_SOURCE_DATABASE_USER: ${SUPABASE_DB_USER:-postgres}
+      DEBEZIUM_SOURCE_DATABASE_PASSWORD: ${SUPABASE_DB_PASSWORD:-hoibantron1}
+      DEBEZIUM_SOURCE_DATABASE_DBNAME: ${SUPABASE_DB_NAME:-postgres}
+      DEBEZIUM_SOURCE_DATABASE_SSLMODE: require
+      DEBEZIUM_SOURCE_TOPIC_PREFIX: supabase
+      DEBEZIUM_SOURCE_SCHEMA_INCLUDE_LIST: public
+      DEBEZIUM_SOURCE_TABLE_INCLUDE_LIST: public.categories,public.products,public.policies,public.reviews
+      DEBEZIUM_SOURCE_PLUGIN_NAME: pgoutput
+      DEBEZIUM_SOURCE_PUBLICATION_NAME: dbz_b2c_publication
+      DEBEZIUM_SOURCE_SLOT_NAME: debezium_slot
+      DEBEZIUM_SOURCE_SLOT_DROP_ON_STOP: "false"
+    extra_hosts:
+      # 6tunnel trên WSL2 Ubuntu host lắng nghe IPv4 5433 -> forward WARP IPv6 tới Supabase:5432
+      - "host.docker.internal:host-gateway"
+    networks:
+      - frontend
+      - ragnet
+    depends_on:
+      kafka:
+        condition: service_healthy
+
 volumes:
   qdrant_storage:
   ollama_models:
@@ -240,8 +280,18 @@ volumes:
 networks:
   frontend:
     driver: bridge
+    enable_ipv6: true
+    ipam:
+      config:
+        - subnet: "172.20.0.0/24"
+        - subnet: "fd10:dead:beef:1::/64"
   backend:
     driver: bridge
     internal: true # backend không có route ra Internet -> tăng cô lập
   ragnet:
     driver: bridge
+    enable_ipv6: true
+    ipam:
+      config:
+        - subnet: "172.21.0.0/24"
+        - subnet: "fd10:dead:beef:2::/64"

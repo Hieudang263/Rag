@@ -224,8 +224,8 @@ async def ingest_upload(
         description=("Nếu true, chỉ xào ước tính chunk/vector mà không ghi Qdrant."),
     ),
 ) -> dict:
-    """Tải lên file vào `settings.ingest_folder` rồi tuỳ chọn nạp/dry_run."""
-    inbox_dir = Path(settings.ingest_folder)
+    """Tải lên file vào `settings.ingest_folder / manual` rồi tuỳ chọn nạp/dry_run."""
+    inbox_dir = Path(settings.ingest_folder) / "manual"
     inbox_dir.mkdir(parents=True, exist_ok=True)
 
     saved_files = []
@@ -235,7 +235,7 @@ async def ingest_upload(
         dest_path = inbox_dir / f.filename
         content = await f.read()
         dest_path.write_bytes(content)
-        saved_files.append(f.filename)
+        saved_files.append(f"manual/{f.filename}")
 
     if not saved_files:
         raise HTTPException(

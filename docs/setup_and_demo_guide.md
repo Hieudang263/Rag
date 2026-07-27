@@ -133,96 +133,170 @@ bash scripts/test_incremental_e2e.sh
 
 ---
 
-## 3. Kịch Bản Demo Trực Tiếp (Live Demo Scenarios)
+## 3. Kịch Bản Demo Trực Tiếp & Các Test Cases (Live Demo Scenarios & Test Cases)
 
-### Bước 1: Xem trước nội dung đa định dạng (Smart Parser & OCR)
-Bạn có thể thả file PDF, DOCX, CSV hoặc ảnh chụp hóa đơn (chứa chữ để thử Tesseract OCR) vào thư mục `data/inbox/` để xem kết quả parse không cần nạp vào DB:
-```bash
-# Xem trước nội dung văn bản bóc tách
-curl -s 'http://localhost:8000/ingest/preview?source=test_rules.csv' | jq .
-```
+Phần này mô tả các kịch bản demo trực tiếp theo từng luồng nạp dữ liệu (**Upload**, **Google Drive**, **Supabase CDC**) và các tính năng tra cứu AI RAG.
 
-### Bước 2: Kích hoạt Nạp Dữ Liệu & Theo Dõi Tiến Độ Từng File (Item-Level Tracking)
-Hệ thống có 3 cách kích hoạt nạp tài liệu:
-- **Tự động theo chu kỳ (Stream-Native):** `fpt-scheduler` tự động quét sự thay đổi trên Google Drive mỗi 20 giây và phát sự kiện `CREATED / MODIFIED / REMOVED` vào Kafka.
-- **Tải lên tài liệu qua HTTP API (`POST /ingest/upload`):**
+---
+
+### 🟢 KỊCH BẢN 1: Luồng Direct File Upload (Manual Upload Ingestion)
+
+#### Case 1.1: Tải lên và Nạp tự động File mới qua HTTP API (`POST /ingest/upload`)
+* **Thao tác**: Người dùng tải file tài liệu (PDF, DOCX, CSV, TXT) qua API:
   ```bash
-  # Tải lên file mới và nạp tự động vào hệ thống
   curl -X POST -F "files=@demo_doc.pdf" 'http://localhost:8000/ingest/upload?auto_run=true' | jq .
+  ```
+* **Hành vi hệ thống**:
+  1. File được ghi trực tiếp vào thư mục đĩa **`data/inbox/manual/`** trên Host (`/app/data/inbox/manual` trong container).
+  2. `fpt-api` phát sự kiện `FileIngestEvent` (path: `manual/demo_doc.pdf`) vào Kafka topic `document-file-events`.
+  3. `IngestWorker` đọc file, bóc tách nội dung, chia chunk, gọi Ollama GPU tính toán embedding và lưu vào Qdrant collection `documents`.
 
-  # Kiểm thử chế độ xem trước (Dry-run Mode - ước tính chunk/vector mà không ghi Qdrant)
+#### Case 1.2: Chế độ Xem Trước không lưu DB (`dry_run=true`)
+* **Thao tác**:
+  ```bash
   curl -X POST -F "files=@demo_doc.pdf" 'http://localhost:8000/ingest/upload?dry_run=true' | jq .
   ```
-- **Kích hoạt nạp toàn bộ thư mục `data/inbox/`:**
+* **Hành vi hệ thống**: API thực hiện parse văn bản, ước tính số lượng text chunks và vector preview mà **không phát sự kiện Kafka** và **không ghi vào Qdrant**.
+
+#### Case 1.3: Thả file trực tiếp vào thư mục Local Watcher
+* **Thao tác**: Copy hoặc thả file bất kỳ vào thư mục `data/inbox/` trên máy host.
+* **Hành vi hệ thống**: `fpt-file-watcher` (Watchdog real-time) phát hiện sự kiện file và tự động phát `FileIngestEvent` vào Kafka để `IngestWorker` xử lý.
+
+---
+
+### 🔵 KỊCH BẢN 2: Luồng Google Drive Sync & Self-Healing (GDrive Ephemeral Ingestion)
+
+#### Case 2.1: Thêm mới / Chỉnh sửa tệp trên Google Drive
+* **Thao tác**: Đăng tải 1 file mới (ví dụ `Networking_Guide.pdf`) lên thư mục Google Drive được kết nối.
+* **Hành vi hệ thống**:
+  1. Trong vòng 20 giây, `fpt-scheduler` quét metadata `rclone lsjson`, băm MD5 và phát hiện file mới.
+  2. Scheduler phát sự kiện `CREATED` / `MODIFIED` vào Kafka topic `document-file-events` kèm `job_id`.
+  3. `IngestWorker` dùng `rclone copyto` tải **đúng 1 file đó** về thư mục tạm `/tmp/gdrive_temp/`, bóc tách text, tạo embedding GPU và **xóa ngay file tạm khỏi đĩa**.
+
+#### Case 2.2: Xóa tệp trên Google Drive (Safe Orphan Vector Purging)
+* **Thao tác**: Xóa tệp khỏi thư mục Google Drive.
+* **Hành vi hệ thống**:
+  1. Chu kỳ 20 giây tiếp theo, `fpt-scheduler` đối chiếu phát hiện tệp đã bị gỡ trên Drive nhưng vector vẫn còn trong Qdrant.
+  2. Scheduler phát sự kiện `REMOVED` vào Kafka.
+  3. `IngestWorker` thực hiện xóa sạch các điểm vector mồ côi tương ứng khỏi Qdrant collection.
+
+#### Case 2.3: Theo dõi trạng thái từng File trong Job (Item-Level Tracking)
+* **Thao tác**: Kiểm tra tiến độ và trạng thái xử lý từng file qua API `/jobs`:
   ```bash
-  # Gọi API nạp ngay lập tức toàn bộ thư mục
-  curl -X POST http://localhost:8000/ingest/run
-  # Trả về JSON chứa job_id, ví dụ: {"job_id": "gdrive-sync-5a047398", ...}
+  # Xem danh sách các Job đồng bộ
+  curl -s http://localhost:8000/jobs | jq .
+
+  # Xem chi tiết trạng thái từng file trong Job
+  curl -s http://localhost:8000/jobs/<JOB_ID>/files | jq .
   ```
-
-#### Xem danh sách Job:
-```bash
-curl -s http://localhost:8000/jobs | jq .
-```
-
-#### Xem chi tiết Job kèm trạng thái từng file:
-```bash
-curl -s http://localhost:8000/jobs/gdrive-sync-5a047398 | jq .
-```
-*(Kết quả sẽ hiển thị `docs_total`, `docs_processed`, `docs_skipped`, ... và mảng `"files": [{ "filename": "book1.pdf", "status": "processed" }, ...]`)*
-
-#### Xem riêng danh sách file & trạng thái xử lý trong Job:
-```bash
-curl -s http://localhost:8000/jobs/gdrive-sync-5a047398/files | jq .
-```
-- **Các trạng thái của file:**
+* **Hành vi hệ thống**: Trả về danh sách chi tiết các file cùng trạng thái chuẩn xác:
   - `queued`: Đang chờ trong Kafka Topic.
-  - `processing`: Worker đang tải file tạm từ Drive & gọi GPU embedding.
-  - `processed`: Nạp thành công vào Qdrant.
-  - `skipped`: Bỏ qua do không thay đổi MD5 Hash.
-  - `updated`: Đã cập nhật vector mới khi nội dung file sửa đổi.
-  - `failed`: Xử lý lỗi (chuyển tiếp sang DLQ).
+  - `processing`: Worker đang tải file tạm & gọi Ollama GPU embedding.
+  - `processed`: Nạp thành công vào Qdrant DB.
+  - `skipped`: Bỏ qua do không thay đổi MD5 hash.
+  - `updated`: Đã cập nhật vector mới khi sửa nội dung.
+  - `failed`: Lỗi parse/retries hết lượt (chuyển sang DLQ).
 
-### Bước 3: Demo Tính Năng Tự Phục Hồi & Xóa Vector Mồ Côi (Self-Healing & Orphan Cleanup)
-1. **Thử nghiệm thêm tệp trên Google Drive:**
-   - Đăng tải 1 file mới lên Google Drive.
-   - Trong vòng 20 giây, kiểm tra log `docker compose logs -f scheduler ingest-worker` $\rightarrow$ thấy sự kiện `CREATED` được phát, file tải tạm về, tạo vector trên Qdrant và xóa file tạm.
-2. **Thử nghiệm xóa tệp trên Google Drive (Orphan Vector Purging):**
-   - Xóa file khỏi Google Drive.
-   - Trong chu kỳ 20 giây tiếp theo, `fpt-scheduler` phát hiện file bị xóa so với danh sách trong Qdrant $\rightarrow$ phát sự kiện `REMOVED` $\rightarrow$ Worker xóa điểm vector khỏi Qdrant an toàn.
-3. **Kiểm tra tổng số điểm vector trong Qdrant:**
-   - Gọi cURL kiểm tra số lượng vector thực tế trong collection `documents`:
-     ```bash
-     curl -s -X POST http://localhost:6333/collections/documents/points/count \
-       -H "Content-Type: application/json" -d '{}' | jq .
-     ```
+---
 
-### Bước 4: Demo Tìm Kiếm Ngữ Nghĩa & Hybrid RAG Search
-1. **Tìm kiếm top-k chunk với Hybrid RRF Fusion:**
-   ```bash
-   curl -s -G 'http://localhost:8000/search' \
-     --data-urlencode 'q=công ty làm về lĩnh vực gì' \
-     --data-urlencode 'top_k=3' | jq .
-   ```
-2. **Hỏi đáp RAG Core (có Citations và Token Usage):**
-   ```bash
-   curl -s -X POST http://localhost:8000/rag/ask \
-     -H "Content-Type: application/json" \
-     -d '{"question": "Hãy tóm tắt nội dung chính của các tài liệu trong hệ thống."}' | jq .
-   ```
+### 🟣 KỊCH BẢN 3: Luồng Supabase PostgreSQL Database CDC (Real-Time CDC & Denormalization)
 
-### Bước 5: Demo Hội Thoại Nhớ Ngữ Cảnh & Streaming (SSE Typewriter)
-```bash
-# Chat hội thoại nhớ ngữ cảnh theo Session ID
-curl -s -X POST http://localhost:8000/rag/chat \
-  -H "Content-Type: application/json" \
-  -d '{"session_id": "demo-session-1", "question": "Chào bạn, hệ thống RAG hoạt động ra sao?"}' | jq .
+#### Case 3.1: Thêm mới Sản phẩm (`INSERT INTO products`)
+* **Thao tác**: Thực thi SQL trên Supabase Postgres:
+  ```sql
+  INSERT INTO public.products (id, category_id, name, slug, description, price, stock_quantity, is_active)
+  VALUES (
+    'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11'::uuid,
+    1,
+    'Áo Sơ Mi Nam Oxford Premium',
+    'ao-so-mi-oxford',
+    'Chất liệu Cotton Oxford thoáng mát, phom dáng đẹp.',
+    350000,
+    20,
+    true
+  );
+  ```
+* **Hành vi hệ thống**:
+  1. Debezium Server tự động capture WAL event và đẩy vào Kafka topic `supabase.public.products`.
+  2. `IngestWorker` nhận event, lưu mapping `product_id -> name` vào Redis hash `b2c:products`.
+  3. Sinh Point ID chuẩn UUIDv5, tạo embedding và upsert vector sản phẩm vào Qdrant.
 
-# Xem phản hồi phát luồng từng từ (Server-Sent Events)
-curl -N -X POST http://localhost:8000/rag/stream \
-  -H "Content-Type: application/json" \
-  -d '{"question": "Giải thích chi tiết về kiến trúc Kafka trong hệ thống."}'
-```
+#### Case 3.2: Thêm mới Đánh giá Sản phẩm (`INSERT INTO reviews` — Product Denormalization)
+* **Thao tác**: Thực thi SQL tạo đánh giá cho sản phẩm trên:
+  ```sql
+  INSERT INTO public.reviews (id, product_id, rating, comment)
+  VALUES (
+    181,
+    'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11'::uuid,
+    5,
+    'Áo mặc rất mát, phom chuẩn đẹp!'
+  );
+  ```
+* **Hành vi hệ thống**:
+  1. Debezium phát event CDC vào Kafka topic `supabase.public.reviews`.
+  2. `IngestWorker` tự động tra cứu tên sản phẩm từ Redis `b2c:products` (lấy ra `"Áo Sơ Mi Nam Oxford Premium"`).
+  3. Denormalize tên sản phẩm vào nội dung văn bản embedding:
+     `[ĐÁNH GIÁ SẢN PHẨM] Đánh giá cho sản phẩm 'Áo Sơ Mi Nam Oxford Premium': 5/5 sao ⭐...`
+  4. Đưa cả `product_name` và `comment` vào Qdrant Payload và lưu điểm vector vào Qdrant.
+
+#### Case 3.3: Ẩn Sản phẩm (`UPDATE products SET is_active = false`)
+* **Thao tác**:
+  ```sql
+  UPDATE public.products
+  SET is_active = false
+  WHERE id = 'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11'::uuid;
+  ```
+* **Hành vi hệ thống**: `IngestWorker` nhận CDC update `is_active=false` $\rightarrow$ tự động xóa điểm vector sản phẩm tương ứng khỏi Qdrant.
+
+#### Case 3.4: Xóa bản ghi Database (`DELETE FROM products / reviews`)
+* **Thao tác**:
+  ```sql
+  DELETE FROM public.reviews WHERE id = 181;
+  ```
+* **Hành vi hệ thống**: Debezium phát CDC Tombstone/Delete message $\rightarrow$ `IngestWorker` xóa sạch vector đánh giá khỏi Qdrant DB.
+
+#### Case 3.5: Phục hồi toàn bộ dữ liệu Supabase khi Qdrant bị Reset (Initial Re-snapshot)
+* **Thao tác**: Khi Qdrant bị xóa collection hoặc reset dữ liệu, kích hoạt re-snapshot Debezium:
+  ```bash
+  docker compose restart fpt-debezium
+  ```
+* **Hành vi hệ thống**: Debezium Server tự động thực hiện Initial Snapshot, quét lại toàn bộ các bảng Postgres `products`, `categories`, `policies`, `reviews` trên Supabase và đẩy lại sự kiện vào Kafka để `IngestWorker` tái tạo 100% Vector DB.
+
+---
+
+### 🟡 KỊCH BẢN 4: Hỏi Đáp RAG & Tra Cứu Dữ Liệu Tích Hợp (Hybrid Search & RAG Chat)
+
+#### Case 4.1: Tra cứu ngữ nghĩa Dense & Hybrid Search (`GET /search`)
+* **Thao tác**:
+  ```bash
+  curl -s -G 'http://localhost:8000/search' \
+    --data-urlencode 'q=Áo sơ mi Oxford có mát không' \
+    --data-urlencode 'top_k=3' | jq .
+  ```
+* **Hành vi hệ thống**: Hệ thống tìm kiếm vector trong Qdrant, trả về review/sản phẩm chứa đầy đủ tên sản phẩm denormalized và nội dung đánh giá.
+
+#### Case 4.2: Hỏi đáp RAG Core có Citations & Token Usage (`POST /rag/ask`)
+* **Thao tác**:
+  ```bash
+  curl -s -X POST http://localhost:8000/rag/ask \
+    -H "Content-Type: application/json" \
+    -d '{"question": "Khách hàng đánh giá thế nào về chất lượng Áo Sơ Mi Nam Oxford?"}' | jq .
+  ```
+* **Hành vi hệ thống**: LLM tổng hợp câu trả lời dựa trên context từ các vector review đã denormalize, kèm citation trích dẫn chi tiết.
+
+#### Case 4.3: Chat hội thoại theo Session ID & Streaming SSE Typewriter
+* **Thao tác**:
+  ```bash
+  # Chat có bộ nhớ hội thoại theo Session
+  curl -s -X POST http://localhost:8000/rag/chat \
+    -H "Content-Type: application/json" \
+    -d '{"session_id": "demo-session-1", "question": "Sản phẩm này có những màu gì và chính sách đổi trả ra sao?"}' | jq .
+
+  # Xem phản hồi phát luồng gõ chữ thời gian thực (SSE)
+  curl -N -X POST http://localhost:8000/rag/stream \
+    -H "Content-Type: application/json" \
+    -d '{"question": "Tóm tắt ngắn gọn quy trình nạp dữ liệu CDC của hệ thống."}'
+  ```
 
 ---
 
@@ -231,6 +305,7 @@ curl -N -X POST http://localhost:8000/rag/stream \
 | Lỗi Thường Gặp | Nguyên Nhân | Cách Xử Lý |
 | :--- | :--- | :--- |
 | `libnvidia-ml.so.1: cannot open shared object file` | Chưa cấu hình GPU trong WSL 2 hoặc tắt GPU trên host | Thêm `gpuSupport=true` trong `~/.wslconfig` trên Windows và chạy lệnh `wsl --shutdown` rồi mở lại. |
-| `No space left on device` hoặc Tràn ổ cứng | File tạm rclone chưa xóa sau crash | Kiểm tra thư mục `/tmp` trong container `fpt-ingest-worker`. Pipeline mới dùng khối `finally` đảm bảo 100% tự dọn dẹp file tạm. |
+| `No space left on device` hoặc Tràn ổ cứng | File tạm rclone chưa xóa sau crash | Kiểm tra thư mục `/tmp` trong container `fpt-ingest-worker`. Pipeline dùng khối `finally` đảm bảo 100% tự dọn dẹp file tạm. |
+| `ERROR 42804: column id is of type uuid...` khi chạy SQL | Truyền nhầm kiểu số nguyên vào cột UUID của Supabase | Truyền chuỗi UUID chuẩn (ví dụ `'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11'::uuid`) như trong hướng dẫn Kịch bản 3. |
 | `Job status cứ running hoài` | Worker bị ngắt giữa chừng khi file đang processing | Kiểm tra log DLQ hoặc chờ TTL của khoá `job_files:{job_id}` và cờ `in_flight` giải phóng (1 giờ). |
 | `404 Job not found` khi kiểm tra `/files` | Job ID bị nhập sai hoặc Redis bị reset | Chạy `curl http://localhost:8000/jobs` để xem danh sách ID hợp lệ. |

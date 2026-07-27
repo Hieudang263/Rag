@@ -80,7 +80,7 @@ def test_ingest_upload_endpoint(mock_run_batch, mock_settings, client, tmp_path)
     response = client.post("/ingest/upload?auto_run=true", files=files)
     assert response.status_code == 200
     data = response.json()
-    assert "test_doc.txt" in data["uploaded_files"]
+    assert "manual/test_doc.txt" in data["uploaded_files"]
     assert data["job"]["job_id"] == "upload-job-1"
 
 
@@ -95,5 +95,5 @@ def test_ingest_upload_dry_run(mock_preview, mock_settings, client, tmp_path):
     response = client.post("/ingest/upload?dry_run=true", files=files)
     assert response.status_code == 200
     data = response.json()
-    assert "test_dry.txt" in data["uploaded_files"]
+    assert "manual/test_dry.txt" in data["uploaded_files"]
     assert data["dry_run_preview"]["estimated_chunks"] == 5

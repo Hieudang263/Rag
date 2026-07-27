@@ -140,6 +140,21 @@ class Settings:
         os.getenv("CHAT_WINDOW_SIZE", "5")
     )  # Use last 5 turns for LLM prompt
 
+    # --- Supabase & Debezium CDC ---
+    supabase_postgres_url: str = os.getenv("SUPABASE_POSTGRES_URL", "")
+    kafka_topic_cdc_products: str = os.getenv(
+        "KAFKA_TOPIC_CDC_PRODUCTS", "supabase.public.products"
+    )
+    kafka_topic_cdc_policies: str = os.getenv(
+        "KAFKA_TOPIC_CDC_POLICIES", "supabase.public.policies"
+    )
+    kafka_topic_cdc_reviews: str = os.getenv(
+        "KAFKA_TOPIC_CDC_REVIEWS", "supabase.public.reviews"
+    )
+    kafka_topic_cdc_categories: str = os.getenv(
+        "KAFKA_TOPIC_CDC_CATEGORIES", "supabase.public.categories"
+    )
+
     def __post_init__(self):
         if self.chunk_overlap >= self.chunk_size:
             raise ValueError(

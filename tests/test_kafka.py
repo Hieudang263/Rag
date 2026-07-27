@@ -14,6 +14,8 @@ def _msg(value: dict | bytes, offset: int = 1) -> MagicMock:
     m = MagicMock()
     m.value = value if isinstance(value, bytes) else json.dumps(value).encode("utf-8")
     m.offset = offset
+    m.topic = "document-file-events"
+    m.key = b"key"
     return m
 
 
@@ -52,7 +54,9 @@ async def test_ingest_worker_created_commits_and_counts(mocker):
     mocker.patch.object(
         worker, "_handle_created_modified", return_value={"action": "created"}
     )
-    inc = mocker.patch("app.workers.ingest_worker.job_store.increment_and_maybe_finalize")
+    inc = mocker.patch(
+        "app.workers.ingest_worker.job_store.increment_and_maybe_finalize"
+    )
 
     await worker.process_message(_msg(_event(job_id="job-1"), offset=100))
 
@@ -70,9 +74,7 @@ async def test_ingest_worker_removed_deletes_vectors(mocker):
     worker.consumer = AsyncMock()
     delete_mock = mocker.patch.object(worker.qdrant, "delete_by_source")
 
-    await worker.process_message(
-        _msg(_event(change_type="removed"), offset=101)
-    )
+    await worker.process_message(_msg(_event(change_type="removed"), offset=101))
 
     delete_mock.assert_called_once_with("gdrive/a.txt")
     worker.consumer.commit.assert_awaited_once()
@@ -105,7 +107,9 @@ async def test_ingest_worker_processing_failure_to_dlq(mocker):
     dlq = mocker.patch(
         "app.workers.ingest_worker.kafka_producer.send_event", new_callable=AsyncMock
     )
-    inc = mocker.patch("app.workers.ingest_worker.job_store.increment_and_maybe_finalize")
+    inc = mocker.patch(
+        "app.workers.ingest_worker.job_store.increment_and_maybe_finalize"
+    )
 
     await worker.process_message(_msg(_event(job_id="job-2"), offset=103))
 

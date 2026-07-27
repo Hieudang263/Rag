@@ -4,8 +4,11 @@ from app.core.metrics_state import metrics_state
 
 
 def get_basic_metrics() -> dict[str, object]:
-    jobs = job_store.list_jobs()
-    last_job_status = jobs[0]["status"] if jobs else "no_jobs_yet"
+    try:
+        jobs = job_store.list_jobs()
+        last_job_status = jobs[0]["status"] if jobs else "no_jobs_yet"
+    except Exception:
+        last_job_status = "no_jobs_yet"
 
     try:
         vectors_count = QdrantClient().count_points()

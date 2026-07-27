@@ -1,10 +1,13 @@
 import hashlib
+import logging
 import os
 from datetime import datetime
 
 import redis
 
 from app.core.config import settings
+
+logger = logging.getLogger(__name__)
 
 LUA_STATE_TRANSITION = """
 local job_key = KEYS[1]
@@ -234,21 +237,32 @@ class JobStore:
         """Lưu/cập nhật trạng thái của từng file trong job."""
         if not job_id or not filename:
             return
-        files_key = f"job_files:{job_id}"
-        self.redis.hset(files_key, filename, status)
-        self.redis.expire(files_key, 86400)
+        try:
+            files_key = f"job_files:{job_id}"
+            self.redis.hset(files_key, filename, status)
+            self.redis.expire(files_key, 86400)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("Lỗi set_file_status cho job %s: %s", job_id, exc)
 
     def get_job_files(self, job_id: str) -> dict[str, str]:
         """Lấy toàn bộ danh sách trạng thái từng file của một job."""
         if not job_id:
             return {}
-        data = self.redis.hgetall(f"job_files:{job_id}")
-        if not data:
+        try:
+            data = self.redis.hgetall(f"job_files:{job_id}")
+            if not data:
+                return {}
+            return {k.decode("utf-8"): v.decode("utf-8") for k, v in data.items()}
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("Lỗi get_job_files cho job %s: %s", job_id, exc)
             return {}
-        return {k.decode("utf-8"): v.decode("utf-8") for k, v in data.items()}
 
     def get_job(self, job_id: str) -> dict | None:
-        data = self.redis.hgetall(f"job:{job_id}")
+        try:
+            data = self.redis.hgetall(f"job:{job_id}")
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("Lỗi get_job cho job %s: %s", job_id, exc)
+            return None
         if not data:
             return None
 

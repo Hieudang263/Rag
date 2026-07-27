@@ -20,8 +20,9 @@ def test_get_job_not_found(mock_get_job, client):
     assert "Job non-existent-id not found" in response.json()["detail"]
 
 
+@patch("app.api.routes.jobs.job_store.get_job_files", return_value={})
 @patch("app.api.routes.jobs.job_store.get_job")
-def test_get_job_success(mock_get_job, client):
+def test_get_job_success(mock_get_job, mock_get_files, client):
     mock_get_job.return_value = {
         "job_id": "test-api-job-1",
         "status": "succeeded",

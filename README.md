@@ -172,7 +172,7 @@ curl http://localhost:8000/ready
 
 ### 1. Thêm tài liệu để ingest
 
-Đặt file vào thư mục `data/inbox/` rồi chạy ingestion.
+Bạn có thể thêm tài liệu bằng cách copy trực tiếp vào thư mục đích **`data/inbox/manual/`** (Host) hoặc gọi API upload **`POST /ingest/upload`** (file upload tự động được lưu vào thư mục đích `data/inbox/manual/` này).
 
 | Định dạng | Cách đọc | Ghi chú |
 | --- | --- | --- |
@@ -181,8 +181,15 @@ curl http://localhost:8000/ready
 | `.docx` | Trích text qua `python-docx` | Gồm cả text trong bảng |
 | `.png`, `.jpg`, `.jpeg`, `.tiff`, `.bmp` | OCR qua Tesseract | Cần `OCR_ENABLED=true` (mặc định) |
 
+**Cách 1: Upload qua REST API (`POST /ingest/upload`)**
 ```bash
-cp your-document.pdf data/inbox/     # hoặc .docx / .txt / .md / ảnh
+# Upload file và tự động kích hoạt nạp (tải vào data/inbox/manual/)
+curl -X POST -F "files=@your-document.pdf" 'http://localhost:8000/ingest/upload?auto_run=true'
+```
+
+**Cách 2: Đặt file thủ công vào thư mục đích (`data/inbox/manual/`)**
+```bash
+cp your-document.pdf data/inbox/manual/     # hoặc .docx / .txt / .md / ảnh
 curl -X POST http://localhost:8000/ingest/run
 ```
 

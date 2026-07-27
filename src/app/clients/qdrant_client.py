@@ -8,6 +8,7 @@ Dùng urllib để không phụ thuộc thư viện ngoài.
 from __future__ import annotations
 
 import json
+import logging
 import uuid
 from dataclasses import dataclass, field
 from typing import Any
@@ -15,6 +16,8 @@ from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
 from app.core.config import settings
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass
@@ -220,6 +223,28 @@ class QdrantClient:
             if exc.code == 404:
                 return
             raise RuntimeError(f"Qdrant delete failed: {exc}") from exc
+        except URLError as exc:
+            raise RuntimeError(f"Qdrant unreachable: {exc.reason}") from exc
+
+    def delete_by_doc_id(self, doc_id: str) -> None:
+        """Xoá toàn bộ điểm vector có doc_id hoặc point_id tương ứng."""
+        body = {"filter": {"must": [{"key": "doc_id", "match": {"value": doc_id}}]}}
+        try:
+            self._request(
+                "POST",
+                f"/collections/{self.collection}/points/delete?wait=true",
+                body,
+            )
+            # Cũng thử xóa theo Point ID trực tiếp (nếu doc_id chính là point_id UUIDv5)
+            self._request(
+                "POST",
+                f"/collections/{self.collection}/points/delete?wait=true",
+                {"points": [doc_id]},
+            )
+        except HTTPError as exc:
+            if exc.code == 404:
+                return
+            logger.debug("Qdrant delete_by_doc_id ignore HTTP error: %s", exc)
         except URLError as exc:
             raise RuntimeError(f"Qdrant unreachable: {exc.reason}") from exc
 
