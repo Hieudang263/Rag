@@ -109,8 +109,10 @@ class GDriveChangeDetector:
 
         # Lấy danh sách các source_file hiện có trong Qdrant (self-healing)
         indexed_sources: set[str] = set()
+        qdrant_ok = False
         try:
             indexed_sources = self.qdrant.get_all_sources(prefix="gdrive/")
+            qdrant_ok = True
         except Exception as exc:
             logger.warning("Lỗi lấy danh sách sources từ Qdrant: %s", exc)
 
@@ -127,17 +129,15 @@ class GDriveChangeDetector:
             if seen.get(rel) != key:
                 # File mới hoặc đổi MD5 hash -> luôn thêm vào changed
                 changed.append(_Change(rel, key))
-            elif (
-                not has_running
-                and indexed_sources
-                and source_path not in indexed_sources
-            ):
-                # Self-healing: không kích hoạt khi có job đang chạy
+            elif not has_running and qdrant_ok and source_path not in indexed_sources:
+                # Self-healing: không kích hoạt khi có job chạy.
+                # Kích hoạt khi qdrant_ok=True và file vắng
+                # trong Qdrant (kể cả khi indexed_sources rỗng).
                 changed.append(_Change(rel, key))
 
         # File bị xóa trên Drive HOẶC vector mồ côi trong Qdrant
         removed_set = {rel for rel in seen if rel not in current}
-        if indexed_sources:
+        if qdrant_ok:
             for src in indexed_sources:
                 if src.startswith("gdrive/"):
                     rel = src[len("gdrive/") :]
@@ -148,6 +148,22 @@ class GDriveChangeDetector:
                         removed_set.add(rel)
 
         return changed, list(removed_set)
+
+    def reset_seen_state(self) -> int:
+        """Xóa toàn bộ state tracking trong Redis (gdrive:seen & gdrive:in_flight:*).
+        Dùng khi reindex hoặc buộc sync lại từ đầu."""
+        deleted = 0
+        try:
+            if self.redis.exists(self.seen_key):
+                self.redis.delete(self.seen_key)
+                deleted += 1
+            for key in self.redis.scan_iter("gdrive:in_flight:*"):
+                self.redis.delete(key)
+                deleted += 1
+            logger.info("Đã xóa Redis state tracking của GDrive (count=%d).", deleted)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("Lỗi khi reset Redis state GDrive: %s", exc)
+        return deleted
 
     # ── Emit-then-mark (async; gọi từ scheduler loop) ─────────────────────────────
     def _source_path(self, rel_path: str) -> str:

@@ -256,3 +256,44 @@ async def ingest_upload(
         response_data["job"] = job_data
 
     return response_data
+
+
+@router.post(
+    "/cdc/re-sync",
+    status_code=status.HTTP_202_ACCEPTED,
+    summary="Phát lại toàn bộ CDC snapshot events từ PostgreSQL/Supabase",
+    description=(
+        "Đọc lại các bảng SQL (products, policies, reviews, categories) và bắn lại "
+        "snapshot events vào Kafka để khôi phục vector CDC trong Qdrant khi reindex."
+    ),
+)
+async def ingest_cdc_resync() -> dict:
+    from app.services.cdc_resync_service import CDCResyncService
+
+    resync_service = CDCResyncService()
+    counts = await resync_service.resync_all()
+    return {
+        "status": "accepted",
+        "message": "Đã phát lại toàn bộ CDC snapshot events vào Kafka",
+        "counts": counts,
+    }
+
+
+@router.post(
+    "/gdrive/reset-state",
+    status_code=status.HTTP_200_OK,
+    summary="Xóa Redis tracking state của GDrive (gdrive:seen & gdrive:in_flight)",
+    description=(
+        "Xóa sạch hash state gdrive:seen và cờ in_flight trong Redis để ép "
+        "GDriveChangeDetector quét và nạp lại toàn bộ file trên Google Drive."
+    ),
+)
+def reset_gdrive_state() -> dict:
+    from app.services.gdrive_change_detector import GDriveChangeDetector
+
+    detector = GDriveChangeDetector()
+    deleted = detector.reset_seen_state()
+    return {
+        "status": "success",
+        "message": f"Đã xóa {deleted} keys Redis tracking GDrive",
+    }

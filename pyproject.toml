@@ -36,6 +36,7 @@ aiokafka = "^0.11.0"
 google-api-python-client = "^2.198.0"
 google-auth = "^2.56.2"
 watchdog = "^6.0.0"
+psycopg2-binary = "^2.9.12"
 
 [tool.poetry.group.dev.dependencies]
 pytest = "^8.0.0"
@@ -43,7 +44,6 @@ pytest-asyncio = "^0.23.0"
 pytest-mock = "^3.14.0"
 fakeredis = "2.26.1"
 ruff = "^0.16.0"
-psycopg2-binary = "^2.9.12"
 
 [tool.ruff.lint]
 select = ["E", "F", "I", "B", "UP"]

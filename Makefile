@@ -115,9 +115,15 @@ ingest: ensure-collection
 
 ## reindex: Xoá collection và ingest lại từ đầu (dùng khi đổi model/chiều vector)
 reindex:
-	@printf "$(YELL)⚠ Xoá collection '$(COLLECTION)' và ingest lại...$(NC)\n"
+	@printf "$(YELL)⚠ Xoá collection '$(COLLECTION)', reset GDrive state và ingest lại...$(NC)\n"
 	@curl -sf -X DELETE $(QDRANT_URL)/collections/$(COLLECTION) >/dev/null 2>&1 || true
+	@curl -sf -X POST $(API_URL)/ingest/gdrive/reset-state >/dev/null 2>&1 || true
 	@$(MAKE) --no-print-directory ingest
+	@curl -sf -X POST $(API_URL)/ingest/cdc/re-sync >/dev/null 2>&1 || true
+	@printf "$(GREEN)✔ Reindex hoàn tất (Inbox local + GDrive self-healing + CDC re-sync)!$(NC)\n"
+
+
+
 
 # ── Vận hành ─────────────────────────────────────────────────────────────────
 ## down: Dừng & xoá container (giữ volume/dữ liệu)
@@ -134,7 +140,8 @@ restart:
 
 ## rebuild: Build lại image và khởi động lại (api + workers Kafka)
 rebuild:
-	@$(COMPOSE) up -d --build api ingest-worker file-watcher scheduler
+	@$(COMPOSE) up -d --build --force-recreate --remove-orphans api ingest-worker file-watcher scheduler
+
 
 ## ps: Trạng thái các container
 ps:

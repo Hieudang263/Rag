@@ -50,32 +50,58 @@ sudo apt install -y dos2unix && dos2unix scripts/*.sh
 
 ---
 
-## 1. Hướng Dẫn Khởi Động & Kiểm Tra Sức Khỏe (How to Run & Setup)
+## 1. Hướng Dẫn Khởi Động & Vận Hành Bằng Makefile (Makefile Operations Guide)
 
-### 1.1 Khởi Động Toàn Bộ Hệ Thống (One-Command Startup)
-Hệ thống sử dụng Docker Compose khởi chạy 10 service (`api`, `scheduler`, `ingest-worker`, `file-watcher`, `kafka`, `redis`, `qdrant`, `ollama`, ...):
+Hệ thống hỗ trợ bộ lệnh **Makefile một-chạm (One-Touch Makefile Commands)** giúp tự động hóa toàn bộ quy trình khởi động, kiểm tra sức khỏe, kéo mô hình AI, nạp dữ liệu, reindex và theo dõi log.
+
+### 1.1 Danh Sách Lệnh Makefile Vận Hành Chính
+
+| Lệnh Makefile | Mô tả & Chức năng | Sử dụng khi nào? |
+| :--- | :--- | :--- |
+| **`make up`** | **Một-chạm toàn diện**: Kiểm tra Docker → Bật Tunnel Warp → Up Docker Compose → Chờ services Healthy → Pull Model Ollama → Ingest dữ liệu ban đầu. | Khi mới khởi chạy dự án lần đầu hoặc bắt đầu phiên làm việc. |
+| **`make reindex`** | **Tái lập chỉ mục toàn bộ**: Xóa Qdrant collection, reset Redis tracking state GDrive, ingest lại toàn bộ Inbox local và kích hoạt phát lại CDC snapshot từ PostgreSQL. | Khi đổi Embedding model, đổi chiều vector, hoặc khôi phục dữ liệu hoàn toàn. |
+| **`make down`** | Dừng và xóa các container (giữ nguyên Redis/Qdrant volume dữ liệu). | Khi kết thúc phiên làm việc mà vẫn muốn giữ dữ liệu vector. |
+| **`make restart`** | Khởi động lại toàn bộ 10 container dịch vụ. | Khi muốn khởi động lại nhanh các dịch vụ. |
+| **`make rebuild`** | Build lại Docker image và khởi động lại API & Workers (`api`, `ingest-worker`, `file-watcher`, `scheduler`). | Khi có thay đổi source code Python trong `src/`. |
+| **`make clean`** | **CẢNH BÁO**: Dừng & xóa sạch container **KÈM VOLUMES** (Xóa sạch Qdrant, Redis, Ollama model). | Khi muốn làm sạch môi trường hoàn toàn về trạng thái ban đầu. |
+
+### 1.2 Nhóm Lệnh Theo Dõi Log & Giám Sát Services
 
 ```bash
-# 1. Tạo file .env nếu chưa có
-cp -n .env.example .env
+# Xem log toàn bộ stack (Ctrl-C để thoát)
+make logs
 
-# 2. Build và khởi chạy tất cả service ở chế độ ngầm (-d)
-docker compose up --build -d
+# Xem log riêng từng thành phần
+make logs-api            # Log API Server (FastAPI)
+make logs-ingest-worker  # Log IngestWorker (Kafka per-file consumer)
+make logs-watcher        # Log FileWatcher (Inotify file system detector)
+make logs-scheduler      # Log Scheduler (GDrive streaming detector & RAG eval)
+make logs-kafka          # Log Kafka Broker
+
+# Xem trạng thái các container trong stack
+make ps
 ```
 
-### 1.2 Kiểm Tra Sức Khỏe Các Dịch Vụ
+### 1.3 Nhóm Lệnh Kiểm Thử & Đánh Giá Chất Lượng
+
 ```bash
-# 1. Xem danh sách và trạng thái Healthcheck của 10 container
-docker compose ps
+# Chạy Unit Tests tự động (214+ test cases)
+make test
 
-# 2. Kiểm tra log của các Worker Stream-Native
-docker compose logs -f scheduler ingest-worker file-watcher
+# Chạy E2E Integration Tests (yêu cầu 'make up' trước - Docker services sống)
+make test-integration
 
-# 3. Kiểm tra Readiness Probe (Xác nhận Qdrant & Ollama sẵn sàng)
-curl -s http://localhost:8000/ready | jq .
+# Tự động format & fix lint code bằng ruff
+make fmt
+make lint
+
+# Chạy 1 chu kỳ RAG Triad Evaluation và in kết quả chấm điểm LLM-judge
+make eval
 ```
 
-### 1.3 Cấu Hình Google Drive Rclone Connector (`./config/rclone.conf`)
+---
+
+## 2. Cấu Hình Google Drive Rclone Connector (`./config/rclone.conf`)
 Để kết nối Google Drive, chỉnh sửa file `./config/rclone.conf`:
 ```ini
 [gdrive]
@@ -87,6 +113,7 @@ Kiểm tra kết nối Rclone thành công bằng lệnh metadata nháy nháy (`
 ```bash
 docker exec fpt-scheduler rclone lsjson gdrive: --max-depth 1
 ```
+
 
 ---
 
