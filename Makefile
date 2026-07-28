@@ -1,7 +1,7 @@
 # ==============================================================================
 #  Document Ingestion Pipeline with Monitoring — Makefile
 #  Khởi động, vận hành và kiểm thử toàn bộ stack (Qdrant + Ollama + Redis +
-#  API + Celery worker) bằng các lệnh ngắn gọn.
+#  API + Kafka workers) bằng các lệnh ngắn gọn.
 #
 #  Lệnh một-chạm:   make up      (dựng stack → pull model → ingest → sẵn sàng)
 #  Xem tất cả:      make help
@@ -28,8 +28,9 @@ YELL  := \033[33m
 RED   := \033[31m
 NC    := \033[0m
 
-.PHONY: help up down stop restart rebuild ps logs logs-api logs-worker \
-        check models ensure-collection ingest reindex wait-health \
+.PHONY: help up down stop restart rebuild ps logs logs-api logs-ingest-worker \
+        logs-watcher logs-scheduler logs-kafka \
+        check tunnel models ensure-collection ingest reindex wait-health \
         test lint fmt shell-api clean
 
 ## help: Hiển thị danh sách lệnh
@@ -40,8 +41,12 @@ help:
 		awk -F': ' '{printf "  $(GREEN)%-18s$(NC) %s\n", $$1, $$2}'
 
 # ── Một-chạm ─────────────────────────────────────────────────────────────────
+## tunnel: Kiểm tra & khởi động Cloudflare WARP & 6tunnel bridge cho Supabase IPv6 CDC
+tunnel:
+	@./scripts/setup_warp_tunnel.sh
+
 ## up: Dựng toàn bộ stack → pull model → ingest → sẵn sàng dùng ngay
-up: check
+up: check tunnel
 	@printf "$(CYAN)[1/5] Build & khởi động stack...$(NC)\n"
 	@$(COMPOSE) up -d --build
 	@$(MAKE) --no-print-directory wait-health
@@ -102,7 +107,7 @@ ingest: ensure-collection
 			completed|succeeded|success|done) printf "  $(GREEN)• Ingest xong (%s)$(NC)\n" "$$st"; break;; \
 			failed|error) printf "$(RED)✗ Ingest thất bại (%s).$(NC)\n" "$$st"; exit 1;; \
 		esac; \
-		[ $$(date +%s) -ge $$deadline ] && { printf "$(YELL)⚠ Hết thời gian chờ, kiểm tra 'make logs-worker'.$(NC)\n"; break; }; \
+		[ $$(date +%s) -ge $$deadline ] && { printf "$(YELL)⚠ Hết thời gian chờ, kiểm tra 'make logs-ingest-worker'.$(NC)\n"; break; }; \
 		sleep 4; \
 	done; \
 	cnt=$$(curl -sf $(QDRANT_URL)/collections/$(COLLECTION) | python3 -c "import sys,json;print(json.load(sys.stdin)['result'].get('points_count',0))" 2>/dev/null); \
@@ -110,9 +115,15 @@ ingest: ensure-collection
 
 ## reindex: Xoá collection và ingest lại từ đầu (dùng khi đổi model/chiều vector)
 reindex:
-	@printf "$(YELL)⚠ Xoá collection '$(COLLECTION)' và ingest lại...$(NC)\n"
+	@printf "$(YELL)⚠ Xoá collection '$(COLLECTION)', reset GDrive state và ingest lại...$(NC)\n"
 	@curl -sf -X DELETE $(QDRANT_URL)/collections/$(COLLECTION) >/dev/null 2>&1 || true
+	@curl -sf -X POST $(API_URL)/ingest/gdrive/reset-state >/dev/null 2>&1 || true
 	@$(MAKE) --no-print-directory ingest
+	@curl -sf -X POST $(API_URL)/ingest/cdc/re-sync >/dev/null 2>&1 || true
+	@printf "$(GREEN)✔ Reindex hoàn tất (Inbox local + GDrive self-healing + CDC re-sync)!$(NC)\n"
+
+
+
 
 # ── Vận hành ─────────────────────────────────────────────────────────────────
 ## down: Dừng & xoá container (giữ volume/dữ liệu)
@@ -127,9 +138,10 @@ stop:
 restart:
 	@$(COMPOSE) restart
 
-## rebuild: Build lại image và khởi động lại (api + worker + beat)
+## rebuild: Build lại image và khởi động lại (api + workers Kafka)
 rebuild:
-	@$(COMPOSE) up -d --build api worker beat
+	@$(COMPOSE) up -d --build --force-recreate --remove-orphans api ingest-worker file-watcher scheduler
+
 
 ## ps: Trạng thái các container
 ps:
@@ -143,21 +155,21 @@ logs:
 logs-api:
 	@$(COMPOSE) logs -f --tail=100 api
 
-## logs-worker: Xem log Celery worker
-logs-worker:
-	@$(COMPOSE) logs -f --tail=100 worker
+## logs-ingest-worker: Xem log IngestWorker (Kafka per-file consumer)
+logs-ingest-worker:
+	@$(COMPOSE) logs -f --tail=100 ingest-worker
 
 ## logs-kafka: Xem log Kafka broker
 logs-kafka:
 	@$(COMPOSE) logs -f --tail=100 kafka
 
-## logs-kafka-consumer: Xem log Kafka consumer service
-logs-kafka-consumer:
-	@$(COMPOSE) logs -f --tail=100 kafka-consumer
+## logs-watcher: Xem log FileWatcher (inotify → Kafka)
+logs-watcher:
+	@$(COMPOSE) logs -f --tail=100 file-watcher
 
-## logs-beat: Xem log Celery beat (lịch chấm điểm RAG Triad)
-logs-beat:
-	@$(COMPOSE) logs -f --tail=100 beat
+## logs-scheduler: Xem log Scheduler (rclone sync + reconcile + RAG Triad eval)
+logs-scheduler:
+	@$(COMPOSE) logs -f --tail=100 scheduler
 
 ## eval: Chạy ngay 1 chu kỳ chấm điểm RAG Triad và in kết quả
 eval:

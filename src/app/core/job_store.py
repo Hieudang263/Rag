@@ -1,10 +1,13 @@
 import hashlib
+import logging
 import os
 from datetime import datetime
 
 import redis
 
 from app.core.config import settings
+
+logger = logging.getLogger(__name__)
 
 LUA_STATE_TRANSITION = """
 local job_key = KEYS[1]
@@ -94,6 +97,7 @@ class JobStore:
             "docs_processed": 0,
             "docs_failed": 0,
             "docs_skipped": 0,
+            "docs_updated": 0,
             "error_message": "",
             "retry_of": retry_of,
         }
@@ -172,8 +176,93 @@ class JobStore:
         if self.redis.exists(job_key):
             self.redis.hset(job_key, "docs_total", docs_total)
 
+    _RESULT_FIELD = {
+        "processed": "docs_processed",
+        "failed": "docs_failed",
+        "skipped": "docs_skipped",
+        "updated": "docs_updated",
+    }
+
+    def increment_and_maybe_finalize(
+        self, job_id: str, result: str, folder_path: str | None = None
+    ) -> None:
+        """Streaming per-file: cộng 1 vào counter tương ứng (``processed``/``failed``/
+        ``skipped``/``updated``), rồi TỰ finalize job (succeeded/failed) + nhả folder
+        lock khi tổng đã xử lý == ``docs_total``.
+
+        Thay cho cơ chế chord ``finalize_ingest_job`` của Celery. An toàn với nhiều
+        worker song song: ``HINCRBY`` atomic + state-machine Lua chỉ cho 1 lần
+        running→final, nên chỉ 1 worker finalize thật, các worker khác no-op."""
+        field = self._RESULT_FIELD.get(result)
+        if not field:
+            return
+        job_key = f"job:{job_id}"
+        if not self.redis.exists(job_key):
+            return
+
+        self.redis.hincrby(job_key, field, 1)
+        self.redis.expire(job_key, 86400)
+
+        raw = self.redis.hmget(
+            job_key,
+            [
+                "docs_total",
+                "docs_processed",
+                "docs_failed",
+                "docs_skipped",
+                "docs_updated",
+                "status",
+            ],
+        )
+
+        def _int(v) -> int:
+            try:
+                return int(v.decode("utf-8") if isinstance(v, bytes) else v)
+            except (ValueError, TypeError, AttributeError):
+                return 0
+
+        docs_total = _int(raw[0])
+        done_count = _int(raw[1]) + _int(raw[2]) + _int(raw[3]) + _int(raw[4])
+        failed = _int(raw[2])
+        status = raw[5].decode("utf-8") if isinstance(raw[5], bytes) else (raw[5] or "")
+
+        if docs_total > 0 and done_count >= docs_total and status == "running":
+            final_status = "failed" if failed > 0 else "succeeded"
+            # Lua đảm bảo chỉ transition 1 lần → chỉ 1 worker finalize thật.
+            if self.update_job_status(job_id, final_status):
+                if folder_path:
+                    self.release_folder_lock(folder_path, job_id)
+
+    def set_file_status(self, job_id: str, filename: str, status: str) -> None:
+        """Lưu/cập nhật trạng thái của từng file trong job."""
+        if not job_id or not filename:
+            return
+        try:
+            files_key = f"job_files:{job_id}"
+            self.redis.hset(files_key, filename, status)
+            self.redis.expire(files_key, 86400)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("Lỗi set_file_status cho job %s: %s", job_id, exc)
+
+    def get_job_files(self, job_id: str) -> dict[str, str]:
+        """Lấy toàn bộ danh sách trạng thái từng file của một job."""
+        if not job_id:
+            return {}
+        try:
+            data = self.redis.hgetall(f"job_files:{job_id}")
+            if not data:
+                return {}
+            return {k.decode("utf-8"): v.decode("utf-8") for k, v in data.items()}
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("Lỗi get_job_files cho job %s: %s", job_id, exc)
+            return {}
+
     def get_job(self, job_id: str) -> dict | None:
-        data = self.redis.hgetall(f"job:{job_id}")
+        try:
+            data = self.redis.hgetall(f"job:{job_id}")
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("Lỗi get_job cho job %s: %s", job_id, exc)
+            return None
         if not data:
             return None
 
@@ -208,6 +297,14 @@ class JobStore:
                 jobs.append(job_info)
         jobs.sort(key=lambda j: j.get("created_at", ""), reverse=True)
         return jobs
+
+    def has_running_jobs(self, prefix: str = "") -> bool:
+        """Kiểm tra có job nào đang running hoặc queued không."""
+        for key in self.redis.scan_iter(f"job:{prefix}*"):
+            status = self.redis.hget(key, "status")
+            if status and status.decode("utf-8") in ("running", "queued"):
+                return True
+        return False
 
 
 job_store = JobStore()

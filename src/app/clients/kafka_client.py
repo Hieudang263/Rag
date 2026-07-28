@@ -6,9 +6,13 @@ Quản lý kết nối AIOKafkaProducer bất đồng bộ để gửi message v
 
 from __future__ import annotations
 
+import base64
+import decimal
 import json
 import logging
 import socket
+import uuid
+from datetime import date, datetime
 from typing import Any
 from unittest.mock import MagicMock
 
@@ -19,6 +23,26 @@ from app.core.config import settings
 logger = logging.getLogger(__name__)
 for _name in ("aiokafka", "aiokafka.client", "aiokafka.producer", "aiokafka.consumer"):
     logging.getLogger(_name).setLevel(logging.CRITICAL)
+
+
+def _json_default(obj: Any) -> Any:
+    if isinstance(obj, uuid.UUID):
+        return str(obj)
+    if isinstance(obj, decimal.Decimal):
+        return float(obj)
+    if isinstance(obj, bytes | memoryview):
+        return base64.b64encode(bytes(obj)).decode("ascii")
+    if isinstance(obj, datetime | date):
+        return obj.isoformat()
+    raise TypeError(f"Object of type {type(obj).__name__} is not JSON serializable")
+
+
+def _kafka_serialize_value(v: Any) -> bytes:
+    if isinstance(v, bytes):
+        return v
+    if isinstance(v, str):
+        return v.encode("utf-8")
+    return json.dumps(v, default=_json_default).encode("utf-8")
 
 
 def _resolve_bootstrap_servers(servers: str) -> str:
@@ -52,7 +76,7 @@ class KafkaProducerClient:
             bootstrap = _resolve_bootstrap_servers(self.bootstrap_servers)
             producer = AIOKafkaProducer(
                 bootstrap_servers=bootstrap,
-                value_serializer=lambda v: json.dumps(v).encode("utf-8"),
+                value_serializer=_kafka_serialize_value,
                 key_serializer=lambda k: k.encode("utf-8") if k else None,
             )
             try:

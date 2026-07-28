@@ -8,6 +8,7 @@ Dùng urllib để không phụ thuộc thư viện ngoài.
 from __future__ import annotations
 
 import json
+import logging
 import uuid
 from dataclasses import dataclass, field
 from typing import Any
@@ -15,6 +16,8 @@ from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
 from app.core.config import settings
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass
@@ -111,8 +114,9 @@ class QdrantClient:
                     raise RuntimeError(
                         f"Qdrant failed to create index {field_name}: {index_exc}"
                     ) from index_exc
+
     def count_points(self) -> int:
-        """Đếm tổng số điểm vector hiện có trong collection (dùng cho /metrics/basic)."""
+        """Đếm tổng số điểm vector (dùng cho /metrics/basic)."""
         try:
             resp = self._request("GET", f"/collections/{self.collection}")
         except HTTPError as exc:
@@ -222,6 +226,28 @@ class QdrantClient:
         except URLError as exc:
             raise RuntimeError(f"Qdrant unreachable: {exc.reason}") from exc
 
+    def delete_by_doc_id(self, doc_id: str) -> None:
+        """Xoá toàn bộ điểm vector có doc_id hoặc point_id tương ứng."""
+        body = {"filter": {"must": [{"key": "doc_id", "match": {"value": doc_id}}]}}
+        try:
+            self._request(
+                "POST",
+                f"/collections/{self.collection}/points/delete?wait=true",
+                body,
+            )
+            # Cũng thử xóa theo Point ID trực tiếp (nếu doc_id chính là point_id UUIDv5)
+            self._request(
+                "POST",
+                f"/collections/{self.collection}/points/delete?wait=true",
+                {"points": [doc_id]},
+            )
+        except HTTPError as exc:
+            if exc.code == 404:
+                return
+            logger.debug("Qdrant delete_by_doc_id ignore HTTP error: %s", exc)
+        except URLError as exc:
+            raise RuntimeError(f"Qdrant unreachable: {exc.reason}") from exc
+
     def get_all_sources(self, prefix: str = "") -> set[str]:
         """Lấy tất cả các unique source_file hiện có trong Qdrant collection."""
         sources = set()
@@ -296,18 +322,3 @@ class QdrantClient:
     def search(self, vector: list[float], top_k: int) -> list[dict]:
         """Tìm kiếm dense top-k (tương thích ngược). Xem ``search_dense``."""
         return self.search_dense(vector, top_k)
-
-    def count_points(self) -> int:
-        """
-        Đếm tổng số điểm vector hiện có trong collection
-        (dùng để check index rỗng).
-        """
-        try:
-            resp = self._request("GET", f"/collections/{self.collection}")
-        except HTTPError as exc:
-            if exc.code == 404:
-                return 0
-            raise RuntimeError(f"Qdrant get collection failed: {exc}") from exc
-        except URLError as exc:
-            raise RuntimeError(f"Qdrant unreachable: {exc.reason}") from exc
-        return resp.get("result", {}).get("points_count", 0) or 0

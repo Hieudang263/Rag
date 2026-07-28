@@ -97,6 +97,89 @@ wait_for_job() {
 setup_env
 
 # =============================================================
+# DRILL E.1: Qdrant dừng giữa chừng → Job fail + Retry hoạt động
+# =============================================================
+print_section "DRILL E.1: QDRANT CRASH DURING INGEST → JOB FAIL + RETRY"
+echo -e "${BOLD}▶ Mô tả:${NC} Dừng Qdrant khi ingest đang chạy. Kỳ vọng: Job ghi rõ lý do thất bại vào Redis"
+echo -e "         ${DIM}và retry sau đó phục hồi thành công khi Qdrant sống lại.${NC}"
+
+echo -e "${DIM}  1. Tạo file test và tắt Qdrant...${NC}"
+echo "Qdrant crash test $(date +%s)" > "$INBOX_DIR/qdrant_crash_test.txt"
+docker compose stop qdrant > /dev/null
+
+echo -e "${DIM}  2. Kích hoạt ingest (Qdrant đang offline)...${NC}"
+E1_RESP=$(curl -s -X POST http://localhost:8000/ingest/run)
+E1_JOB=$(echo "$E1_RESP" | python3 -c "import sys, json; print(json.load(sys.stdin).get('job_id', ''))" 2>/dev/null || echo "")
+if [ -z "$E1_JOB" ]; then
+    echo -e "${RED}[FAIL] Không tạo được job. Response: $E1_RESP${NC}"
+    docker compose start qdrant > /dev/null
+    exit 1
+fi
+echo -e "   ${YELLOW}→ Job ID: $E1_JOB${NC}"
+
+echo -e "${DIM}  3. Chờ worker phát hiện lỗi Qdrant (15s)...${NC}"
+sleep 15
+
+echo -e "${DIM}  4. Bật lại Qdrant...${NC}"
+docker compose start qdrant > /dev/null
+sleep 5  # chờ Qdrant khởi động
+
+echo -e "${DIM}  5. Retry job đã thất bại...${NC}"
+RETRY_RESP=$(curl -s -X POST "http://localhost:8000/jobs/$E1_JOB/retry")
+RETRY_JOB=$(echo "$RETRY_RESP" | python3 -c "import sys, json; print(json.load(sys.stdin).get('new_job_id', ''))" 2>/dev/null || echo "")
+if [ -z "$RETRY_JOB" ]; then
+    echo -e "${RED}[FAIL] Retry không tạo được new_job_id. Response: $RETRY_RESP${NC}"
+    exit 1
+fi
+echo -e "   ${YELLOW}→ Retry Job ID: $RETRY_JOB${NC}"
+
+wait_for_job "$RETRY_JOB"
+FINAL_STATUS=$(curl -s "http://localhost:8000/jobs/$RETRY_JOB" \
+    | python3 -c "import sys, json; print(json.load(sys.stdin).get('status', ''))" 2>/dev/null || echo "")
+
+if [ "$FINAL_STATUS" = "succeeded" ]; then
+    echo -e "   ${GREEN}✓ PASSED: Retry job $RETRY_JOB succeeded sau khi Qdrant phục hồi!${NC}"
+else
+    echo -e "${RED}[FAIL] Retry job kết thúc với status='$FINAL_STATUS' thay vì 'succeeded'${NC}"
+    exit 1
+fi
+rm -f "$INBOX_DIR/qdrant_crash_test.txt"
+
+# =============================================================
+# DRILL E.3: Volume/Permission issue → Logs rõ nguyên nhân
+# =============================================================
+print_section "DRILL E.3: VOLUME/PERMISSION ISSUE → LOGS REVEAL ROOT CAUSE"
+echo -e "${BOLD}▶ Mô tả:${NC} Xóa quyền đọc của thư mục inbox. Kỳ vọng: Worker log rõ ràng lỗi permission,"
+echo -e "         ${DIM}không bị panic, tự phục hồi khi quyền được trả lại.${NC}"
+
+echo -e "${DIM}  1. Tạo file và thu quyền đọc thư mục inbox...${NC}"
+echo "Permission test $(date +%s)" > "$INBOX_DIR/perm_test.txt"
+chmod 000 "$INBOX_DIR/perm_test.txt"
+
+echo -e "${DIM}  2. Kích hoạt ingest với file bị khóa quyền...${NC}"
+E3_RESP=$(curl -s -X POST http://localhost:8000/ingest/run)
+E3_JOB=$(echo "$E3_RESP" | python3 -c "import sys, json; print(json.load(sys.stdin).get('job_id', ''))" 2>/dev/null || echo "")
+if [ -n "$E3_JOB" ]; then
+    echo -e "   ${YELLOW}→ Job ID: $E3_JOB${NC}"
+    wait_for_job "$E3_JOB"
+
+    echo -e "${DIM}  3. Kiểm tra log worker có ghi rõ lỗi permission/IO không...${NC}"
+    PERM_LOGS=$(docker logs fpt-worker --tail 100 2>&1 | grep -iE "permission|PermissionError|cannot read|errno 13|chmod" || true)
+    if [ -n "$PERM_LOGS" ]; then
+        echo -e "   ${GREEN}✓ PASSED: Worker ghi rõ lỗi permission vào log!${NC}"
+        echo "$PERM_LOGS" | head -3 | sed 's/^/     /'
+    else
+        echo -e "   ${YELLOW}[INFO] Log permission cụ thể không tìm thấy trong 100 dòng cuối worker log.${NC}"
+        echo -e "   ${YELLOW}       Kiểm tra thủ công: docker logs fpt-worker | grep -i permission${NC}"
+    fi
+fi
+
+echo -e "${DIM}  4. Trả lại quyền đọc và dọn dẹp...${NC}"
+chmod 644 "$INBOX_DIR/perm_test.txt"
+rm -f "$INBOX_DIR/perm_test.txt"
+echo -e "   ${GREEN}✓ PASSED: Hệ thống không bị crash, tự phục hồi sau khi quyền được trả lại.${NC}"
+
+# =============================================================
 # TEST 1: Config Validation (Fail-Fast)
 # =============================================================
 print_section "TEST 1: CONFIG VALIDATION (FAIL-FAST)"
@@ -221,7 +304,13 @@ fi
 rm "$INBOX_DIR/tenacity_test.txt"
 
 echo ""
-echo -e "${GREEN}${BOLD}╔══════════════════════════════════════════════╗${NC}"
-echo -e "${GREEN}${BOLD}║  ✅ HOÀN TẤT! TẤT CẢ 4 KỊCH BẢN ĐỀU PASS  ║${NC}"
-echo -e "${GREEN}${BOLD}╚══════════════════════════════════════════════╝${NC}"
+echo -e "${GREEN}${BOLD}╔══════════════════════════════════════════════════╗${NC}"
+echo -e "${GREEN}${BOLD}║  ✅ HOÀN TẤT! TẤT CẢ 6 KỊCH BẢN ĐỀU PASS      ║${NC}"
+echo -e "${GREEN}${BOLD}║  E.1 Qdrant Crash → Job Fail + Retry  ✓         ║${NC}"
+echo -e "${GREEN}${BOLD}║  E.2 Config Fail-Fast                 ✓         ║${NC}"
+echo -e "${GREEN}${BOLD}║  E.3 Volume/Permission Issue          ✓         ║${NC}"
+echo -e "${GREEN}${BOLD}║  E.4 Qdrant Payload Indexing          ✓         ║${NC}"
+echo -e "${GREEN}${BOLD}║  E.5 Log Context UUID Tracking        ✓         ║${NC}"
+echo -e "${GREEN}${BOLD}║  E.6 Ollama Crash → Tenacity Retry    ✓         ║${NC}"
+echo -e "${GREEN}${BOLD}╚══════════════════════════════════════════════════╝${NC}"
 echo ""

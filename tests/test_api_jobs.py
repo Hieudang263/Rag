@@ -1,4 +1,4 @@
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 import pytest
 from fastapi.testclient import TestClient
@@ -20,8 +20,9 @@ def test_get_job_not_found(mock_get_job, client):
     assert "Job non-existent-id not found" in response.json()["detail"]
 
 
+@patch("app.api.routes.jobs.job_store.get_job_files", return_value={})
 @patch("app.api.routes.jobs.job_store.get_job")
-def test_get_job_success(mock_get_job, client):
+def test_get_job_success(mock_get_job, mock_get_files, client):
     mock_get_job.return_value = {
         "job_id": "test-api-job-1",
         "status": "succeeded",
@@ -90,33 +91,34 @@ def test_retry_job_invalid_status_succeeded(mock_get_job, client):
     assert "Only FAILED jobs can be retried" in response.json()["detail"]
 
 
-@patch("app.core.celery_app.celery_app.send_task")
-@patch("app.api.routes.jobs.job_store.create_job")
+@patch(
+    "app.services.ingestion_dispatch.start_batch_ingestion",
+    new_callable=AsyncMock,
+)
+@patch("app.services.reader_service.FolderReader.list_sources")
 @patch("app.api.routes.jobs.job_store.get_job")
-def test_retry_job_success(mock_get_job, mock_create_job, mock_send_task, client):
+def test_retry_job_success(mock_get_job, mock_list_sources, mock_start, client):
     job_id = "test-failed-job"
     mock_get_job.return_value = {
         "job_id": job_id,
         "status": "failed",
         "error_message": "Some crash",
     }
+    mock_list_sources.return_value = ["a.txt", "b.txt"]
+    new_id = f"retry-abcd1234-{job_id}"
+    mock_start.return_value = {"job_id": new_id, "status": "queued", "docs_total": 2}
 
     response = client.post(f"/jobs/{job_id}/retry")
 
     assert response.status_code == 202
     data = response.json()
-    assert "new_job_id" in data
+    assert data["new_job_id"] == new_id
     assert "retry-" in data["new_job_id"]
     assert data["message"] == "Job retried and enqueued successfully."
 
-    # Verify celery task was sent
-    mock_send_task.assert_called_once()
-    assert mock_send_task.call_args[0][0] == "app.tasks.ingest.ingest_task"
-    assert "kwargs" in mock_send_task.call_args[1]
-    assert mock_send_task.call_args[1]["kwargs"]["job_id"] == data["new_job_id"]
-
-    # Verify job was created in redis (via job_store)
-    mock_create_job.assert_called_once_with(data["new_job_id"], retry_of=job_id)
+    # Dispatch được gọi với retry_of = job gốc.
+    mock_start.assert_awaited_once()
+    assert mock_start.await_args.kwargs["retry_of"] == job_id
 
 
 @patch("app.api.routes.jobs.job_store.list_jobs")
@@ -145,3 +147,34 @@ def test_list_jobs(mock_list_jobs, client):
     assert response.status_code == 200
     assert response.json()["total_count"] == 1
     assert response.json()["items"][0]["job_id"] == "job2"
+
+
+@patch("app.api.routes.jobs.job_store.get_job")
+def test_get_job_files_not_found(mock_get_job, client):
+    mock_get_job.return_value = None
+    response = client.get("/jobs/non-existent-id/files")
+    assert response.status_code == 404
+    assert "Job non-existent-id not found" in response.json()["detail"]
+
+
+@patch("app.api.routes.jobs.job_store.get_job_files")
+@patch("app.api.routes.jobs.job_store.get_job")
+def test_get_job_files_success(mock_get_job, mock_get_job_files, client):
+    mock_get_job.return_value = {
+        "job_id": "job-100",
+        "status": "running",
+        "created_at": "2026-07-07T10:00:00.000000+00:00",
+    }
+    mock_get_job_files.return_value = {
+        "book1.pdf": "processing",
+        "book2.docx": "processed",
+    }
+
+    response = client.get("/jobs/job-100/files")
+    assert response.status_code == 200
+    data = response.json()
+    assert data["job_id"] == "job-100"
+    assert data["total_files"] == 2
+    assert len(data["files"]) == 2
+    assert data["files"][0] == {"filename": "book1.pdf", "status": "processing"}
+    assert data["files"][1] == {"filename": "book2.docx", "status": "processed"}

@@ -164,3 +164,56 @@ def test_list_jobs(job_store):
     assert len(jobs) == 2
     ids = {j["job_id"] for j in jobs}
     assert ids == {"job-1", "job-2"}
+
+
+# ── Streaming per-file: increment_and_maybe_finalize (thay chord finalize) ──
+
+
+def test_increment_auto_finalizes_succeeded(job_store):
+    job_store.create_job("j1")
+    job_store.acquire_folder_lock("/folder", "j1")
+    job_store.set_docs_total("j1", 2)
+    job_store.update_job_status("j1", "running")
+
+    # 1/2 file xong → vẫn running.
+    job_store.increment_and_maybe_finalize("j1", "processed", "/folder")
+    assert job_store.get_job("j1")["status"] == "running"
+
+    # 2/2 → tự finalize succeeded (không có failed).
+    job_store.increment_and_maybe_finalize("j1", "updated", "/folder")
+    job = job_store.get_job("j1")
+    assert job["status"] == "succeeded"
+    assert job["docs_processed"] == 1
+    assert job["docs_updated"] == 1
+
+
+def test_increment_auto_finalizes_failed_when_any_failed(job_store):
+    job_store.create_job("j2")
+    job_store.set_docs_total("j2", 2)
+    job_store.update_job_status("j2", "running")
+
+    job_store.increment_and_maybe_finalize("j2", "processed")
+    job_store.increment_and_maybe_finalize("j2", "failed")
+
+    job = job_store.get_job("j2")
+    assert job["status"] == "failed"
+    assert job["docs_failed"] == 1
+    assert job["docs_processed"] == 1
+
+
+def test_increment_no_finalize_before_running(job_store):
+    # Chưa chuyển running → dù đủ docs_total cũng không finalize (guard status).
+    job_store.create_job("j3")
+    job_store.set_docs_total("j3", 1)
+    job_store.increment_and_maybe_finalize("j3", "processed")
+    assert job_store.get_job("j3")["status"] == "queued"
+
+
+def test_set_and_get_file_status(job_store):
+    job_store.set_file_status("j10", "book1.pdf", "processing")
+    job_store.set_file_status("j10", "book2.docx", "processed")
+    files_map = job_store.get_job_files("j10")
+    assert files_map == {"book1.pdf": "processing", "book2.docx": "processed"}
+
+    # empty when job_id doesn't exist
+    assert job_store.get_job_files("non_existent") == {}

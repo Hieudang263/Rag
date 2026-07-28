@@ -1,144 +1,181 @@
-# Kiến Trúc Event-Driven Ingestion Pipeline
+# Kiến Trúc Event-Driven Ingestion Pipeline (Stream-Native, Async & Self-Healing)
 
-Tài liệu này trình bày chi tiết về kiến trúc nạp dữ liệu bất đồng bộ hướng sự kiện (**Event-Driven Ingestion Pipeline**) sử dụng **Apache Kafka (KRaft mode)**, **Rclone**, **Redis**, **Celery Workers** và **Qdrant Vector DB**.
+Tài liệu này mô tả chi tiết kiến trúc nạp dữ liệu bất đồng bộ hướng sự kiện (**Event-Driven Streaming Ingestion Pipeline**) theo hiện trạng triển khai thực tế (**As-Built Architecture**) với 3 luồng nạp dữ liệu chính: **File Upload Trực Tiếp (Manual Upload)**, **Đồng Bộ Google Drive (GDrive Sync)**, và **Thay Đổi Dữ Liệu Supabase Database (Supabase CDC)**.
 
 ---
 
 ## 1. Tổng Quan Kiến Trúc & Sơ Đồ Mermaid
 
-Hệ thống được thiết kế phân tách rõ ràng làm 2 luồng truyền tải độc lập nhằm tối ưu hóa băng thông mạng và hiệu năng xử lý:
+Hệ thống xử lý 3 luồng nạp dữ liệu vào Vector DB (Qdrant) và Cache (Redis) thông qua **Apache Kafka (KRaft mode)**:
 
-1. **Control/Metadata Stream (Luồng điều khiển nhẹ):** Truyền tải thông điệp sự kiện (Metadata JSON) qua Kafka.
-2. **Data Stream (Luồng dữ liệu tệp nặng):** Tệp tin được ghi trực tiếp vào Shared Storage / S3 Bucket hoặc đồng bộ qua Rclone Connector và được Celery Worker chủ động tải về để xử lý nặng (OCR/Chunking/Embedding).
+1. **Luồng Direct File Upload (Upload Ingestion):** Người dùng gửi file qua API (`POST /ingest/upload`), file được lưu tại `data/inbox/manual/`. `FileWatcher` hoặc API Controller phát `FileIngestEvent` vào Kafka topic `document-file-events`.
+2. **Luồng Google Drive Sync (GDrive Ingestion):** `GDriveChangeDetector` trong `fpt-scheduler` định kỳ quét metadata (`rclone lsjson`), băm MD5 và so sánh để phát hiện file mới/sửa/xóa. Các sự kiện được phát vào Kafka topic `document-file-events`. `IngestWorker` dùng `rclone copyto` để tải tạm từng file, bóc tách văn bản, tính toán embedding và xóa ngay file tạm.
+3. **Luồng Supabase Database CDC (Supabase CDC Ingestion):** Debezium Server kết nối trực tiếp đến PostgreSQL Logical Replication Log (WAL `pgoutput`) trên Supabase DB. Mọi thay đổi dữ liệu trên các bảng (`products`, `categories`, `policies`, `reviews`) được phát dưới dạng sự kiện CDC vào các topic Kafka tương ứng (`supabase.public.*`). `IngestWorker` tiêu thụ sự kiện, chuyển đổi dữ liệu qua `CDCTransformer`, cập nhật danh mục vào Redis cache hoặc tạo embedding đẩy vào Qdrant DB.
 
 ```mermaid
 flowchart TD
-    subgraph Multi_Sources["Nguồn dữ liệu (Data Sources)"]
-        A1["REST API Ingress\n(FastAPI POST /ingest/run /event)"]
-        A2["Database CDC\n(Debezium / Postgres WAL)"]
-        A3["Cloud Storage Event\n(S3 / MinIO Webhook)"]
-        A4["Google Drive Rclone Sync Connector\n(Rclone CLI / Celery Beat)"]
+    subgraph Ingestion_Sources["1. Các Nguồn Nạp Dữ Liệu (Ingestion Sources)"]
+        S1["Direct File Upload<br/>(fpt-api: POST /ingest/upload → data/inbox/manual/)"]
+        S2["Google Drive Storage<br/>(fpt-scheduler: GDriveChangeDetector — rclone lsjson diff)"]
+        S3[("Supabase PostgreSQL DB<br/>(Logical Replication / WAL pgoutput)")]
     end
 
-    subgraph Control_Metadata_Stream["1. Control / Metadata Stream (Luồng sự kiện nhẹ)"]
-        B1["Kafka Topic:\n'document-ingestion-events'"]
-        B2["Kafka Consumer Service\n(aiokafka - At-Least-Once Commit)"]
-        B3[("Redis Broker & Status Store\n(Lock + Metadata TTL 24h)")]
-        B4["Dead Letter Queue Topic:\n'document-ingestion-dlq'"]
+    subgraph Producers_And_Bridge["2. Tầng Phát Hiện & Phát Sự Kiện (Producers & Connectors)"]
+        P1["Local File Watcher / API Ingress<br/>(fpt-file-watcher / fpt-api)"]
+        P2["GDrive Change Publisher<br/>(Phát sự kiện thêm/sửa/xóa file GDrive)"]
+        P3["Debezium Server<br/>(fpt-debezium: Captures PostgreSQL CDC Stream)"]
     end
 
-    subgraph Heavy_Data_Stream["2. Heavy Data Stream (Luồng tệp dung lượng lớn)"]
-        C1[("Shared Volume / Local Storage\n(/app/data/inbox/gdrive)")]
+    subgraph Kafka_Event_Bus["3. Tầng Hàng Đợi Sự Kiện (Apache Kafka — KRaft Mode)"]
+        K1["Topic: 'document-file-events'<br/>(Events từ File Upload & Google Drive)"]
+        K2["Topics: 'supabase.public.*'<br/>(products, categories, policies, reviews)"]
+        K3["Topic DLQ: 'document-file-dlq'<br/>(Dead Letter Queue chứa lỗi không thể phục hồi)"]
     end
 
-    subgraph Worker_Execution_Tier["3. Celery Worker Execution Tier"]
-        D1["Celery Master Task\n(Master Ingest / Fan-out)"]
-        D2["Celery Worker Subtasks\n(Parse PDF/DOCX/OCR ➔ Chunk ➔ Embed)"]
-        D3["Ollama Embedding Service\n(nomic-embed-text)"]
-        D4[("Qdrant Vector Database\n(Dense + Sparse BM25)")]
+    subgraph State_And_Cache["4. Tầng Điều Phối & Cache (Redis State Store)"]
+        R1[("Redis Job & Task Store<br/>job:xxxx, job_files:xxxx")]
+        R2[("Redis Concurrency & Reconciliation Locks<br/>gdrive:seen, gdrive:in_flight:xxxx")]
+        R3[("Redis Category Cache<br/>b2c:categories")]
     end
 
-    %% Flow Control Stream
-    A1 -- "Publish Event (Metadata JSON)" --> B1
-    A2 -- "Publish CDC Event" --> B1
-    A3 -- "Publish S3 Object Created Event" --> B1
-    A4 -- "Publish GDrive Sync Event" --> B1
+    subgraph Worker_Layer["5. Tầng Thực Thi Nạp Dữ Liệu Song Song (IngestWorker Process)"]
+        W1["Kafka Consumer Batch Puller<br/>(aiokafka — Batch multi-topic subscription)"]
+        W2["Asyncio Semaphore Guard (N=4)<br/>(Xử lý 4 task song song)"]
+        W3["Ephemeral File Downloader & Cleaner<br/>(Tải tạm 1 file qua rclone -> Parse -> Xóa file đĩa)"]
+        W4["CDC Row Transformer<br/>(Format text row -> Deterministic UUIDv5 Point ID)"]
+    end
 
-    B1 -- "Poll Message" --> B2
-    B2 -- "Validate & Set Lock/Status" --> B3
-    B2 -- "Enqueue Job" --> D1
-    B2 -. "Message hỏng / Malformed JSON" .-> B4
-    D1 -- "Commit Offset (Sau khi Enqueue thành công)" --> B2
+    subgraph AI_Vector_Store["6. Tầng AI & Vector Database"]
+        E1["Ollama Embedding Engine<br/>(nomic-embed-text — GPU Accelerated, OLLAMA_NUM_PARALLEL=4)"]
+        E2[("Qdrant Vector Database<br/>Collection: 'documents' — HNSW Cosine Indexing")]
+    end
 
-    %% Flow Heavy Data Stream
-    Multi_Sources -- "Sync via Rclone / Save File" --> C1
-    C1 -- "Read File Content" --> D2
-    D1 -- "Fan-out Subtasks" --> D2
-    D2 -- "Generate Vector" --> D3
-    D3 -- "Vector Points" --> D4
+    %% Luồng 1: Upload
+    S1 --> P1
+    P1 -- "Emit FileIngestEvent (path: manual/...)" --> K1
+
+    %% Luồng 2: GDrive
+    S2 --> P2
+    P2 -- "Emit FileIngestEvent (path: gdrive/...)" --> K1
+
+    %% Luồng 3: Supabase CDC
+    S3 --> P3
+    P3 -- "Emit CDC Events (op: c/u/d)" --> K2
+
+    %% Processing
+    K1 --> W1
+    K2 --> W1
+    W1 --> W2
+
+    %% Branching Xử lý File (Upload / GDrive) vs CDC Row (Supabase)
+    W2 -- "File Event" --> W3
+    W3 -- "Text Chunks" --> E1
+
+    W2 -- "CDC Event" --> W4
+    W4 -- "Update Category Hash" --> R3
+    W4 -- "Product / Policy / Review Text" --> E1
+
+    E1 -- "Vectors 768d" --> E2
+
+    %% State & Commitment
+    W2 -- "Release in_flight lock & Job Status" --> R1
+    W2 -- "Update seen_key MD5" --> R2
+    W1 -- "Commit Kafka Offset (Batch Safe)" --> K1
+    W1 -- "Commit Kafka Offset (Batch Safe)" --> K2
+    W2 -. "Permanent / Malformed Error" .-> K3
 ```
 
 ---
 
-## 2. Lý Thuyết Nền Tảng (Core Theory)
+## 2. Chi Tiết 3 Luồng Nạp Dữ Liệu (Detailed Ingestion Flows)
 
-### 2.1 Thay thế HTTP Đồng bộ (Synchronous) bằng Event Streaming (Asynchronous)
-- **HTTP REST (Cũ):** Khi một hệ thống (ví dụ: S3 Webhook) muốn báo cho RAG biết có file mới, nó gọi API `POST` trực tiếp. API này phải đứng chờ xử lý xong mới trả về kết quả (gây Timeout) hoặc API tự gọi thẳng Celery (tạo sự liên kết cứng - Tight Coupling giữa API và Worker).
-- **Kafka Event Streaming (Mới):** API chỉ đóng vai trò "cửa ngõ" (Ingress). Nó nhận request, ném thông điệp vào Kafka và lập tức trả về `202 Accepted` trong 10ms. Kafka sẽ giữ thông điệp đó, phá vỡ liên kết cứng giữa Producer (người gửi) và Consumer (người nhận). Hệ thống đạt được trạng thái **Decoupled (Phân tách hoàn toàn)** và **Fire-and-Forget**.
+### 2.1 Luồng 1: Direct File Upload (Upload Ingestion)
+- **Đường đi dữ liệu:** Người dùng gọi API `POST /ingest/upload` $\rightarrow$ File được ghi trực tiếp vào đĩa đích `data/inbox/manual/` $\rightarrow$ `fpt-file-watcher` (Watchdog real-time) hoặc API Controller phát sự kiện `FileIngestEvent` vào Kafka topic `document-file-events` với prefix đường dẫn `manual/`.
+- **Đặc điểm xử lý:** File có sẵn trên đĩa cục bộ, `IngestWorker` trực tiếp đọc file từ `/app/data/inbox/manual/`, bóc tách nội dung (PDF, DOCX, PPTX, TXT), chia nhỏ văn bản thành các chunk (Text Chunks), tính toán vector embedding thông qua Ollama GPU và upsert vào Qdrant.
 
-### 2.2 Event-Driven Streaming vs. Batch Polling Ingestion
-- **Batch Polling (Cũ):** Hệ thống chủ động chạy định kỳ quét thư mục local. Dễ dẫn đến hiện tượng trễ dữ liệu (high latency) hoặc nghẽn mạng khi số lượng file tăng vọt (traffic spike).
-- **Event-Driven Streaming (Mới):** Ngay khi có file mới hoặc bản ghi mới xuất hiện ở phía Producer, một event metadata nhẹ sẽ được phát vào Kafka Topic. Hệ thống phản ứng và xử lý gần như tức thì (**Sub-second Ingestion Latency**).
+### 2.2 Luồng 2: Google Drive Sync (GDrive Ingestion)
+- **Đường đi dữ liệu:** `fpt-scheduler` chạy `GDriveChangeDetector` theo chu kỳ 20 giây $\rightarrow$ Gọi lệnh `rclone lsjson` lấy metadata và mã hash MD5 của toàn bộ cây thư mục Google Drive $\rightarrow$ So sánh diff với trạng thái đã lưu trong Redis (`gdrive:seen`) và Qdrant DB.
+- **Phát sự kiện & Nạp Ephemeral:**
+  - Phát sự kiện `CREATED`, `MODIFIED` hoặc `REMOVED` vào topic `document-file-events`.
+  - `IngestWorker` nhận sự kiện sẽ dùng `rclone copyto` tải đúng **1 file đó** về thư mục tạm cục bộ (`/tmp/gdrive_temp/`), bóc tách văn bản, tính toán embedding và **xóa ngay file tạm khỏi đĩa** sau khi hoàn thành.
+  - **Quản lý khóa:** Hệ thống sử dụng khóa Redis `gdrive:in_flight:{rel_path}` (TTL 1 giờ) để chống trùng lặp job khi quét nhiều chu kỳ.
 
-### 2.3 At-Least-Once Commit Semantics
-Để đảm bảo **không bị mất mát dữ liệu (No Lost Event)** khi hệ thống gặp sự cố mạng hoặc Redis bị crash:
-- `KafkaConsumerService` cấu hình `enable_auto_commit=False`.
-- Consumer nhận message từ Kafka -> Kiểm tra hợp lệ -> Ghi status & Lock vào Redis -> Dispatch Celery Task.
-- **Chỉ thực hiện `await consumer.commit()` SAU KHI Celery đã nhận task thành công**.
-- Nếu bước ghi Redis hoặc Celery bị lỗi, exception sẽ được tung ra và message **KHÔNG** được commit offset. Kafka sẽ tự động giao lại message (re-delivery) khi kết nối khôi phục.
-
-### 2.4 Dead Letter Queue (DLQ) Pattern
-Đối với các message bị hỏng (Malformed JSON, sai định dạng schema, thiếu thông tin bắt buộc):
-- Nếu cố gắng xử lý lại, consumer sẽ rơi vào vòng lặp vô tận (infinite retry loop) làm nghẽn toàn bộ luồng.
-- **Giải pháp DLQ:** Consumer phát hiện message hỏng ➔ Đẩy nguyên trạng payload + lỗi sang topic `document-ingestion-dlq` ➔ Thực hiện `commit()` message gốc để giải phóng hàng chờ.
-
-### 2.5 Kafka KRaft Mode (No Zookeeper)
-- Sử dụng mô hình điều khiển **KRaft (Kafka Raft Metadata mode)** loại bỏ hoàn toàn sự phụ thuộc vào Zookeeper.
-- Giúp giảm bộ nhớ RAM tiêu tốn, đơn giản hóa cấu hình container trong `docker-compose.yml` và tăng tốc độ khởi động cluster.
-
-### 2.6 Backpressure Control & Scalability
-- **Kafka Topic** hoạt động như một vùng đệm chịu tải (high-throughput buffer).
-- Phân tách tốc độ phát tin nhắn của Producer và tốc độ tiêu thụ của Worker. Nếu lượng tài liệu đẩy vào tăng đột biến, Kafka sẽ giữ lại toàn bộ message an toàn trong log, Celery Worker sẽ tự động tiêu thụ theo đúng năng lực xử lý (Backpressure Control).
+### 2.3 Luồng 3: Supabase Database CDC (Supabase CDC Ingestion)
+- **Đường đi dữ liệu:** Sự thay đổi dữ liệu (`INSERT`, `UPDATE`, `DELETE`) trên các bảng PostgreSQL Supabase (`products`, `categories`, `policies`, `reviews`) được Debezium Server tự động capture qua PostgreSQL Logical Decoding (`pgoutput`) và phát sự kiện CDC trực tiếp vào các Kafka topic:
+  - `supabase.public.products`
+  - `supabase.public.categories`
+  - `supabase.public.policies`
+  - `supabase.public.reviews`
+- **Xử lý sự kiện CDC (`CDCTransformer`):**
+  - **`categories`:** Cập nhật bảng tra cứu danh mục vào Redis Hash `b2c:categories` (`category_id -> category_name`).
+  - **`products`:** Đọc dữ liệu dòng sản phẩm, tra cứu tên danh mục từ Redis Cache (`b2c:categories`), tổng hợp thông tin văn bản sản phẩm, tạo Point ID dạng **UUIDv5 chuẩn** (`make_deterministic_uuid("products", row_id)`), tạo embedding và upsert vào Qdrant. Nếu sản phẩm chuyển trạng thái `is_active = false` hoặc bị `DELETE`, worker tự động xóa vector tương ứng khỏi Qdrant.
+  - **`policies` & `reviews`:** Tổng hợp văn bản chính sách/đánh giá, sinh UUIDv5, tạo embedding và lưu trữ/cập nhật/xóa vector tương ứng trên Qdrant.
 
 ---
 
-## 3. Cấu Hình & Các Trường Metadata Chuẩn
+## 3. Nguyên Lý Kỹ Thuật & Thiết Kế Kiến Trúc (Core Engineering Principles)
 
-Một `DocumentIngestionEvent` tiêu chuẩn phát qua Kafka Topic `document-ingestion-events` có dạng JSON:
+### 3.1 Ephemeral Stream-Native Ingestion (Kiến Trúc Không Mirror Đĩa)
+- **Nguyên lý:** Hệ thống không thực hiện mirror toàn bộ dung lượng Google Drive hay sao chép toàn bộ cơ sở dữ liệu về đĩa cục bộ. Chỉ duy nhất dữ liệu metadata (tên file, hash MD5, thông điệp CDC) được trung chuyển qua Kafka Stream.
+- **Tải tạm theo nhu cầu (On-Demand Ephemeral Fetch):** File chỉ được tải về đĩa tạm đúng 1 file duy nhất tại thời điểm tiêu thụ của `IngestWorker` và bị xóa lập tức trong khối `finally`.
+- **Giới hạn bộ nhớ đỉnh (Peak Storage Boundary):** Dung lượng ổ đĩa tối đa tiêu thụ tại bất kỳ thời điểm nào luôn được khống chế ở mức $\text{Dung lượng đĩa} \approx \text{Concurrency} \times \text{Size}_{\text{max\_file}}$, bảo vệ hệ thống khỏi nguy cơ tràn đĩa.
 
-```json
-{
-  "event_type": "DocumentUploadedEvent",
-  "job_id": "8f3b2a1c-99d8-4f12-a7e3-00e123456789",
-  "source_type": "S3_HOOK",
-  "file_path": "/app/data/inbox/Document-Ingestion-Pipeline.pdf",
-  "sha256": "47edd6b440e135d64fa14621b2ccf5e...",
-  "timestamp": "2026-07-22T10:50:00Z"
-}
-```
+### 3.2 Xử Lý Bất Đồng Bộ Song Song & Gia Tốc GPU (Asyncio Concurrency & GPU Acceleration)
+- **Asyncio Semaphore (N=4):** `IngestWorker` tiêu thụ dữ liệu theo lô từ Kafka (`consumer.getmany(max_records=4)`), điều phối thực thi đồng thời 4 task bất đồng bộ qua `asyncio.Semaphore(ingest_max_concurrency=4)`.
+- **Gia Tốc VRAM GPU Ollama:** Service `fpt-ollama` được cấu hình xử lý song song (`OLLAMA_NUM_PARALLEL=4`) kết hợp GPU passthrough. Khi 4 luồng worker đồng thời gửi request tạo vector embedding (`nomic-embed-text`), GPU VRAM thực thi tính toán ma trận song song, tối ưu hóa băng thông nạp dữ liệu.
 
----
+### 3.3 Đảm Bảo Cam Kết At-Least-Once & Xử Lý Lỗi DLQ (Dead Letter Queue)
+- **Cam kết theo Lô Thủ Công (Manual Commit-by-Batch):** Worker tắt chế độ auto-commit của Kafka (`enable_auto_commit=False`). Offset chỉ được commit khi toàn bộ message trong lô đã được nạp an toàn vào Qdrant/Redis hoặc đã chuyển sang DLQ.
+- **Dead Letter Queue (DLQ):** Nếu tệp tin bị hỏng định dạng vĩnh viễn (lỗi PDF corrupt, không thể parse sau số lần retry tối đa), sự kiện được gửi sang topic `document-file-dlq`. Message gốc được commit để giải phóng Kafka partition, ngăn chặn hiện tượng nghẽn luồng xử lý (Infinite Retry Loop).
 
-## 4. Cơ Chế Đồng Bộ Google Drive bằng Rclone & Reconciliation Engine
-
-Tài liệu này mô tả chi tiết cơ chế đồng bộ dữ liệu từ Google Drive về hệ thống nội bộ (Ingestion Pipeline) bằng **Rclone**, kết hợp với **Namespace Isolation** và **Vector Reconciliation Engine**.
-
-### 4.1 Kiến trúc Đồng bộ mới với Rclone
-Thay thế cho thư viện Python API cũ, hệ thống hiện tại sử dụng công cụ chuẩn doanh nghiệp **Rclone CLI**:
-- **Bảo mật & Cấu hình:** Mount file `./config/rclone.conf` từ host vào vị trí mặc định `/root/.config/rclone/rclone.conf:ro` trong container dưới dạng chỉ đọc (Read-Only).
-- **Xuất định dạng tự động:** Sử dụng cờ `--drive-export-formats pdf,csv,docx,xlsx` để Rclone tự động convert các file Google Docs/Sheets sang định dạng chuẩn trước khi tải về.
-- **Tối ưu hiệu năng:** Rclone chạy bằng Go đa luồng, tự động khôi phục truyền tải khi rớt mạng (Backoff Retry) và kiểm tra toàn vẹn dữ liệu qua checksum.
-
-### 4.2 Namespace Isolation (Phân Mảnh Thư Mục)
-Để tránh việc đồng bộ xóa nhầm các tài liệu được thả thủ công vào hệ thống, không gian lưu trữ đầu vào (`inbox`) được phân mảnh thành các namespace riêng biệt:
+### 3.4 Cơ Chế Tự Phục Hồi & Tự Đồng Bộ (Self-Healing Reconciliation)
+Hệ thống duy trì tính nhất quán tuyệt đối giữa Google Drive / Supabase DB và Qdrant Vector DB thông qua cơ chế Reconciliation kép được bảo vệ bằng khoá Redis:
 
 ```text
-data/inbox/
-├── gdrive/       <-- Rclone chỉ thao tác duy nhất trong phạm vi thư mục này
-├── manual/       <-- Dành cho người dùng đẩy file thủ công
-├── s3/           <-- Dành cho AWS S3 / Cloud Storage khác
-└── (file nạp trực tiếp)
+Google Drive / DB Metadata ──┐
+                             ├──► [Đối chiếu & Kiểm tra điều kiện] ──► Phát Kafka Event
+Qdrant Vector DB Point IDs   ┘         │
+                                       ├── 1. Khớp hash nhưng thiếu Vector trong Qdrant?
+                                       │      └─► CHỈ nạp lại khi KHÔNG có Job chạy (not has_running)
+                                       ├── 2. File đang được Worker xử lý?
+                                       │      └─► Bỏ qua nhờ cờ gdrive:in_flight:{rel_path}
+                                       └── 3. File bị xóa ở Nguồn nhưng còn Vector trong Qdrant?
+                                              └─► CHỈ xóa Vector mồ côi khi KHÔNG in_flight
 ```
 
-### 4.3 Pre/Post-Sync Difference Tracking & Vector Purging
-Để phát hiện chính xác các file đã bị xóa trên Google Drive nhằm giải phóng Vector DB (Qdrant):
-1. **Pre-Sync Snaphot:** Trước khi gọi `rclone sync`, hệ thống ghi nhận tập hợp tất cả các file local đang tồn tại trong `data/inbox/gdrive/`.
-2. **Rclone Execution:** Thực thi `rclone sync gdrive: <destination_path> --drive-root-folder-id <folder_id>`.
-3. **Post-Sync Snapshot:** Ghi nhận lại tập hợp các file local sau khi đồng bộ xong.
-4. **Deletion Reconciliation:** Lấy hiệu của 2 tập hợp (`Pre-Sync - Post-Sync`). Các file vắng mặt ở Post-Sync chính là các file đã bị xóa trên Google Drive.
-5. **Purge Qdrant Vectors:** Hệ thống tự động duyệt qua tập hợp các file bị xóa và gọi `QdrantClient.delete_by_source(file_path)` để gỡ toàn bộ điểm vector tương ứng khỏi Qdrant DB.
+1. **Khóa chống lặp `in_flight`:** Ngay khi phát sự kiện cho một file, scheduler đặt khóa Redis `gdrive:in_flight:{rel_path}` (TTL 1 giờ). Nếu file lớn đang được xử lý, các chu kỳ quét tiếp theo sẽ tự động bỏ qua file này.
+2. **Kiểm tra trạng thái Job đang chạy (`not has_running`):** Tránh nạp trùng lặp khi hệ thống đang xử lý một Job đồng bộ sẵn có.
+3. **Dọn dẹp Vector mồ côi an toàn (Safe Orphan Purging):** Khi file bị xóa trên Google Drive hoặc bản ghi bị gỡ ở database, hệ thống phát sự kiện `REMOVED` / `op='d'` để xóa vector tương ứng trên Qdrant một cách chính xác.
 
-### 4.4 Kích hoạt Ingestion Pipeline qua Kafka
-Sau khi Rclone hoàn tất quá trình tải mới/cập nhật:
-1. Hệ thống phát một `FolderIngestionRequested` event vào **Kafka Topic** `document-ingestion-events`.
-2. Kafka Consumer bắt event và phân phối công việc cho Celery Worker tiến hành Parse ➔ Chunk ➔ Embed ➔ Index vào Qdrant.
+---
+
+## 4. Chi Tiết Các Component Worker
+
+### 4.1 `fpt-scheduler`
+- **Quét metadata định kỳ (Mỗi 20 giây):** Thực thi lệnh `rclone lsjson` lấy bảng băm MD5 từ Google Drive, so sánh khác biệt với Redis (`gdrive:seen`) và Qdrant DB.
+- **Phát sự kiện có kiểm soát:** Tạo `job_id` phát sự kiện vào Kafka `document-file-events` và cập nhật trạng thái trong Redis Job Store.
+- **RAG Evaluation Loop:** Kích hoạt chu kỳ chấm điểm RAG Triad tự động khi được cấu hình.
+
+### 4.2 `fpt-debezium`
+- **Capture CDC Real-time:** Đóng vai trò Debezium Server standalone kết nối PostgreSQL Logical Decoding (`pgoutput`) trên Supabase DB.
+- **Stream-to-Kafka:** Tự động lắng nghe thay đổi dữ liệu từ các bảng `products`, `categories`, `policies`, `reviews` và xuất dữ liệu JSON CDC chuẩn vào các Kafka topic `supabase.public.*`.
+
+### 4.3 `fpt-ingest-worker`
+- **Multi-Topic Consumer:** Đồng thời đăng ký tiêu thụ tin nhắn từ `document-file-events` và tất cả topic `supabase.public.*`.
+- **Tự động khởi tạo Qdrant Collection:** Tự động kiểm tra/tạo mới collection `documents` (vector size 768, HNSW Cosine Indexing).
+- **Phân luồng xử lý:** Tự động điều hướng xử lý file (nạp tạm, bóc tách text chunking) hoặc xử lý dữ liệu dòng CDC (qua `CDCTransformer` với Point ID dạng UUIDv5).
+
+### 4.4 `fpt-file-watcher`
+- Giám sát thời gian thực thư mục cục bộ `data/inbox/` (phân biệt subfolder `manual/`).
+- Phát sự kiện `CREATED`, `MODIFIED`, `REMOVED` vào Kafka ngay khi có file được thêm mới hoặc chỉnh sửa.
+
+---
+
+## 5. Bảo Đảm Tính Toàn Vẹn & Khả Năng Phục Hồi (Reliability & Fault Tolerance)
+
+| Kịch Bản Sự Cố | Cơ Chế Bảo Vệ / Phục Hồi | Hành Vi Hệ Thống |
+| :--- | :--- | :--- |
+| **Worker Crash khi đang nạp** | Kafka Manual Commit (`enable_auto_commit=False`) + TTL `in_flight` | Message chưa commit tự động được Kafka giao lại cho Worker mới. Khóa `in_flight` tự hết hạn. |
+| **File PDF Corrupt / Parser Error** | Exponential Retry (3 lần) + DLQ Topic `document-file-dlq` | Thử lại 3 lần thất bại, Worker ghi log, đánh dấu file `"failed"`, đẩy sang DLQ và commit offset để chạy tiếp. |
+| **Bản ghi DB bị ẩn (`is_active=false`)** | CDC Event Handler (`CDCTransformer`) | Worker tự động xác định sản phẩm bị ẩn và thực hiện gỡ vector tương ứng khỏi Qdrant collection. |
+| **Khởi động lại toàn bộ Stack** | `Qdrant.ensure_collection` + Reconciliation Loop | Collection Qdrant tự động khởi tạo chuẩn, hệ thống tự động kiểm tra và đồng bộ lại dữ liệu thiếu mà không cần thao tác thủ công. |

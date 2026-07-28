@@ -6,14 +6,33 @@ from fastapi.testclient import TestClient
 
 from app.clients.kafka_client import KafkaProducerClient
 from app.main import app
-from app.services.kafka_consumer import KafkaConsumerService
+from app.schemas.streaming import FileIngestEvent
+from app.workers.ingest_worker import IngestWorker
+
+
+def _msg(value: dict | bytes, offset: int = 1) -> MagicMock:
+    m = MagicMock()
+    m.value = value if isinstance(value, bytes) else json.dumps(value).encode("utf-8")
+    m.offset = offset
+    m.topic = "document-file-events"
+    m.key = b"key"
+    return m
+
+
+def _event(**kw) -> dict:
+    base = {
+        "doc_id": "doc:gdrive/a.txt",
+        "source_path": "gdrive/a.txt",
+        "change_type": "created",
+    }
+    base.update(kw)
+    return FileIngestEvent(**base).to_kafka_value()
 
 
 @pytest.mark.asyncio
-async def test_kafka_producer_client_send_event(mocker):
+async def test_kafka_producer_client_send_event():
     producer_mock = MagicMock()
-    send_mock = AsyncMock()
-    send_mock.return_value = MagicMock(partition=0, offset=12)
+    send_mock = AsyncMock(return_value=MagicMock(partition=0, offset=12))
     producer_mock.send_and_wait = send_mock
 
     client = KafkaProducerClient(bootstrap_servers="localhost:9092")
@@ -27,88 +46,93 @@ async def test_kafka_producer_client_send_event(mocker):
 
 
 @pytest.mark.asyncio
-async def test_kafka_consumer_valid_message(mocker):
-    service = KafkaConsumerService()
-    service.consumer = AsyncMock()
-    service.consumer.commit = AsyncMock()
+async def test_ingest_worker_created_commits_and_counts(mocker):
+    worker = IngestWorker()
+    worker.consumer = AsyncMock()
 
-    mocker.patch("app.core.job_store.job_store.acquire_folder_lock", return_value=True)
-    mocker.patch("app.core.job_store.job_store.create_job", return_value=True)
-    ingest_mock = mocker.patch("app.tasks.ingest.ingest_task.apply_async")
-
-    msg = MagicMock()
-    msg.value = json.dumps(
-        {
-            "event_type": "FolderIngestionRequested",
-            "job_id": "job-123",
-            "folder_path": "/app/data/inbox",
-        }
-    ).encode("utf-8")
-    msg.offset = 100
-
-    await service.process_message(msg)
-
-    ingest_mock.assert_called_once_with(
-        kwargs={"job_id": "job-123", "folder_path": "/app/data/inbox"}
+    # Per-file xử lý thành công → action created.
+    mocker.patch.object(
+        worker, "_handle_created_modified", return_value={"action": "created"}
     )
-    service.consumer.commit.assert_called_once()
+    inc = mocker.patch(
+        "app.workers.ingest_worker.job_store.increment_and_maybe_finalize"
+    )
+
+    await worker.process_message(_msg(_event(job_id="job-1"), offset=100))
+
+    # Commit offset sau khi xử lý xong (At-Least-Once).
+    worker.consumer.commit.assert_awaited_once()
+    # Đếm counter 'processed' cho đúng job.
+    inc.assert_called_once()
+    assert inc.call_args.args[0] == "job-1"
+    assert inc.call_args.args[1] == "processed"
 
 
 @pytest.mark.asyncio
-async def test_kafka_consumer_invalid_json_dlq(mocker):
-    service = KafkaConsumerService()
-    service.consumer = AsyncMock()
-    service.consumer.commit = AsyncMock()
+async def test_ingest_worker_removed_deletes_vectors(mocker):
+    worker = IngestWorker()
+    worker.consumer = AsyncMock()
+    delete_mock = mocker.patch.object(worker.qdrant, "delete_by_source")
 
-    dlq_mock = mocker.patch(
+    await worker.process_message(_msg(_event(change_type="removed"), offset=101))
+
+    delete_mock.assert_called_once_with("gdrive/a.txt")
+    worker.consumer.commit.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_ingest_worker_invalid_json_to_dlq(mocker):
+    worker = IngestWorker()
+    worker.consumer = AsyncMock()
+    dlq = mocker.patch(
+        "app.workers.ingest_worker.kafka_producer.send_event", new_callable=AsyncMock
+    )
+
+    await worker.process_message(_msg(b"NOT_JSON", offset=102))
+
+    dlq.assert_awaited_once()
+    assert dlq.call_args.args[0] == worker.dlq_topic
+    worker.consumer.commit.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_ingest_worker_processing_failure_to_dlq(mocker):
+    worker = IngestWorker()
+    worker.consumer = AsyncMock()
+    # Lỗi hạ tầng lặp lại → hết retry → DLQ + đếm 'failed'.
+    mocker.patch.object(
+        worker, "_handle_created_modified", side_effect=RuntimeError("Qdrant down")
+    )
+    mocker.patch("app.workers.ingest_worker.asyncio.sleep", new_callable=AsyncMock)
+    dlq = mocker.patch(
+        "app.workers.ingest_worker.kafka_producer.send_event", new_callable=AsyncMock
+    )
+    inc = mocker.patch(
+        "app.workers.ingest_worker.job_store.increment_and_maybe_finalize"
+    )
+
+    await worker.process_message(_msg(_event(job_id="job-2"), offset=103))
+
+    dlq.assert_awaited_once()
+    assert inc.call_args.args[1] == "failed"
+    # Vẫn commit để giải phóng partition (đã chuyển sang DLQ).
+    worker.consumer.commit.assert_awaited_once()
+
+
+def test_api_ingest_event_requires_valid_file_event(mocker):
+    mocker.patch(
         "app.clients.kafka_client.kafka_producer.send_event", new_callable=AsyncMock
     )
-
-    msg = MagicMock()
-    msg.value = b"NOT_VALID_JSON"
-    msg.offset = 101
-
-    await service.process_message(msg)
-
-    dlq_mock.assert_called_once()
-    assert dlq_mock.call_args[0][0] == service.dlq_topic
-    service.consumer.commit.assert_called_once()
-
-
-@pytest.mark.asyncio
-async def test_kafka_consumer_redis_error_no_commit(mocker):
-    service = KafkaConsumerService()
-    service.consumer = AsyncMock()
-    service.consumer.commit = AsyncMock()
-
-    mocker.patch(
-        "app.core.job_store.job_store.acquire_folder_lock",
-        side_effect=RuntimeError("Redis connection lost"),
-    )
-
-    msg = MagicMock()
-    msg.value = json.dumps(
-        {"event_type": "FolderIngestionRequested", "job_id": "job-err"}
-    ).encode("utf-8")
-    msg.offset = 102
-
-    await service.process_message(msg)
-
-    # Offset MUST NOT be committed on processing error
-    service.consumer.commit.assert_not_called()
-
-
-def test_api_ingest_event(mocker):
-    send_mock = AsyncMock()
-    mocker.patch("app.clients.kafka_client.kafka_producer.send_event", new=send_mock)
-
     test_client = TestClient(app)
-    response = test_client.post(
-        "/ingest/event",
-        json={"event_type": "CDCInsert", "doc_id": "doc-001"},
-    )
 
-    assert response.status_code == 202
-    res_data = response.json()
-    assert res_data["status"] == "accepted"
-    assert "job_id" in res_data
+    # Thiếu source_path → 400.
+    bad = test_client.post("/ingest/event", json={"doc_id": "doc-001"})
+    assert bad.status_code == 400
+
+    # Hợp lệ → 202 + accepted.
+    ok = test_client.post(
+        "/ingest/event",
+        json={"doc_id": "doc:x/a.txt", "source_path": "x/a.txt"},
+    )
+    assert ok.status_code == 202
+    assert ok.json()["status"] == "accepted"
