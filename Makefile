@@ -30,7 +30,7 @@ NC    := \033[0m
 
 .PHONY: help up down stop restart rebuild ps logs logs-api logs-ingest-worker \
         logs-watcher logs-scheduler logs-kafka \
-        check tunnel models ensure-collection ingest reindex wait-health \
+        check models ensure-collection ingest reindex wait-health \
         test lint fmt shell-api clean
 
 ## help: Hiển thị danh sách lệnh
@@ -41,12 +41,8 @@ help:
 		awk -F': ' '{printf "  $(GREEN)%-18s$(NC) %s\n", $$1, $$2}'
 
 # ── Một-chạm ─────────────────────────────────────────────────────────────────
-## tunnel: Kiểm tra & khởi động Cloudflare WARP & 6tunnel bridge cho Supabase IPv6 CDC
-tunnel:
-	@./scripts/setup_warp_tunnel.sh
-
 ## up: Dựng toàn bộ stack → pull model → ingest → sẵn sàng dùng ngay
-up: check tunnel
+up: check
 	@printf "$(CYAN)[1/5] Build & khởi động stack...$(NC)\n"
 	@$(COMPOSE) up -d --build
 	@$(MAKE) --no-print-directory wait-health
@@ -119,8 +115,7 @@ reindex:
 	@curl -sf -X DELETE $(QDRANT_URL)/collections/$(COLLECTION) >/dev/null 2>&1 || true
 	@curl -sf -X POST $(API_URL)/ingest/gdrive/reset-state >/dev/null 2>&1 || true
 	@$(MAKE) --no-print-directory ingest
-	@curl -sf -X POST $(API_URL)/ingest/cdc/re-sync >/dev/null 2>&1 || true
-	@printf "$(GREEN)✔ Reindex hoàn tất (Inbox local + GDrive self-healing + CDC re-sync)!$(NC)\n"
+	@printf "$(GREEN)✔ Reindex hoàn tất (Inbox local + GDrive self-healing)!$(NC)\n"
 
 
 

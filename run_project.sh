@@ -31,7 +31,6 @@ docker info >/dev/null 2>&1 || { printf "${RED}✗ Docker daemon chưa chạy.${
 case "${1:-up}" in
     down)  docker compose down ;;
     *)
-        [ -f "./scripts/setup_warp_tunnel.sh" ] && ./scripts/setup_warp_tunnel.sh
         docker compose up -d --build
         printf "${GREEN}✔ Stack đang lên. Cài 'make' để tự pull model + ingest,${NC}\n"
         printf "${GREEN}  hoặc chạy thủ công: docker exec fpt-ollama ollama pull llama3.2 && ... ${NC}\n"

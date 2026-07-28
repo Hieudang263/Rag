@@ -30,20 +30,10 @@ from typing import Any
 from aiokafka import AIOKafkaConsumer
 
 from app.clients.kafka_client import kafka_producer
-from app.clients.qdrant_client import QdrantClient, QdrantPoint
+from app.clients.qdrant_client import QdrantClient
 from app.core.config import settings
 from app.core.job_store import job_store
 from app.schemas.streaming import ChangeType, FileIngestEvent
-from app.services.cdc_transformer import (
-    format_policy_row,
-    format_product_row,
-    format_review_row,
-    get_category_name_with_fallback,
-    get_product_name_with_fallback,
-    make_deterministic_uuid,
-    update_category_cache,
-    update_product_cache,
-)
 from app.services.embedding_service import OllamaEmbedder
 from app.services.ingest_pipeline import process_document_file
 from app.services.parser_service import ParserError
@@ -85,15 +75,8 @@ class IngestWorker:
         temp_root.mkdir(parents=True, exist_ok=True)
 
     async def start(self) -> None:
-        topics = [
-            self.topic,
-            settings.kafka_topic_cdc_products,
-            settings.kafka_topic_cdc_policies,
-            settings.kafka_topic_cdc_reviews,
-            settings.kafka_topic_cdc_categories,
-        ]
         self.consumer = AIOKafkaConsumer(
-            *topics,
+            self.topic,
             bootstrap_servers=self.bootstrap_servers,
             group_id=self.group_id,
             enable_auto_commit=False,  # At-Least-Once: commit thủ công sau khi xử lý
@@ -222,155 +205,11 @@ class IngestWorker:
             except Exception as exc:  # noqa: BLE001
                 logger.warning("Lỗi xóa cờ in_flight '%s': %s", rel_path, exc)
 
-    async def _process_cdc_message(self, msg: Any) -> bool:
-        """Xử lý sự kiện CDC Debezium cho 4 bảng Supabase B2C."""
-        try:
-            raw_text = msg.value.decode("utf-8")
-            data = json.loads(raw_text)
-        except Exception as exc:  # noqa: BLE001
-            logger.error("CDC Message không hợp lệ [offset=%s]: %s", msg.offset, exc)
-            return True
-
-        payload = data.get("payload", data) if isinstance(data, dict) else {}
-        op = payload.get("op")  # 'c'=create, 'u'=update, 'd'=delete
-        before = payload.get("before") or {}
-        after = payload.get("after") or {}
-
-        topic = msg.topic
-        try:
-            if "categories" in topic:
-                target_row = after if op in ("c", "u") else before
-                if target_row:
-                    update_category_cache(job_store.redis, target_row)
-                return True
-
-            elif "products" in topic:
-                target_row = after if op in ("c", "u", "r") else before
-                if target_row:
-                    update_product_cache(job_store.redis, target_row)
-
-                if op in ("c", "u", "r"):
-                    is_active = bool(after.get("is_active", True))
-                    doc_id = make_deterministic_uuid("products", after.get("id"))
-                    if not is_active:
-                        await asyncio.to_thread(self.qdrant.delete_by_doc_id, doc_id)
-                        logger.info(
-                            "Đã xóa vector sản phẩm is_active=False [id=%s, doc_id=%s]",
-                            after.get("id"),
-                            doc_id,
-                        )
-                    else:
-                        cat_id = after.get("category_id")
-                        cat_name = get_category_name_with_fallback(
-                            cat_id, job_store.redis
-                        )
-                        doc_id, text, payload_data, _ = format_product_row(
-                            after, cat_name
-                        )
-                        vectors = await asyncio.to_thread(self.embedder.embed, text)
-                        point = QdrantPoint(
-                            id=doc_id,
-                            vector=vectors,
-                            payload=payload_data,
-                            sparse=None,
-                        )
-                        await asyncio.to_thread(
-                            self.qdrant.upsert,
-                            [point],
-                        )
-                        logger.info(
-                            "Đã upsert CDC sản phẩm '%s' [doc_id=%s, op=%s]",
-                            after.get("name"),
-                            doc_id,
-                            op,
-                        )
-                elif op == "d":
-                    doc_id = make_deterministic_uuid("products", before.get("id"))
-                    await asyncio.to_thread(self.qdrant.delete_by_doc_id, doc_id)
-                    logger.info("Đã xóa CDC sản phẩm [doc_id=%s]", doc_id)
-                return True
-
-            elif "policies" in topic:
-                if op in ("c", "u", "r"):
-                    is_active = bool(after.get("is_active", True))
-                    doc_id = make_deterministic_uuid("policies", after.get("id"))
-                    if not is_active:
-                        await asyncio.to_thread(self.qdrant.delete_by_doc_id, doc_id)
-                        logger.info(
-                            "Xóa chính sách is_active=False [id=%s, doc_id=%s]",
-                            after.get("id"),
-                            doc_id,
-                        )
-                    else:
-                        doc_id, text, payload_data, _ = format_policy_row(after)
-                        vectors = await asyncio.to_thread(self.embedder.embed, text)
-                        point = QdrantPoint(
-                            id=doc_id,
-                            vector=vectors,
-                            payload=payload_data,
-                            sparse=None,
-                        )
-                        await asyncio.to_thread(
-                            self.qdrant.upsert,
-                            [point],
-                        )
-                        logger.info(
-                            "Đã upsert CDC chính sách '%s' [doc_id=%s, op=%s]",
-                            after.get("title"),
-                            doc_id,
-                            op,
-                        )
-                elif op == "d":
-                    doc_id = make_deterministic_uuid("policies", before.get("id"))
-                    await asyncio.to_thread(self.qdrant.delete_by_doc_id, doc_id)
-                    logger.info("Đã xóa CDC chính sách [doc_id=%s]", doc_id)
-                return True
-
-            elif "reviews" in topic:
-                if op in ("c", "u", "r"):
-                    prod_id = after.get("product_id")
-                    prod_name = get_product_name_with_fallback(prod_id, job_store.redis)
-                    doc_id, text, payload_data = format_review_row(
-                        after, product_name=prod_name
-                    )
-                    vectors = await asyncio.to_thread(self.embedder.embed, text)
-                    point = QdrantPoint(
-                        id=doc_id,
-                        vector=vectors,
-                        payload=payload_data,
-                        sparse=None,
-                    )
-                    await asyncio.to_thread(
-                        self.qdrant.upsert,
-                        [point],
-                    )
-                    logger.info(
-                        "Đã upsert CDC đánh giá cho sản phẩm '%s' [doc_id=%s]",
-                        prod_name,
-                        doc_id,
-                    )
-                elif op == "d":
-                    doc_id = make_deterministic_uuid("reviews", before.get("id"))
-                    await asyncio.to_thread(self.qdrant.delete_by_doc_id, doc_id)
-                    logger.info("Đã xóa CDC đánh giá [doc_id=%s]", doc_id)
-                return True
-
-            return True
-
-        except Exception as exc:  # noqa: BLE001
-            logger.error(
-                "Lỗi xử lý CDC Event [topic=%s, offset=%s]: %s",
-                topic,
-                msg.offset,
-                exc,
-            )
-            return True
-
     async def _process_one(self, msg: Any) -> bool:
         """Xử lý 1 message, KHÔNG commit. Trả ``True`` nếu AN TOÀN để commit (đã nạp
         xong hoặc đã chủ động đẩy DLQ), ``False`` nếu gặp lỗi NGOÀI dự kiến (Kafka/DLQ
         hỏng) — caller sẽ bỏ commit để Kafka redeliver."""
-        # 0. Check Tombstone Message (Debezium xóa key bắn payload null)
+        # 0. Check Tombstone Message (null payload)
         if msg.value is None:
             logger.debug(
                 "Bỏ qua Tombstone message (null payload) [topic=%s, key=%s, offset=%s]",
@@ -379,15 +218,6 @@ class IngestWorker:
                 msg.offset,
             )
             return True
-
-        # 0b. Router kiểm tra sự kiện CDC từ Debezium
-        if msg.topic in (
-            settings.kafka_topic_cdc_products,
-            settings.kafka_topic_cdc_policies,
-            settings.kafka_topic_cdc_reviews,
-            settings.kafka_topic_cdc_categories,
-        ) or msg.topic.startswith("supabase.public."):
-            return await self._process_cdc_message(msg)
 
         # 1. Parse + validate event file thường
         try:

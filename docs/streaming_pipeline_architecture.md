@@ -357,7 +357,7 @@ Thay bằng:
 
 ## 14. Đánh đổi & giới hạn đã biết
 
-- **Chỉ Google Drive** ở nguồn ephemeral hiện tại — S3/SharePoint/Supabase đã bàn tới nhưng
+- **Chỉ Google Drive** ở nguồn ephemeral hiện tại — S3/SharePoint đã bàn tới nhưng
   **cố ý hoãn** ("hiện thực plan trước, chưa cần đến đây đâu"); kiến trúc event-driven hiện có
   (schema `FileIngestEvent` + `POST /ingest/event`) đã đủ tổng quát để thêm connector khác sau
   mà không đổi phần lõi worker.

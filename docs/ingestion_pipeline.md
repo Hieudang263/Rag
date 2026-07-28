@@ -1,34 +1,30 @@
 # Kiến Trúc Event-Driven Ingestion Pipeline (Stream-Native, Async & Self-Healing)
 
-Tài liệu này mô tả chi tiết kiến trúc nạp dữ liệu bất đồng bộ hướng sự kiện (**Event-Driven Streaming Ingestion Pipeline**) theo hiện trạng triển khai thực tế (**As-Built Architecture**) với 3 luồng nạp dữ liệu chính: **File Upload Trực Tiếp (Manual Upload)**, **Đồng Bộ Google Drive (GDrive Sync)**, và **Thay Đổi Dữ Liệu Supabase Database (Supabase CDC)**.
+Tài liệu này mô tả chi tiết kiến trúc nạp dữ liệu bất đồng bộ hướng sự kiện (**Event-Driven Streaming Ingestion Pipeline**) theo hiện trạng triển khai thực tế (**As-Built Architecture**) với 2 luồng nạp dữ liệu chính: **File Upload Trực Tiếp (Manual Upload)** và **Đồng Bộ Google Drive (GDrive Sync)**.
 
 ---
 
 ## 1. Tổng Quan Kiến Trúc & Sơ Đồ Mermaid
 
-Hệ thống xử lý 3 luồng nạp dữ liệu vào Vector DB (Qdrant) và Cache (Redis) thông qua **Apache Kafka (KRaft mode)**:
+Hệ thống xử lý 2 luồng nạp dữ liệu vào Vector DB (Qdrant) và Cache (Redis) thông qua **Apache Kafka (KRaft mode)**:
 
 1. **Luồng Direct File Upload (Upload Ingestion):** Người dùng gửi file qua API (`POST /ingest/upload`), file được lưu tại `data/inbox/manual/`. `FileWatcher` hoặc API Controller phát `FileIngestEvent` vào Kafka topic `document-file-events`.
 2. **Luồng Google Drive Sync (GDrive Ingestion):** `GDriveChangeDetector` trong `fpt-scheduler` định kỳ quét metadata (`rclone lsjson`), băm MD5 và so sánh để phát hiện file mới/sửa/xóa. Các sự kiện được phát vào Kafka topic `document-file-events`. `IngestWorker` dùng `rclone copyto` để tải tạm từng file, bóc tách văn bản, tính toán embedding và xóa ngay file tạm.
-3. **Luồng Supabase Database CDC (Supabase CDC Ingestion):** Debezium Server kết nối trực tiếp đến PostgreSQL Logical Replication Log (WAL `pgoutput`) trên Supabase DB. Mọi thay đổi dữ liệu trên các bảng (`products`, `categories`, `policies`, `reviews`) được phát dưới dạng sự kiện CDC vào các topic Kafka tương ứng (`supabase.public.*`). `IngestWorker` tiêu thụ sự kiện, chuyển đổi dữ liệu qua `CDCTransformer`, cập nhật danh mục vào Redis cache hoặc tạo embedding đẩy vào Qdrant DB.
 
 ```mermaid
 flowchart TD
     subgraph Ingestion_Sources["1. Các Nguồn Nạp Dữ Liệu (Ingestion Sources)"]
         S1["Direct File Upload<br/>(fpt-api: POST /ingest/upload → data/inbox/manual/)"]
         S2["Google Drive Storage<br/>(fpt-scheduler: GDriveChangeDetector — rclone lsjson diff)"]
-        S3[("Supabase PostgreSQL DB<br/>(Logical Replication / WAL pgoutput)")]
     end
 
     subgraph Producers_And_Bridge["2. Tầng Phát Hiện & Phát Sự Kiện (Producers & Connectors)"]
         P1["Local File Watcher / API Ingress<br/>(fpt-file-watcher / fpt-api)"]
         P2["GDrive Change Publisher<br/>(Phát sự kiện thêm/sửa/xóa file GDrive)"]
-        P3["Debezium Server<br/>(fpt-debezium: Captures PostgreSQL CDC Stream)"]
     end
 
     subgraph Kafka_Event_Bus["3. Tầng Hàng Đợi Sự Kiện (Apache Kafka — KRaft Mode)"]
         K1["Topic: 'document-file-events'<br/>(Events từ File Upload & Google Drive)"]
-        K2["Topics: 'supabase.public.*'<br/>(products, categories, policies, reviews)"]
         K3["Topic DLQ: 'document-file-dlq'<br/>(Dead Letter Queue chứa lỗi không thể phục hồi)"]
     end
 
@@ -58,22 +54,13 @@ flowchart TD
     S2 --> P2
     P2 -- "Emit FileIngestEvent (path: gdrive/...)" --> K1
 
-    %% Luồng 3: Supabase CDC
-    S3 --> P3
-    P3 -- "Emit CDC Events (op: c/u/d)" --> K2
-
     %% Processing
     K1 --> W1
-    K2 --> W1
     W1 --> W2
 
-    %% Branching Xử lý File (Upload / GDrive) vs CDC Row (Supabase)
+    %% Processing File Events (Upload / GDrive)
     W2 -- "File Event" --> W3
     W3 -- "Text Chunks" --> E1
-
-    W2 -- "CDC Event" --> W4
-    W4 -- "Update Category Hash" --> R3
-    W4 -- "Product / Policy / Review Text" --> E1
 
     E1 -- "Vectors 768d" --> E2
 
@@ -100,17 +87,6 @@ flowchart TD
   - `IngestWorker` nhận sự kiện sẽ dùng `rclone copyto` tải đúng **1 file đó** về thư mục tạm cục bộ (`/tmp/gdrive_temp/`), bóc tách văn bản, tính toán embedding và **xóa ngay file tạm khỏi đĩa** sau khi hoàn thành.
   - **Quản lý khóa:** Hệ thống sử dụng khóa Redis `gdrive:in_flight:{rel_path}` (TTL 1 giờ) để chống trùng lặp job khi quét nhiều chu kỳ.
 
-### 2.3 Luồng 3: Supabase Database CDC (Supabase CDC Ingestion)
-- **Đường đi dữ liệu:** Sự thay đổi dữ liệu (`INSERT`, `UPDATE`, `DELETE`) trên các bảng PostgreSQL Supabase (`products`, `categories`, `policies`, `reviews`) được Debezium Server tự động capture qua PostgreSQL Logical Decoding (`pgoutput`) và phát sự kiện CDC trực tiếp vào các Kafka topic:
-  - `supabase.public.products`
-  - `supabase.public.categories`
-  - `supabase.public.policies`
-  - `supabase.public.reviews`
-- **Xử lý sự kiện CDC (`CDCTransformer`):**
-  - **`categories`:** Cập nhật bảng tra cứu danh mục vào Redis Hash `b2c:categories` (`category_id -> category_name`).
-  - **`products`:** Đọc dữ liệu dòng sản phẩm, tra cứu tên danh mục từ Redis Cache (`b2c:categories`), tổng hợp thông tin văn bản sản phẩm, tạo Point ID dạng **UUIDv5 chuẩn** (`make_deterministic_uuid("products", row_id)`), tạo embedding và upsert vào Qdrant. Nếu sản phẩm chuyển trạng thái `is_active = false` hoặc bị `DELETE`, worker tự động xóa vector tương ứng khỏi Qdrant.
-  - **`policies` & `reviews`:** Tổng hợp văn bản chính sách/đánh giá, sinh UUIDv5, tạo embedding và lưu trữ/cập nhật/xóa vector tương ứng trên Qdrant.
-
 ---
 
 ## 3. Nguyên Lý Kỹ Thuật & Thiết Kế Kiến Trúc (Core Engineering Principles)
@@ -129,7 +105,7 @@ flowchart TD
 - **Dead Letter Queue (DLQ):** Nếu tệp tin bị hỏng định dạng vĩnh viễn (lỗi PDF corrupt, không thể parse sau số lần retry tối đa), sự kiện được gửi sang topic `document-file-dlq`. Message gốc được commit để giải phóng Kafka partition, ngăn chặn hiện tượng nghẽn luồng xử lý (Infinite Retry Loop).
 
 ### 3.4 Cơ Chế Tự Phục Hồi & Tự Đồng Bộ (Self-Healing Reconciliation)
-Hệ thống duy trì tính nhất quán tuyệt đối giữa Google Drive / Supabase DB và Qdrant Vector DB thông qua cơ chế Reconciliation kép được bảo vệ bằng khoá Redis:
+Hệ thống duy trì tính nhất quán tuyệt đối giữa Google Drive và Qdrant Vector DB thông qua cơ chế Reconciliation kép được bảo vệ bằng khoá Redis:
 
 ```text
 Google Drive / DB Metadata ──┐
@@ -156,14 +132,10 @@ Qdrant Vector DB Point IDs   ┘         │
 - **Phát sự kiện có kiểm soát:** Tạo `job_id` phát sự kiện vào Kafka `document-file-events` và cập nhật trạng thái trong Redis Job Store.
 - **RAG Evaluation Loop:** Kích hoạt chu kỳ chấm điểm RAG Triad tự động khi được cấu hình.
 
-### 4.2 `fpt-debezium`
-- **Capture CDC Real-time:** Đóng vai trò Debezium Server standalone kết nối PostgreSQL Logical Decoding (`pgoutput`) trên Supabase DB.
-- **Stream-to-Kafka:** Tự động lắng nghe thay đổi dữ liệu từ các bảng `products`, `categories`, `policies`, `reviews` và xuất dữ liệu JSON CDC chuẩn vào các Kafka topic `supabase.public.*`.
-
-### 4.3 `fpt-ingest-worker`
-- **Multi-Topic Consumer:** Đồng thời đăng ký tiêu thụ tin nhắn từ `document-file-events` và tất cả topic `supabase.public.*`.
+### 4.2 `fpt-ingest-worker`
+- **Single-Topic Consumer:** Đăng ký tiêu thụ tin nhắn từ `document-file-events`.
 - **Tự động khởi tạo Qdrant Collection:** Tự động kiểm tra/tạo mới collection `documents` (vector size 768, HNSW Cosine Indexing).
-- **Phân luồng xử lý:** Tự động điều hướng xử lý file (nạp tạm, bóc tách text chunking) hoặc xử lý dữ liệu dòng CDC (qua `CDCTransformer` với Point ID dạng UUIDv5).
+- **Phân luồng xử lý:** Tự động điều hướng xử lý file (nạp tạm, bóc tách text chunking, tạo embedding và upsert vào Qdrant).
 
 ### 4.4 `fpt-file-watcher`
 - Giám sát thời gian thực thư mục cục bộ `data/inbox/` (phân biệt subfolder `manual/`).
@@ -177,5 +149,4 @@ Qdrant Vector DB Point IDs   ┘         │
 | :--- | :--- | :--- |
 | **Worker Crash khi đang nạp** | Kafka Manual Commit (`enable_auto_commit=False`) + TTL `in_flight` | Message chưa commit tự động được Kafka giao lại cho Worker mới. Khóa `in_flight` tự hết hạn. |
 | **File PDF Corrupt / Parser Error** | Exponential Retry (3 lần) + DLQ Topic `document-file-dlq` | Thử lại 3 lần thất bại, Worker ghi log, đánh dấu file `"failed"`, đẩy sang DLQ và commit offset để chạy tiếp. |
-| **Bản ghi DB bị ẩn (`is_active=false`)** | CDC Event Handler (`CDCTransformer`) | Worker tự động xác định sản phẩm bị ẩn và thực hiện gỡ vector tương ứng khỏi Qdrant collection. |
 | **Khởi động lại toàn bộ Stack** | `Qdrant.ensure_collection` + Reconciliation Loop | Collection Qdrant tự động khởi tạo chuẩn, hệ thống tự động kiểm tra và đồng bộ lại dữ liệu thiếu mà không cần thao tác thủ công. |

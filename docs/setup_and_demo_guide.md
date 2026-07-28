@@ -58,8 +58,8 @@ Hệ thống hỗ trợ bộ lệnh **Makefile một-chạm (One-Touch Makefile 
 
 | Lệnh Makefile | Mô tả & Chức năng | Sử dụng khi nào? |
 | :--- | :--- | :--- |
-| **`make up`** | **Một-chạm toàn diện**: Kiểm tra Docker → Bật Tunnel Warp → Up Docker Compose → Chờ services Healthy → Pull Model Ollama → Ingest dữ liệu ban đầu. | Khi mới khởi chạy dự án lần đầu hoặc bắt đầu phiên làm việc. |
-| **`make reindex`** | **Tái lập chỉ mục toàn bộ**: Xóa Qdrant collection, reset Redis tracking state GDrive, ingest lại toàn bộ Inbox local và kích hoạt phát lại CDC snapshot từ PostgreSQL. | Khi đổi Embedding model, đổi chiều vector, hoặc khôi phục dữ liệu hoàn toàn. |
+| **`make up`** | **Một-chạm toàn diện**: Kiểm tra Docker → Up Docker Compose → Chờ services Healthy → Pull Model Ollama → Ingest dữ liệu ban đầu. | Khi mới khởi chạy dự án lần đầu hoặc bắt đầu phiên làm việc. |
+| **`make reindex`** | **Tái lập chỉ mục toàn bộ**: Xóa Qdrant collection, reset Redis tracking state GDrive, ingest lại toàn bộ Inbox local. | Khi đổi Embedding model, đổi chiều vector, hoặc khôi phục dữ liệu hoàn toàn. |
 | **`make down`** | Dừng và xóa các container (giữ nguyên Redis/Qdrant volume dữ liệu). | Khi kết thúc phiên làm việc mà vẫn muốn giữ dữ liệu vector. |
 | **`make restart`** | Khởi động lại toàn bộ 10 container dịch vụ. | Khi muốn khởi động lại nhanh các dịch vụ. |
 | **`make rebuild`** | Build lại Docker image và khởi động lại API & Workers (`api`, `ingest-worker`, `file-watcher`, `scheduler`). | Khi có thay đổi source code Python trong `src/`. |
@@ -162,7 +162,7 @@ bash scripts/test_incremental_e2e.sh
 
 ## 3. Kịch Bản Demo Trực Tiếp & Các Test Cases (Live Demo Scenarios & Test Cases)
 
-Phần này mô tả các kịch bản demo trực tiếp theo từng luồng nạp dữ liệu (**Upload**, **Google Drive**, **Supabase CDC**) và các tính năng tra cứu AI RAG.
+Phần này mô tả các kịch bản demo trực tiếp theo từng luồng nạp dữ liệu (**Upload**, **Google Drive**) và các tính năng tra cứu AI RAG.
 
 ---
 
@@ -226,74 +226,9 @@ Phần này mô tả các kịch bản demo trực tiếp theo từng luồng n�
 
 ---
 
-### 🟣 KỊCH BẢN 3: Luồng Supabase PostgreSQL Database CDC (Real-Time CDC & Denormalization)
+### 🟡 KỊCH BẢN 3: Hỏi Đáp RAG & Tra Cứu Dữ Liệu Tích Hợp (Hybrid Search & RAG Chat)
 
-#### Case 3.1: Thêm mới Sản phẩm (`INSERT INTO products`)
-* **Thao tác**: Thực thi SQL trên Supabase Postgres:
-  ```sql
-  INSERT INTO public.products (id, category_id, name, slug, description, price, stock_quantity, is_active)
-  VALUES (
-    'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11'::uuid,
-    1,
-    'Áo Sơ Mi Nam Oxford Premium',
-    'ao-so-mi-oxford',
-    'Chất liệu Cotton Oxford thoáng mát, phom dáng đẹp.',
-    350000,
-    20,
-    true
-  );
-  ```
-* **Hành vi hệ thống**:
-  1. Debezium Server tự động capture WAL event và đẩy vào Kafka topic `supabase.public.products`.
-  2. `IngestWorker` nhận event, lưu mapping `product_id -> name` vào Redis hash `b2c:products`.
-  3. Sinh Point ID chuẩn UUIDv5, tạo embedding và upsert vector sản phẩm vào Qdrant.
-
-#### Case 3.2: Thêm mới Đánh giá Sản phẩm (`INSERT INTO reviews` — Product Denormalization)
-* **Thao tác**: Thực thi SQL tạo đánh giá cho sản phẩm trên:
-  ```sql
-  INSERT INTO public.reviews (id, product_id, rating, comment)
-  VALUES (
-    181,
-    'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11'::uuid,
-    5,
-    'Áo mặc rất mát, phom chuẩn đẹp!'
-  );
-  ```
-* **Hành vi hệ thống**:
-  1. Debezium phát event CDC vào Kafka topic `supabase.public.reviews`.
-  2. `IngestWorker` tự động tra cứu tên sản phẩm từ Redis `b2c:products` (lấy ra `"Áo Sơ Mi Nam Oxford Premium"`).
-  3. Denormalize tên sản phẩm vào nội dung văn bản embedding:
-     `[ĐÁNH GIÁ SẢN PHẨM] Đánh giá cho sản phẩm 'Áo Sơ Mi Nam Oxford Premium': 5/5 sao ⭐...`
-  4. Đưa cả `product_name` và `comment` vào Qdrant Payload và lưu điểm vector vào Qdrant.
-
-#### Case 3.3: Ẩn Sản phẩm (`UPDATE products SET is_active = false`)
-* **Thao tác**:
-  ```sql
-  UPDATE public.products
-  SET is_active = false
-  WHERE id = 'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11'::uuid;
-  ```
-* **Hành vi hệ thống**: `IngestWorker` nhận CDC update `is_active=false` $\rightarrow$ tự động xóa điểm vector sản phẩm tương ứng khỏi Qdrant.
-
-#### Case 3.4: Xóa bản ghi Database (`DELETE FROM products / reviews`)
-* **Thao tác**:
-  ```sql
-  DELETE FROM public.reviews WHERE id = 181;
-  ```
-* **Hành vi hệ thống**: Debezium phát CDC Tombstone/Delete message $\rightarrow$ `IngestWorker` xóa sạch vector đánh giá khỏi Qdrant DB.
-
-#### Case 3.5: Phục hồi toàn bộ dữ liệu Supabase khi Qdrant bị Reset (Initial Re-snapshot)
-* **Thao tác**: Khi Qdrant bị xóa collection hoặc reset dữ liệu, kích hoạt re-snapshot Debezium:
-  ```bash
-  docker compose restart fpt-debezium
-  ```
-* **Hành vi hệ thống**: Debezium Server tự động thực hiện Initial Snapshot, quét lại toàn bộ các bảng Postgres `products`, `categories`, `policies`, `reviews` trên Supabase và đẩy lại sự kiện vào Kafka để `IngestWorker` tái tạo 100% Vector DB.
-
----
-
-### 🟡 KỊCH BẢN 4: Hỏi Đáp RAG & Tra Cứu Dữ Liệu Tích Hợp (Hybrid Search & RAG Chat)
-
-#### Case 4.1: Tra cứu ngữ nghĩa Dense & Hybrid Search (`GET /search`)
+#### Case 3.1: Tra cứu ngữ nghĩa Dense & Hybrid Search (`GET /search`)
 * **Thao tác**:
   ```bash
   curl -s -G 'http://localhost:8000/search' \
@@ -322,7 +257,7 @@ Phần này mô tả các kịch bản demo trực tiếp theo từng luồng n�
   # Xem phản hồi phát luồng gõ chữ thời gian thực (SSE)
   curl -N -X POST http://localhost:8000/rag/stream \
     -H "Content-Type: application/json" \
-    -d '{"question": "Tóm tắt ngắn gọn quy trình nạp dữ liệu CDC của hệ thống."}'
+    -d '{"question": "Tóm tắt ngắn gọn quy trình nạp dữ liệu từ Google Drive của hệ thống."}'
   ```
 
 ---
@@ -333,6 +268,5 @@ Phần này mô tả các kịch bản demo trực tiếp theo từng luồng n�
 | :--- | :--- | :--- |
 | `libnvidia-ml.so.1: cannot open shared object file` | Chưa cấu hình GPU trong WSL 2 hoặc tắt GPU trên host | Thêm `gpuSupport=true` trong `~/.wslconfig` trên Windows và chạy lệnh `wsl --shutdown` rồi mở lại. |
 | `No space left on device` hoặc Tràn ổ cứng | File tạm rclone chưa xóa sau crash | Kiểm tra thư mục `/tmp` trong container `fpt-ingest-worker`. Pipeline dùng khối `finally` đảm bảo 100% tự dọn dẹp file tạm. |
-| `ERROR 42804: column id is of type uuid...` khi chạy SQL | Truyền nhầm kiểu số nguyên vào cột UUID của Supabase | Truyền chuỗi UUID chuẩn (ví dụ `'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11'::uuid`) như trong hướng dẫn Kịch bản 3. |
 | `Job status cứ running hoài` | Worker bị ngắt giữa chừng khi file đang processing | Kiểm tra log DLQ hoặc chờ TTL của khoá `job_files:{job_id}` và cờ `in_flight` giải phóng (1 giờ). |
 | `404 Job not found` khi kiểm tra `/files` | Job ID bị nhập sai hoặc Redis bị reset | Chạy `curl http://localhost:8000/jobs` để xem danh sách ID hợp lệ. |

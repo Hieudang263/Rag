@@ -91,14 +91,14 @@ async def ingest_run(
 @router.post(
     "/event",
     status_code=status.HTTP_202_ACCEPTED,
-    summary="Đẩy trực tiếp 1 per-file event vào Kafka (CDC / S3 / External Hook)",
+    summary="Đẩy trực tiếp 1 per-file event vào Kafka (S3 / Webhook / External Hook)",
     description=(
         "Nhận payload `FileIngestEvent` (doc_id, source_path, change_type...) và phát "
         "vào topic `document-file-events`."
     ),
 )
 async def ingest_event(event: dict) -> dict:
-    """**POST /ingest/event** – phát 1 per-file event tùy biến (CDC/S3/hook)."""
+    """**POST /ingest/event** – phát 1 per-file event tùy biến (S3/Webhook/hook)."""
     try:
         file_event = FileIngestEvent.from_kafka_value(event)
     except Exception as exc:  # noqa: BLE001 - validation
@@ -256,27 +256,6 @@ async def ingest_upload(
         response_data["job"] = job_data
 
     return response_data
-
-
-@router.post(
-    "/cdc/re-sync",
-    status_code=status.HTTP_202_ACCEPTED,
-    summary="Phát lại toàn bộ CDC snapshot events từ PostgreSQL/Supabase",
-    description=(
-        "Đọc lại các bảng SQL (products, policies, reviews, categories) và bắn lại "
-        "snapshot events vào Kafka để khôi phục vector CDC trong Qdrant khi reindex."
-    ),
-)
-async def ingest_cdc_resync() -> dict:
-    from app.services.cdc_resync_service import CDCResyncService
-
-    resync_service = CDCResyncService()
-    counts = await resync_service.resync_all()
-    return {
-        "status": "accepted",
-        "message": "Đã phát lại toàn bộ CDC snapshot events vào Kafka",
-        "counts": counts,
-    }
 
 
 @router.post(
