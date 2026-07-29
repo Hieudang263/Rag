@@ -126,17 +126,23 @@ class TelegramWatchService:
         sources = self.qdrant.get_all_sources(prefix=prefix)
         return sorted(src[len(prefix) :] for src in sources)
 
-    async def _handle_command(self, text: str, chat_id: int | None) -> None:
+    async def _handle_command(self, message: dict, chat_id: int | None) -> None:
         """Xử lý lệnh dạng ``/lenh [tham số]``.
 
-        Telegram Bot API KHÔNG gửi thông báo khi user xóa tin nhắn (giới hạn nền
-        tảng — không có update type nào cho việc đó), nên xóa BẮT BUỘC phải qua
-        lệnh tường minh chứ không thể tự phát hiện như Drive/S3."""
+        Hỗ trợ tính năng Reply: Nếu user vuốt reply một tin nhắn có file đính kèm
+        và gõ ``/delete``, tự động lấy tên file đó làm tham số."""
+        text = (message.get("text") or "").strip()
         parts = text.split(maxsplit=1)
         command = parts[0].lower().lstrip("/")
         # Telegram cho phép gọi lệnh kèm tên bot (vd "/delete@my_bot") khi ở group.
         command = command.split("@", 1)[0]
         argument = parts[1].strip() if len(parts) > 1 else ""
+
+        if command == "delete" and not argument:
+            reply_to = message.get("reply_to_message")
+            if reply_to and "document" in reply_to:
+                doc = reply_to["document"]
+                argument = doc.get("file_name") or f"{doc['file_id']}.bin"
 
         if command in ("start", "help"):
             await self._reply(chat_id, _HELP_TEXT)
@@ -199,7 +205,9 @@ class TelegramWatchService:
         if message:
             text = (message.get("text") or "").strip()
             if text.startswith("/"):
-                await self._handle_command(text, (message.get("chat") or {}).get("id"))
+                await self._handle_command(
+                    message, (message.get("chat") or {}).get("id")
+                )
                 return
 
         extracted = self._extract_document(update)
