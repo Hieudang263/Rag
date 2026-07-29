@@ -178,6 +178,7 @@ class GDriveChangeDetector:
             change_type=ChangeType.CREATED,
             remote_ref=f"{self.remote}:{change.rel_path}",
             job_id=job_id,
+            connector="gdrive",
         )
         await kafka_producer.send_event(
             topic=settings.kafka_topic_file_events,
@@ -199,6 +200,7 @@ class GDriveChangeDetector:
             source_path=source,
             change_type=ChangeType.REMOVED,
             job_id=job_id,
+            connector="gdrive",
         )
         await kafka_producer.send_event(
             topic=settings.kafka_topic_file_events,

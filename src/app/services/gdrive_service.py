@@ -59,10 +59,10 @@ class GoogleDriveSyncService:
                 "downloaded": 0,
             }
 
-        destination_path = Path(target_dir or settings.ingest_folder) / "gdrive"
+        destination_path = Path(target_dir or settings.gdrive_archive_dir)
         if str(destination_path).startswith("/app") and not Path("/app").exists():
             project_root = Path(__file__).parent.parent.parent.parent
-            destination_path = project_root / "data" / "inbox" / "gdrive"
+            destination_path = project_root / "data" / "gdrive"
 
         destination_path.mkdir(parents=True, exist_ok=True)
 

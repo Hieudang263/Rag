@@ -16,6 +16,9 @@ class Settings:
     # --- Model & Collection ---
     ollama_llm_model: str = os.getenv("OLLAMA_LLM_MODEL", "llama3.2")
     ollama_embed_model: str = os.getenv("OLLAMA_EMBED_MODEL", "nomic-embed-text")
+    # Timeout gọi /api/generate (giây). Máy yếu/RAM căng có thể mất >60s cho câu
+    # trả lời dài — để rộng hơn mặc định cũ (60s) tránh cắt giữa chừng.
+    ollama_generate_timeout: float = float(os.getenv("OLLAMA_GENERATE_TIMEOUT", "120"))
     collection_name: str = os.getenv("COLLECTION_NAME", "documents")
 
     # --- Chunking ---
@@ -83,8 +86,103 @@ class Settings:
     gdrive_stream_mode: bool = (
         os.getenv("GDRIVE_STREAM_MODE", "false").lower() == "true"
     )
-    # Thư mục tải-tạm cho stream mode; worker xóa file sau embed + quét dọn lúc start.
-    gdrive_temp_dir: str = os.getenv("GDRIVE_TEMP_DIR", "/app/data/tmp_ingest")
+    # Thư mục tải-tạm DÙNG CHUNG cho mọi connector cần fetch-rồi-xóa (Drive stream
+    # mode, S3) — worker xóa file sau embed + quét dọn lúc start.
+    ingest_temp_dir: str = os.getenv("INGEST_TEMP_DIR", "/app/data/tmp_ingest")
+
+    # --- Google Drive Push Notifications (real-time, thay poll) ---
+    # true → đăng ký kênh Drive changes.watch(), Google tự gọi webhook khi có đổi
+    # (near-real-time, giây) thay vì chờ chu kỳ poll. Poll cũ vẫn chạy làm lưới an
+    # toàn (chu kỳ chậm hơn) phòng khi webhook bị lỡ (mạng/tunnel gián đoạn).
+    gdrive_webhook_enabled: bool = (
+        os.getenv("GDRIVE_WEBHOOK_ENABLED", "false").lower() == "true"
+    )
+    # Khi webhook BẬT, poll không cần chạy sát (20s) nữa vì webhook đã lo phần
+    # near-real-time — chu kỳ này chỉ còn là lưới an toàn (phòng tunnel/webhook lỡ).
+    # Khi webhook TẮT, poll vẫn dùng gdrive_sync_interval_seconds/minutes như cũ.
+    gdrive_poll_fallback_seconds: int = int(
+        os.getenv("GDRIVE_POLL_FALLBACK_SECONDS", "300")
+    )
+    # URL public HTTPS mà Google gọi vào (vd qua Cloudflare Tunnel),
+    # không có dấu / cuối.
+    # Rỗng → không tự đăng ký kênh được (log lỗi rõ ràng khi start).
+    gdrive_webhook_base_url: str = os.getenv("GDRIVE_WEBHOOK_BASE_URL", "")
+    # Secret để verify request webhook thật sự từ kênh ta đã đăng ký (chống giả mạo).
+    # Rỗng → tự sinh 1 lần lúc khởi động (uuid4), chỉ tồn tại trong Redis, không cần
+    # đặt tay trừ khi muốn cố định qua các lần restart.
+    gdrive_webhook_token: str = os.getenv("GDRIVE_WEBHOOK_TOKEN", "")
+    # Gia hạn kênh trước khi Google hết hạn (docs khuyến nghị không quá vài ngày).
+    gdrive_channel_renew_hours: int = int(os.getenv("GDRIVE_CHANNEL_RENEW_HOURS", "12"))
+    # host:port API metrics nội bộ của cloudflared (endpoint /quicktunnel trả về
+    # hostname hiện tại) — tunnel_registrar tự dò URL qua đây, KHÔNG cần dán tay.
+    cloudflared_metrics_addr: str = os.getenv(
+        "CLOUDFLARED_METRICS_ADDR", "cloudflared:20241"
+    )
+    tunnel_registrar_poll_seconds: int = int(
+        os.getenv("TUNNEL_REGISTRAR_POLL_SECONDS", "10")
+    )
+
+    # --- S3 Ingestion (LocalStack local, hoặc AWS thật sau này) ---
+    # true → bật vòng long-poll SQS (thay S3 Event Notification) trong scheduler.
+    s3_enabled: bool = os.getenv("S3_ENABLED", "false").lower() == "true"
+    # Rỗng = trỏ AWS thật (cần IAM credentials thật, KHÔNG dùng access key giả bên
+    # dưới). LocalStack: http://localstack:4566 — cùng 1 boto3 client, chỉ khác
+    # endpoint này, không cần đổi code khi chuyển sang AWS thật.
+    s3_endpoint_url: str = os.getenv("S3_ENDPOINT_URL", "http://localstack:4566")
+    s3_region: str = os.getenv("S3_REGION", "us-east-1")
+    s3_bucket_name: str = os.getenv("S3_BUCKET_NAME", "documents")
+    s3_queue_name: str = os.getenv("S3_QUEUE_NAME", "document-events")
+    # LocalStack chấp nhận giá trị bất kỳ (không xác thực thật) — với AWS thật thì
+    # đây phải là access key/secret IAM thật, KHÔNG dùng "test".
+    s3_access_key_id: str = os.getenv("S3_ACCESS_KEY_ID", "test")
+    s3_secret_access_key: str = os.getenv("S3_SECRET_ACCESS_KEY", "test")
+    # Long-poll: receive_message BLOCK tới khi có message HOẶC hết chừng này giây —
+    # KHÔNG phải chu kỳ sleep-rồi-hỏi-lại (không phải polling định kỳ).
+    s3_sqs_wait_seconds: int = int(os.getenv("S3_SQS_WAIT_SECONDS", "20"))
+
+    # --- Telegram Bot Ingestion (webhook, real-time — tái dùng hạ tầng webhook
+    # Drive: webhook-receiver + cloudflared + tunnel-registrar, KHÔNG cần container
+    # mới) ---
+    telegram_webhook_enabled: bool = (
+        os.getenv("TELEGRAM_WEBHOOK_ENABLED", "false").lower() == "true"
+    )
+    # Token bot từ @BotFather. KHÔNG có giá trị mặc định — bắt buộc set trong
+    # .env, KHÔNG bao giờ hardcode/commit giá trị thật.
+    telegram_bot_token: str = os.getenv("TELEGRAM_BOT_TOKEN", "")
+    # Secret verify request thật sự từ Telegram (header X-Telegram-Bot-Api-Secret-
+    # Token) — chống giả mạo, giống cơ chế GDRIVE_WEBHOOK_TOKEN. Rỗng → tự sinh
+    # uuid4 lúc khởi động.
+    telegram_webhook_secret: str = os.getenv("TELEGRAM_WEBHOOK_SECRET", "")
+    # Lưu VĨNH VIỄN file gốc nhận từ Telegram — sibling của INGEST_FOLDER
+    # (data/inbox), KHÔNG nested bên trong: file_watcher chỉ watch data/inbox
+    # nên đặt ở đây tránh bị nó tự bắt lại (redundant với event connector đã
+    # tự phát), đồng thời không mất real-time + phản hồi ngay trong chat.
+    telegram_archive_dir: str = os.getenv("TELEGRAM_ARCHIVE_DIR", "/app/data/telegram")
+    gdrive_archive_dir: str = os.getenv("GDRIVE_ARCHIVE_DIR", "/app/data/gdrive")
+    s3_archive_dir: str = os.getenv("S3_ARCHIVE_DIR", "/app/data/s3")
+
+    # --- Email Ingestion (IMAP IDLE, real-time — KHÔNG cron/poll định kỳ) ---
+    email_enabled: bool = os.getenv("EMAIL_ENABLED", "false").lower() == "true"
+    email_imap_host: str = os.getenv("EMAIL_IMAP_HOST", "imap.mail.yahoo.com")
+    email_imap_port: int = int(os.getenv("EMAIL_IMAP_PORT", "993"))
+    # Bắt buộc dùng App Password (KHÔNG dùng mật khẩu đăng nhập chính) — Yahoo/
+    # Gmail đều yêu cầu App Password riêng cho IMAP bên thứ 3. Set trực tiếp
+    # trong .env trên máy bạn, KHÔNG gõ qua chat/nơi khác.
+    email_imap_username: str = os.getenv("EMAIL_IMAP_USERNAME", "")
+    email_imap_app_password: str = os.getenv("EMAIL_IMAP_APP_PASSWORD", "")
+    email_folder: str = os.getenv("EMAIL_FOLDER", "INBOX")
+    # Lưu VĨNH VIỄN file đính kèm — sibling của INGEST_FOLDER, cùng lý do với
+    # TELEGRAM_ARCHIVE_DIR ở trên (tránh file_watcher bắt lại, giữ real-time).
+    email_archive_dir: str = os.getenv("EMAIL_ARCHIVE_DIR", "/app/data/email")
+    # Chỉ nạp mail có chữ này trong TIÊU ĐỀ (không phân biệt hoa/thường) — bắt
+    # buộc khi dùng hòm mail cá nhân (không phải hộp thư riêng cho doanh nghiệp)
+    # để tránh nạp nhầm email đời thường. Mail không khớp bị bỏ qua HOÀN TOÀN
+    # (không đọc, không đánh dấu \Seen) — không đụng gì tới hộp thư cá nhân.
+    email_subject_marker: str = os.getenv("EMAIL_SUBJECT_MARKER", "INGEST")
+    # Từ khóa PHỤ (đi sau marker ở trên) để ra lệnh XÓA thay vì nạp. Vd tiêu đề
+    # "INGEST DELETE bao_cao.pdf" → xóa tài liệu 'bao_cao.pdf' khỏi Qdrant + đĩa.
+    # So khớp không phân biệt hoa/thường, giống email_subject_marker.
+    email_delete_keyword: str = os.getenv("EMAIL_DELETE_KEYWORD", "DELETE")
 
     # --- OCR ---
     ocr_enabled: bool = os.getenv("OCR_ENABLED", "true").lower() == "true"

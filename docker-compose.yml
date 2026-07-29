@@ -121,11 +121,18 @@ services:
       ollama:
         condition: service_healthy
     networks:
-      - frontend # ephemeral stream: worker chạy rclone copyto → cần Internet gọi Drive
+      # frontend: worker là bên TẢI THẬT cho mọi connector cần Internet — rclone
+      # copyto (Drive), boto3 (S3/LocalStack — LocalStack ở ragnet nên không bắt
+      # buộc, nhưng S3 thật thì cần), Bot API (Telegram getFile).
+      - frontend
       - ragnet
       - backend
     volumes:
       - ./data/inbox:/app/data/inbox
+      - ./data/telegram:/app/data/telegram
+      - ./data/email:/app/data/email
+      - ./data/gdrive:/app/data/gdrive
+      - ./data/s3:/app/data/s3
       - ./src/app:/app/app
       - model_cache:/app/.cache
       # Stream mode: worker là bên tải-tạm từ Drive → cần config rclone + key Service Account.
@@ -173,14 +180,123 @@ services:
       qdrant:
         condition: service_healthy
     networks:
-      - frontend # rclone cần Internet để gọi Google Drive
+      # frontend: rclone gọi Drive, setWebhook/IMAP IDLE gọi api.telegram.org /
+      # imap.mail.yahoo.com — mọi connector cần Internet đều dùng chung network này.
+      - frontend
       - backend
       - ragnet
     volumes:
       - ./data/inbox:/app/data/inbox
+      # Sibling của data/inbox (KHÔNG nested) — EmailWatchService (chạy trong
+      # container này) GHI file đính kèm vào đây; ingest-worker ĐỌC lại từ
+      # cùng volume host để parse/chunk/embed (2 container khác nhau).
+      - ./data/email:/app/data/email
       - ./src/app:/app/app
       - ./capable-pixel-502006-s9-9c063f70552b.json:/app/capable-pixel-502006-s9-9c063f70552b.json:ro
       - ./config/rclone.conf:/root/.config/rclone/rclone.conf:ro
+
+  # ── Webhook Receiver: app TỐI GIẢN, CHỈ có /webhooks/gdrive ────────────────
+  # Tách khỏi 'api' đầy đủ có chủ đích: Cloudflare Tunnel forward TOÀN BỘ path
+  # tới container đích — nếu trỏ vào 'api' thì /rag/chat, /ingest/run, /search...
+  # (không xác thực) sẽ bị lộ ra Internet công khai theo. Container này chỉ có
+  # đúng 1 route nghiệp vụ (đã verify token) + /healthz.
+  webhook-receiver:
+    build:
+      context: .
+    container_name: fpt-webhook-receiver
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      REDIS_URL: redis://redis:6379/0
+      TZ: Asia/Ho_Chi_Minh
+    command: python -m uvicorn app.workers.webhook_receiver:app --host 0.0.0.0 --port 8080
+    profiles:
+      - webhook
+    depends_on:
+      redis:
+        condition: service_healthy
+    networks:
+      - frontend # gọi Drive changes.list() khi xử lý notification
+      - ragnet # Redis (state gdrive:seen/in_flight) + bị cloudflared gọi vào
+    volumes:
+      - ./src/app:/app/app
+      - ./capable-pixel-502006-s9-9c063f70552b.json:/app/capable-pixel-502006-s9-9c063f70552b.json:ro
+      - ./config/rclone.conf:/root/.config/rclone/rclone.conf:ro
+
+  # ── Cloudflare Tunnel: expose webhook-receiver ra HTTPS public ─────────────
+  # "Quick tunnel" — KHÔNG cần tài khoản Cloudflare. URL đổi mỗi lần restart,
+  # nhưng 'tunnel-registrar' bên dưới tự dò + đăng ký lại — KHÔNG cần dán tay.
+  cloudflared:
+    image: cloudflare/cloudflared:latest
+    container_name: fpt-cloudflared
+    restart: unless-stopped
+    # --metrics mở endpoint nội bộ /quicktunnel (trả hostname hiện tại dạng JSON)
+    # để tunnel-registrar tự dò, không cần parse log.
+    command: tunnel --no-autoupdate --metrics 0.0.0.0:20241 --url http://webhook-receiver:8080
+    profiles:
+      - webhook
+    depends_on:
+      webhook-receiver:
+        condition: service_started
+    networks:
+      - frontend
+      - ragnet
+
+  # ── Tunnel Registrar: tự dò URL cloudflared, KHÔNG cần dán tay .env ────────
+  tunnel-registrar:
+    build:
+      context: .
+    container_name: fpt-tunnel-registrar
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      REDIS_URL: redis://redis:6379/0
+      TZ: Asia/Ho_Chi_Minh
+    command: python -m app.workers.tunnel_registrar
+    profiles:
+      - webhook
+    depends_on:
+      redis:
+        condition: service_healthy
+      cloudflared:
+        condition: service_started
+    networks:
+      - ragnet # chỉ cần gọi cloudflared:20241 (metrics) + ghi Redis, KHÔNG cần Internet
+    volumes:
+      - ./src/app:/app/app
+
+  # ── LocalStack: giả lập S3 + SQS local (KHÔNG cần tài khoản AWS thật) ──────
+  # Cơ chế real-time: S3 Event Notification -> SQS -> scheduler long-poll SQS
+  # (KHÔNG polling định kỳ). Init script tạo sẵn bucket + queue + notification
+  # config lúc container "ready" (xem config/localstack-init/01-init.sh).
+  localstack:
+    image: localstack/localstack:3.8.1
+    container_name: fpt-localstack
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      SERVICES: s3,sqs
+      # Giữ state qua restart (bucket/queue không phải tạo lại mỗi lần) — tiện demo.
+      PERSISTENCE: 1
+    profiles:
+      - s3
+    ports:
+      - "4566:4566" # tiện debug tay bằng awslocal/aws-cli từ host, không bắt buộc
+    volumes:
+      - localstack_data:/var/lib/localstack
+      - ./config/localstack-init:/etc/localstack/init/ready.d:ro
+    networks:
+      # ragnet: nơi kafka/redis đã có, và scheduler + ingest-worker đã sẵn có mặt
+      # -> không cần thêm network cho 2 service đó để gọi tới localstack.
+      - ragnet
+    healthcheck:
+      test: [ "CMD", "curl", "-sf", "http://localhost:4566/_localstack/health" ]
+      interval: 10s
+      timeout: 5s
+      retries: 10
 
   api:
     build:
@@ -202,6 +318,10 @@ services:
       - "8000:8000"
     volumes:
       - ./data/inbox:/app/data/inbox
+      - ./data/telegram:/app/data/telegram
+      - ./data/email:/app/data/email
+      - ./data/gdrive:/app/data/gdrive
+      - ./data/s3:/app/data/s3
       - ./tests:/app/tests
       - ./src/app:/app/app
       - model_cache:/app/.cache
@@ -234,6 +354,8 @@ volumes:
   redis_data:
   model_cache:
     # cache model reranker (fastembed/HF) để không tải lại khi restart
+  localstack_data:
+    # state S3/SQS (bucket/queue) của LocalStack, giữ qua restart
 
 networks:
   frontend:

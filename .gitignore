@@ -40,3 +40,18 @@ WBS_Hội Bàn Tròn.xlsx
 git_diff_*.txt
 output.json
 docs/Hieu code/
+
+# Data archives and sample files
+data/email/*
+!data/email/.gitkeep
+data/gdrive/*
+!data/gdrive/.gitkeep
+data/telegram/*
+!data/telegram/.gitkeep
+data/s3/*
+!data/s3/.gitkeep
+data/inbox/*
+!data/inbox/.gitkeep
+!data/inbox/gdrive/.gitkeep
+!data/inbox/manual/.gitkeep
+!data/inbox/s3/.gitkeep

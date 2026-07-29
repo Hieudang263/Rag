@@ -171,6 +171,45 @@ eval:
 	@curl -sf -X POST $(API_URL)/eval/rag-triad/run | python3 -m json.tool || \
 		printf "$(RED)✗ Không gọi được endpoint eval (API đã chạy chưa?)$(NC)\n"
 
+## gdrive-tunnel-up: Bật webhook-receiver + Cloudflare Tunnel + tunnel-registrar
+## (tự dò URL, tự đăng ký kênh Drive — KHÔNG cần dán tay .env)
+gdrive-tunnel-up:
+	@$(COMPOSE) --profile webhook up -d --build webhook-receiver cloudflared tunnel-registrar
+	@printf "$(YELL)Chờ ~10s rồi chạy 'make gdrive-tunnel-url' để xem URL đã tự đăng ký.$(NC)\n"
+
+## gdrive-tunnel-url: In URL public hiện tại (đã tự ghi vào Redis bởi tunnel-registrar)
+gdrive-tunnel-url:
+	@docker exec fpt-redis redis-cli GET gdrive:watch:base_url || \
+		printf "$(RED)✗ Chưa có URL — 'make gdrive-tunnel-up' trước, chờ vài giây rồi thử lại.$(NC)\n"
+
+## gdrive-tunnel-down: Tắt cụm webhook (quay về poll thuần)
+gdrive-tunnel-down:
+	@$(COMPOSE) --profile webhook stop webhook-receiver cloudflared tunnel-registrar
+
+## logs-tunnel: Xem log cả cụm webhook (registrar tự dò URL + cloudflared + receiver)
+logs-tunnel:
+	@$(COMPOSE) logs -f --tail=100 tunnel-registrar cloudflared webhook-receiver
+
+## s3-up: Bật LocalStack (giả lập S3+SQS, KHÔNG cần tài khoản AWS thật) + rebuild
+## scheduler/ingest-worker (đọc connector S3 mới). Nhớ set S3_ENABLED=true trong .env.
+s3-up:
+	@$(COMPOSE) --profile s3 up -d --build localstack scheduler ingest-worker
+	@printf "$(YELL)Chờ LocalStack healthy rồi thử 'make s3-seed FILE=<path>'.$(NC)\n"
+
+## s3-down: Tắt LocalStack
+s3-down:
+	@$(COMPOSE) --profile s3 stop localstack
+
+## s3-seed: Upload 1 file mẫu vào bucket LocalStack để test real-time ingestion
+## (ví dụ: make s3-seed FILE=data/inbox/sample.pdf)
+s3-seed:
+	@docker cp "$(FILE)" fpt-localstack:/tmp/$(notdir $(FILE))
+	@docker exec fpt-localstack awslocal s3 cp "/tmp/$(notdir $(FILE))" "s3://$${S3_BUCKET_NAME:-documents}/$(notdir $(FILE))"
+
+## logs-s3: Xem log LocalStack + scheduler (SQS long-poll) + ingest-worker
+logs-s3:
+	@$(COMPOSE) logs -f --tail=100 localstack scheduler ingest-worker
+
 ## shell-api: Mở shell trong container API
 shell-api:
 	@docker exec -it fpt-api /bin/bash

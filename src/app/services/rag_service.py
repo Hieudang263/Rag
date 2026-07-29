@@ -22,7 +22,7 @@ class RagService:
         self.ollama_url = settings.ollama_url
         self.model_name = settings.ollama_llm_model
         self.top_k = settings.top_k
-        self.timeout = 60.0
+        self.timeout = settings.ollama_generate_timeout
         self.multi_query = MultiQueryService()
 
         self.system_prompt = (
