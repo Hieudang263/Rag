@@ -14,12 +14,16 @@ Tài liệu này hướng dẫn chi tiết cách khởi động, sử dụng, c�
    * Tự động cắt chunk, tạo vector embedding và nạp vào **Qdrant Vector DB**.
    * **Bot tự động nhắn tin phản hồi ngay lập tức**: *"Dạ em đã nạp xong file '...' vào tri thức AI rồi ạ!"*.
 
-### 📧 Nạp Tài Liệu Qua Email
-1. Gửi Email tới địa chỉ hòm thư AI của hệ thống.
-2. **Điều kiện**:
-   * Tiêu đề Email (Subject) chứa từ khóa **`INGEST`** (Ví dụ: `[INGEST] Báo cáo hợp đồng`).
-   * Có đính kèm file `.docx`, `.pdf`, `.txt` hoặc `.md`.
-3. Hệ thống tự động bóc file lưu tại `data/email/` và nạp vào Qdrant.
+### 🔑 Dành Cho Developer Tự Host Máy Cá Nhân (Mỗi người 1 Bot riêng):
+Nếu các bạn trong nhóm tự clone code và host riêng trên máy tính cá nhân, hãy tự tạo Bot riêng qua Telegram để không bị xung đột Webhook:
+1. Mở Telegram, chat với **`@BotFather`** ➔ gõ `/newbot` để tạo con Bot mới của bạn.
+2. Sao chép chuỗi **API Token** do BotFather cấp.
+3. Dán vào file `.env` trên máy cá nhân:
+   ```env
+   TELEGRAM_WEBHOOK_ENABLED=true
+   TELEGRAM_BOT_TOKEN=chuoi_token_cua_ban_o_day
+   ```
+4. Bật hệ thống: `make up && make gdrive-tunnel-up`.
 
 ---
 
