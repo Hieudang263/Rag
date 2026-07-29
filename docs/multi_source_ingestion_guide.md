@@ -54,18 +54,12 @@ data/
 
 ---
 
-## 🚀 3. Hướng Dẫn Khởi Động Hệ Thống
+## 🚀 3. Hướng Dẫn Khởi Động Hệ Thống Một-Chạm (One-Touch Startup)
 
-### 🔹 Khởi động toàn bộ Stack (Bao gồm cả S3 & Webhook):
+### 🔹 Khởi động toàn bộ Stack 5 Nguồn Ingestion:
 ```bash
-# 1. Bật toàn bộ dịch vụ cơ bản
+# Lệnh một-chạm duy nhất (Bật toàn bộ 12 dịch vụ: Qdrant, Ollama, API, Kafka, LocalStack S3, Webhook Cloudflare Tunnel)
 make up
-
-# 2. Bật LocalStack S3 giả lập
-make s3-up
-
-# 3. Bật Telegram & Google Drive Webhook Tunnel
-make gdrive-tunnel-up
 ```
 
 ---

@@ -11,7 +11,7 @@ SHELL := /bin/bash
 .DEFAULT_GOAL := help
 
 # ── Cấu hình (override được: `make up LLM_MODEL=...`) ─────────────────────────
-COMPOSE          ?= docker compose
+COMPOSE          ?= docker compose --profile webhook --profile s3
 OLLAMA_CONTAINER ?= fpt-ollama
 API_URL          ?= http://localhost:8000
 QDRANT_URL       ?= http://localhost:6333
