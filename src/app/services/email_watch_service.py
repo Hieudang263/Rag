@@ -9,12 +9,22 @@ Theo giao thức IMAP (RFC 2177), phiên IDLE cần được làm mới định 
 nghị không quá ~29 phút) — cùng bản chất với việc kênh Drive cần renew trước
 khi hết hạn, KHÔNG phải "polling nhanh hơn".
 
-Mỗi khi IDLE báo có hoạt động: tìm UNSEEN, chỉ xử lý mail có
-``EMAIL_SUBJECT_MARKER`` (mặc định "INGEST") trong TIÊU ĐỀ — bắt buộc vì hòm
-mail thường là mail cá nhân (không phải hộp thư riêng cho doanh nghiệp), tránh
-nạp nhầm email đời thường. Mail KHÔNG khớp bị bỏ qua HOÀN TOÀN: không đọc nội
-dung, KHÔNG đánh dấu ``\\Seen`` — không đụng gì tới trạng thái đã đọc/chưa đọc
-của hộp thư cá nhân.
+Mỗi khi IDLE báo có hoạt động: tìm mail có UID mới hơn cursor đã lưu trong Redis
+(``email:watch:cursor``) — KHÔNG dùng ``\\Seen``/``UNSEEN`` để phát hiện mail
+mới, vì nhiều webmail (Yahoo/Gmail) tự đánh dấu ``\\Seen`` phía server cho mail
+vừa rơi vào 1 thread đang mở (đúng tình huống ngay sau khi user bấm Reply vào
+thread đó) — khiến UNSEEN bỏ sót mail thật sự mới, im lặng không log gì. Trong
+số mail mới đó, chỉ xử lý mail có ``EMAIL_SUBJECT_MARKER`` (mặc định "INGEST")
+trong TIÊU ĐỀ — bắt buộc vì hòm mail thường là mail cá nhân (không phải hộp thư
+riêng cho doanh nghiệp), tránh nạp nhầm email đời thường. Mail KHÔNG khớp bị bỏ
+qua HOÀN TOÀN: không đọc nội dung, KHÔNG đánh dấu ``\\Seen`` — không đụng gì tới
+trạng thái đã đọc/chưa đọc của hộp thư cá nhân (cursor Redis vẫn tiến qua UID đó
+để không quét lại mỗi vòng, tách biệt hoàn toàn với trạng thái mailbox thật).
+
+Mail trùng ``Message-ID`` (SMTP client retry gửi trùng, hoặc rule mail tự
+copy/forward về lại chính INBOX — cả 2 đều là nguyên nhân NGOÀI tầm kiểm soát
+của app) bị chặn bằng key Redis theo hash Message-ID trước khi ghi đĩa/emit
+event, tránh lưu trùng file trên đĩa dưới 2 UID khác nhau cho cùng 1 tài liệu.
 
 Mail khớp marker mà tiêu đề còn chứa ``EMAIL_DELETE_KEYWORD`` (vd
 "INGEST DELETE bao_cao.pdf") là lệnh XÓA: tra ngược ``source_path`` qua Qdrant
@@ -34,7 +44,9 @@ from __future__ import annotations
 
 import asyncio
 import email
+import hashlib
 import logging
+import unicodedata
 from email.header import decode_header
 from email.message import Message
 from pathlib import Path
@@ -44,6 +56,7 @@ from imapclient import IMAPClient
 from app.clients.kafka_client import kafka_producer
 from app.clients.qdrant_client import QdrantClient, make_doc_id
 from app.core.config import settings
+from app.core.job_store import get_redis_client
 from app.schemas.streaming import ChangeType, FileIngestEvent
 from app.services.reader_service import SUPPORTED_EXTENSIONS
 
@@ -53,6 +66,9 @@ logger = logging.getLogger(__name__)
 # không phải một chu kỳ polling tự chọn.
 IDLE_TIMEOUT_SECONDS = 29 * 60
 
+# Cursor UID (thay cho phụ thuộc \Seen — xem docstring _process_new_messages).
+_CURSOR_KEY = "email:watch:cursor"
+
 
 class EmailWatchService:
     """Giữ 1 phiên IMAP IDLE, xử lý mail mới bằng cách emit FileIngestEvent cho
@@ -61,6 +77,8 @@ class EmailWatchService:
     def __init__(self) -> None:
         self.client: IMAPClient | None = None
         self.qdrant = QdrantClient()
+        self.redis = get_redis_client()
+        self._current_uidvalidity: int | None = None
 
     def connect(self) -> None:
         """Blocking — gọi qua asyncio.to_thread."""
@@ -70,6 +88,8 @@ class EmailWatchService:
         client.login(settings.email_imap_username, settings.email_imap_app_password)
         client.select_folder(settings.email_folder)
         self.client = client
+        status = client.folder_status(settings.email_folder, ["UIDVALIDITY"])
+        self._current_uidvalidity = status[b"UIDVALIDITY"]
 
     def disconnect(self) -> None:
         """Blocking — gọi qua asyncio.to_thread. Best-effort, không raise."""
@@ -82,13 +102,19 @@ class EmailWatchService:
         self.client = None
 
     @staticmethod
-    def _decode_subject(msg: Message) -> str:
-        """Giải mã Subject — xử lý cả trường hợp RFC 2047 encoded-word (tiêu đề
-        có dấu, vd tiếng Việt) mà mail client mã hóa thành
-        ``=?utf-8?...?=``."""
-        raw_subject = msg.get("Subject", "") or ""
-        parts = decode_header(raw_subject)
-        return "".join(
+    def _decode_rfc2047(value: str) -> str:
+        """Giải mã 1 header value có thể chứa RFC 2047 encoded-word (vd tiêu đề
+        hoặc filename có dấu tiếng Việt mà mail client mã hóa thành
+        ``=?utf-8?...?=``). Value KHÔNG mã hóa (ASCII thường) đi qua nguyên
+        vẹn — ``decode_header`` tự nhận biết.
+
+        Chuẩn hóa NFC sau khi giải mã — 1 số mail client (vd Apple Mail) mã hóa
+        chữ có dấu ở dạng NFD (tổ hợp ký tự gốc + dấu rời), khác NFC mà phần còn
+        lại của hệ thống dùng (xem ``reader_service.py``) — không chuẩn hóa thì
+        2 tên file "giống hệt" khi hiển thị lại lệch nhau ở tầng byte, gây so
+        khớp sai (vd lệnh xóa qua tên file, hoặc content-hash theo path)."""
+        parts = decode_header(value)
+        decoded = "".join(
             (
                 part.decode(encoding or "utf-8", errors="ignore")
                 if isinstance(part, bytes)
@@ -96,6 +122,12 @@ class EmailWatchService:
             )
             for part, encoding in parts
         )
+        return unicodedata.normalize("NFC", decoded)
+
+    @staticmethod
+    def _decode_subject(msg: Message) -> str:
+        """Giải mã Subject — xem ``_decode_rfc2047``."""
+        return EmailWatchService._decode_rfc2047(msg.get("Subject", "") or "")
 
     @staticmethod
     def _parse_delete_target(subject: str) -> str | None:
@@ -156,6 +188,31 @@ class EmailWatchService:
             await self._emit_removed(source)
         return len(matches)
 
+    def _load_cursor(self) -> tuple[int, int] | None:
+        """Đọc (last_uid, uidvalidity) đã lưu; None nếu chưa từng lưu (lần đầu)."""
+        raw = self.redis.hgetall(_CURSOR_KEY)
+        if not raw or b"last_uid" not in raw or b"uidvalidity" not in raw:
+            return None
+        return int(raw[b"last_uid"]), int(raw[b"uidvalidity"])
+
+    def _save_cursor(self, last_uid: int, uidvalidity: int) -> None:
+        self.redis.hset(
+            _CURSOR_KEY, mapping={"last_uid": last_uid, "uidvalidity": uidvalidity}
+        )
+
+    def _bootstrap_cursor(self, reason: str) -> int:
+        """Đặt cursor = UID lớn nhất hiện có (bỏ qua lịch sử cũ) — dùng khi chưa
+        từng lưu cursor, hoặc UIDVALIDITY đổi (mailbox bị reset). Trả last_uid
+        mới."""
+        assert self.client is not None
+        status = self.client.folder_status(settings.email_folder, ["UIDNEXT"])
+        last_uid = status[b"UIDNEXT"] - 1
+        logger.warning(
+            "EmailWatch: bootstrap cursor (%s) → last_uid=%d.", reason, last_uid
+        )
+        self._save_cursor(last_uid, self._current_uidvalidity or 0)
+        return last_uid
+
     @staticmethod
     def _extract_attachments(raw: bytes) -> list[tuple[str, bytes]]:
         """Walk MIME parts -> [(filename, content), ...] cho file đính kèm có
@@ -166,6 +223,13 @@ class EmailWatchService:
             filename = part.get_filename()
             if not filename:
                 continue
+            # Giải mã RFC 2047 TRƯỚC khi lấy suffix — filename có dấu tiếng Việt
+            # thường bị mail client mã hóa thành "=?UTF-8?B?...?=" ngay trong
+            # Content-Disposition, nên đuôi file thật sự nằm trong phần mã hóa
+            # (suffix lấy trên chuỗi chưa giải mã sẽ sai/không khớp
+            # SUPPORTED_EXTENSIONS, khiến file bị bỏ qua trong im lặng).
+            filename = EmailWatchService._decode_rfc2047(filename)
+
             suffix = Path(filename).suffix.lower()
             if suffix not in SUPPORTED_EXTENSIONS:
                 continue
@@ -176,13 +240,28 @@ class EmailWatchService:
         return out
 
     async def _process_new_messages(self) -> int:
-        """Tìm UNSEEN, CHỈ xử lý mail có ``EMAIL_SUBJECT_MARKER`` trong tiêu đề
-        (mail không khớp bị bỏ qua HOÀN TOÀN — không đánh dấu \\Seen, không
-        đụng tới hộp thư cá nhân). Với mail khớp: phát event cho từng file đính
-        kèm hỗ trợ rồi đánh dấu \\Seen. Trả số event đã phát."""
+        """Tìm mail có UID mới hơn cursor đã lưu (KHÔNG dùng \\Seen/UNSEEN —
+        nhiều webmail tự đánh dấu \\Seen phía server cho mail vừa rơi vào 1
+        thread đang mở, vd reply — khiến UNSEEN bỏ sót mail thật sự mới), CHỈ
+        xử lý mail có ``EMAIL_SUBJECT_MARKER`` trong tiêu đề (mail không khớp
+        bị bỏ qua HOÀN TOÀN — không đánh dấu \\Seen, không đụng tới hộp thư cá
+        nhân — nhưng cursor vẫn tiến qua để không quét lại mỗi vòng). Với mail
+        khớp: phát event cho từng file đính kèm hỗ trợ rồi đánh dấu \\Seen. Mail
+        trùng Message-ID (do SMTP retry hoặc rule tự copy-về-INBOX) bị chặn
+        trước khi ghi đĩa. Trả số event đã phát."""
         assert self.client is not None
-        uids = await asyncio.to_thread(self.client.search, ["UNSEEN"])
+
+        cursor = self._load_cursor()
+        if cursor is None or cursor[1] != (self._current_uidvalidity or 0):
+            reason = "lần đầu" if cursor is None else "UIDVALIDITY đổi"
+            last_uid = self._bootstrap_cursor(reason)
+        else:
+            last_uid = cursor[0]
+
+        uids = await asyncio.to_thread(self.client.search, ["UID", f"{last_uid + 1}:*"])
+        uids = [u for u in uids if u > last_uid]
         if not uids:
+            logger.debug("EmailWatch: không có UID mới (last_uid=%d).", last_uid)
             return 0
 
         count = 0
@@ -202,6 +281,25 @@ class EmailWatchService:
                     settings.email_subject_marker,
                 )
                 continue
+
+            message_id = msg.get("Message-ID")
+            if message_id:
+                key = hashlib.sha256(message_id.encode()).hexdigest()
+                claimed = self.redis.set(
+                    f"email:msgid:{key}",
+                    "1",
+                    nx=True,
+                    ex=settings.email_dedup_ttl_seconds,
+                )
+                if not claimed:
+                    logger.info(
+                        "EmailWatch: bỏ qua mail trùng Message-ID '%s' (uid=%s) — "
+                        "đã xử lý trước đó (SMTP retry hoặc rule tự copy-về-INBOX).",
+                        message_id,
+                        uid,
+                    )
+                    await asyncio.to_thread(self.client.add_flags, uid, ["\\Seen"])
+                    continue
 
             # Lệnh XÓA ("INGEST DELETE <tên file>") — xử lý rồi bỏ qua nhánh nạp
             # attachment bên dưới (1 mail chỉ làm 1 việc: nạp HOẶC xóa).
@@ -234,6 +332,8 @@ class EmailWatchService:
                 logger.info("EmailWatch phát CREATED %s", source)
                 count += 1
             await asyncio.to_thread(self.client.add_flags, uid, ["\\Seen"])
+
+        self._save_cursor(max(uids), self._current_uidvalidity or 0)
         return count
 
     async def idle_cycle(self) -> int:

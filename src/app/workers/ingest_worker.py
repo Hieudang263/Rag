@@ -266,6 +266,11 @@ class IngestWorker:
         action = result.get("action", "")
         if action == "skipped_duplicate":
             text = f"'{filename}' đã có sẵn, không cần nạp lại."
+        elif action == "skipped_duplicate_content":
+            text = (
+                f"'{filename}' đã có nội dung giống hệt (nạp từ nguồn khác "
+                "trước đó), dùng lại luôn, không nạp lại."
+            )
         elif action == "skipped_empty":
             text = f"'{filename}' rỗng hoặc không đọc được nội dung."
         else:

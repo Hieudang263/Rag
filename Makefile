@@ -13,8 +13,8 @@ SHELL := /bin/bash
 # ── Cấu hình (override được: `make up LLM_MODEL=...`) ─────────────────────────
 COMPOSE          ?= docker compose --profile webhook --profile s3
 OLLAMA_CONTAINER ?= fpt-ollama
-API_URL          ?= http://localhost:8000
-QDRANT_URL       ?= http://localhost:6333
+API_URL          ?= http://127.0.0.1:8000
+QDRANT_URL       ?= http://127.0.0.1:6333
 LLM_MODEL        ?= llama3.2
 EMBED_MODEL      ?= nomic-embed-text
 COLLECTION       ?= documents
@@ -61,7 +61,7 @@ check:
 wait-health:
 	@printf "$(CYAN)[2/5] Chờ dịch vụ healthy (tối đa $(HEALTH_TIMEOUT)s)...$(NC)\n"
 	@deadline=$$(( $$(date +%s) + $(HEALTH_TIMEOUT) )); \
-	until curl -sf -m 2 $(QDRANT_URL)/collections >/dev/null 2>&1; do \
+	until [ "$$(docker inspect -f '{{.State.Health.Status}}' fpt-qdrant 2>/dev/null)" = "healthy" ]; do \
 		[ $$(date +%s) -ge $$deadline ] && { printf "$(RED)✗ Qdrant không lên.$(NC)\n"; exit 1; }; sleep 3; done; \
 	printf "  $(GREEN)• Qdrant OK$(NC)\n"; \
 	until docker exec $(OLLAMA_CONTAINER) ollama list >/dev/null 2>&1; do \
@@ -93,8 +93,8 @@ ensure-collection:
 ## ingest: Nạp tài liệu trong INGEST_FOLDER rồi chờ job hoàn tất
 ingest: ensure-collection
 	@printf "$(CYAN)[4/5] Ingest tài liệu...$(NC)\n"
-	@job=$$(curl -sf -X POST $(API_URL)/ingest/run | python3 -c "import sys,json;print(json.load(sys.stdin).get('job_id',''))"); \
-	if [ -z "$$job" ]; then printf "$(RED)✗ Không tạo được job ingest.$(NC)\n"; exit 1; fi; \
+	@job=$$(curl -s -X POST $(API_URL)/ingest/run | python3 -c "import sys,json; data=json.load(sys.stdin); print(data.get('job_id') or data.get('active_job_id') or '')" 2>/dev/null); \
+	if [ -z "$$job" ]; then printf "$(YELL)⚠ Đã có job ingest đang chạy hoặc không có file mới.$(NC)\n"; exit 0; fi; \
 	printf "  job_id=%s — đang xử lý...\n" "$$job"; \
 	deadline=$$(( $$(date +%s) + $(INGEST_TIMEOUT) )); \
 	while :; do \

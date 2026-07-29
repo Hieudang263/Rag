@@ -20,10 +20,16 @@ from app.workers.ingest_worker import IngestWorker
 def _patch_temp_dir(mocker, tmp_path) -> None:
     """Settings là frozen dataclass -> không patch.object trực tiếp được. Thay
     reference `settings` trong module ingest_worker bằng 1 bản copy override
-    ingest_temp_dir (dataclasses.replace), scope tự restore sau test."""
+    ingest_temp_dir + s3_archive_dir (dataclasses.replace), scope tự restore
+    sau test. Cần override cả s3_archive_dir vì _handle_s3 giờ lưu thêm 1 bản
+    sao vĩnh viễn ra đó (ngoài đường temp) trước khi xóa temp."""
     mocker.patch(
         "app.workers.ingest_worker.settings",
-        dataclasses.replace(settings, ingest_temp_dir=str(tmp_path)),
+        dataclasses.replace(
+            settings,
+            ingest_temp_dir=str(tmp_path / "tmp"),
+            s3_archive_dir=str(tmp_path / "archive"),
+        ),
     )
 
 

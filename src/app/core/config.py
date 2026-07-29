@@ -183,6 +183,12 @@ class Settings:
     # "INGEST DELETE bao_cao.pdf" → xóa tài liệu 'bao_cao.pdf' khỏi Qdrant + đĩa.
     # So khớp không phân biệt hoa/thường, giống email_subject_marker.
     email_delete_keyword: str = os.getenv("EMAIL_DELETE_KEYWORD", "DELETE")
+    # TTL cho việc coi 1 Message-ID là "đã xử lý" — chống trùng do SMTP retry
+    # hoặc mail provider tự copy/forward thư vào lại INBOX (không phải app-side
+    # bug — 2 UID khác nhau nhưng cùng Message-ID nghĩa là 2 mail vật lý thật).
+    email_dedup_ttl_seconds: int = int(
+        os.getenv("EMAIL_DEDUP_TTL_SECONDS", str(30 * 24 * 3600))
+    )
 
     # --- OCR ---
     ocr_enabled: bool = os.getenv("OCR_ENABLED", "true").lower() == "true"

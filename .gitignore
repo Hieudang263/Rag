@@ -52,6 +52,4 @@ data/s3/*
 !data/s3/.gitkeep
 data/inbox/*
 !data/inbox/.gitkeep
-!data/inbox/gdrive/.gitkeep
 !data/inbox/manual/.gitkeep
-!data/inbox/s3/.gitkeep

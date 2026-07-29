@@ -13,17 +13,34 @@ from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
 from unittest.mock import AsyncMock, MagicMock
 
+import fakeredis
 import pytest
 
 from app.core.config import settings
 from app.services.email_watch_service import EmailWatchService
 
 
+@pytest.fixture(autouse=True)
+def fake_redis_client(mocker):
+    """Fake Redis cho toàn bộ test trong file — seed sẵn cursor (last_uid=0,
+    uidvalidity=0) để test hiện có KHÔNG chạm nhánh bootstrap (vốn cần
+    `folder_status` thật trên `self.client`, thứ mà các test dùng MagicMock
+    trực tiếp không cấu hình)."""
+    fake = fakeredis.FakeRedis(decode_responses=False)
+    fake.hset("email:watch:cursor", mapping={"last_uid": 0, "uidvalidity": 0})
+    mocker.patch("app.services.email_watch_service.get_redis_client", return_value=fake)
+    return fake
+
+
 def _build_email_bytes(
-    attachments: list[tuple[str, bytes]], subject: str = "INGEST hop dong moi"
+    attachments: list[tuple[str, bytes]],
+    subject: str = "INGEST hop dong moi",
+    message_id: str | None = None,
 ) -> bytes:
     msg = MIMEMultipart()
     msg["Subject"] = subject
+    if message_id:
+        msg["Message-ID"] = message_id
     msg.attach(MIMEText("Xin chào, đính kèm tài liệu.", "plain"))
     for filename, content in attachments:
         part = MIMEApplication(content, _subtype="octet-stream")
@@ -54,6 +71,37 @@ def test_extract_attachments_multiple_supported_files():
     raw = _build_email_bytes([("a.pdf", b"AAA"), ("b.docx", b"BBB")])
     out = EmailWatchService._extract_attachments(raw)
     assert {name for name, _ in out} == {"a.pdf", "b.docx"}
+
+
+def test_extract_attachments_decodes_rfc2047_encoded_filename():
+    """Nhiều mail client mã hóa filename có dấu tiếng Việt thành RFC 2047
+    encoded-word NGAY TRONG Content-Disposition (vd
+    ``filename="=?UTF-8?B?...?="``) — nếu không giải mã trước khi lấy suffix,
+    ``Path(...).suffix`` sẽ sai và file bị lọc bỏ trong im lặng (đây là bug
+    thật đã gặp: upload file tiếng Việt qua email không được nạp, không log
+    gì cả)."""
+    raw = (
+        b"From: a@b.com\r\n"
+        b"To: c@d.com\r\n"
+        b"Subject: INGEST test\r\n"
+        b'Content-Type: multipart/mixed; boundary="XXX"\r\n'
+        b"MIME-Version: 1.0\r\n"
+        b"\r\n"
+        b"--XXX\r\n"
+        b"Content-Type: text/plain\r\n"
+        b"\r\n"
+        b"noi dung\r\n"
+        b"--XXX\r\n"
+        b"Content-Type: application/pdf\r\n"
+        b'Content-Disposition: attachment; filename="=?UTF-8?B?Q2h1zJtvzJtuZyAyICgyKS5wZGY=?="\r\n'
+        b"Content-Transfer-Encoding: base64\r\n"
+        b"\r\n"
+        b"ZmFrZSBwZGYgY29udGVudA==\r\n"
+        b"--XXX--\r\n"
+    )
+    out = EmailWatchService._extract_attachments(raw)
+    names = [name for name, _ in out]
+    assert names == ["Chương 2 (2).pdf"]
 
 
 # ── _decode_subject ──────────────────────────────────────────────────────────
@@ -187,6 +235,132 @@ async def test_process_new_messages_skips_message_without_supported_attachment(
     send_event.assert_not_awaited()
     # Vẫn đánh dấu \Seen dù không có file hỗ trợ nào (mail đã được xem xét).
     service.client.add_flags.assert_called_once_with(55, ["\\Seen"])
+
+
+# ── UID watermark cursor (thay \\Seen/UNSEEN) + Message-ID dedup ────────────
+
+
+@pytest.mark.asyncio
+async def test_process_new_messages_bootstraps_cursor_on_first_run(
+    mocker, fake_redis_client
+):
+    """Chưa từng lưu cursor (lần đầu chạy) -> lấy UIDNEXT hiện tại làm mốc, chỉ
+    tìm UID mới hơn mốc đó (KHÔNG backscan toàn bộ lịch sử mailbox)."""
+    fake_redis_client.delete("email:watch:cursor")
+    send_event = mocker.patch(
+        "app.services.email_watch_service.kafka_producer.send_event",
+        new_callable=AsyncMock,
+    )
+    service = EmailWatchService()
+    service.client = MagicMock()
+    service.client.folder_status.return_value = {b"UIDNEXT": 500}
+    service.client.search.return_value = []
+
+    count = await service._process_new_messages()
+
+    assert count == 0
+    service.client.search.assert_called_once_with(["UID", "500:*"])
+    cursor = fake_redis_client.hgetall("email:watch:cursor")
+    assert int(cursor[b"last_uid"]) == 499
+    send_event.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_process_new_messages_finds_reply_even_if_provider_marked_seen(
+    mocker, tmp_path, fake_redis_client
+):
+    """Regression test cho bug 'reply Re:INGEST không được nạp': mail có thể đã
+    bị provider tự đánh dấu \\Seen (thread đang mở) trước khi watcher quét tới —
+    nhưng vì phát hiện dựa vào UID > cursor (KHÔNG dùng UNSEEN), mail vẫn phải
+    được tìm thấy và nạp bình thường."""
+    mocker.patch(
+        "app.services.email_watch_service.settings",
+        dataclasses.replace(settings, email_archive_dir=str(tmp_path)),
+    )
+    fake_redis_client.hset(
+        "email:watch:cursor", mapping={"last_uid": 200, "uidvalidity": 0}
+    )
+    send_event = mocker.patch(
+        "app.services.email_watch_service.kafka_producer.send_event",
+        new_callable=AsyncMock,
+    )
+    service = EmailWatchService()
+    service.client = MagicMock()
+    service.client.search.return_value = [201]
+    raw = _build_email_bytes(
+        [("them_tai_lieu.pdf", b"noi dung moi")], subject="Re: INGEST hop dong"
+    )
+    service.client.fetch.return_value = {201: {b"RFC822": raw}}
+
+    count = await service._process_new_messages()
+
+    assert count == 1
+    send_event.assert_awaited_once()
+    service.client.search.assert_called_once_with(["UID", "201:*"])
+    cursor = fake_redis_client.hgetall("email:watch:cursor")
+    assert int(cursor[b"last_uid"]) == 201
+
+
+@pytest.mark.asyncio
+async def test_process_new_messages_skips_duplicate_message_id(
+    mocker, tmp_path, fake_redis_client
+):
+    """2 UID khác nhau nhưng CÙNG Message-ID (SMTP retry / rule tự copy-về-
+    INBOX) -> chỉ ghi đĩa + emit đúng 1 lần, UID thứ 2 vẫn được \\Seen."""
+    mocker.patch(
+        "app.services.email_watch_service.settings",
+        dataclasses.replace(settings, email_archive_dir=str(tmp_path)),
+    )
+    send_event = mocker.patch(
+        "app.services.email_watch_service.kafka_producer.send_event",
+        new_callable=AsyncMock,
+    )
+    service = EmailWatchService()
+    service.client = MagicMock()
+    service.client.search.return_value = [4889, 4890]
+    raw = _build_email_bytes(
+        [("A.pdf", b"noi dung A")], message_id="<same-msg@example.com>"
+    )
+    service.client.fetch.return_value = {
+        4889: {b"RFC822": raw},
+        4890: {b"RFC822": raw},
+    }
+
+    count = await service._process_new_messages()
+
+    assert count == 1
+    send_event.assert_awaited_once()
+    assert (tmp_path / "4889" / "A.pdf").exists()
+    assert not (tmp_path / "4890").exists()
+    assert service.client.add_flags.call_count == 2
+    seen_uids = {c.args[0] for c in service.client.add_flags.call_args_list}
+    assert seen_uids == {4889, 4890}
+
+
+@pytest.mark.asyncio
+async def test_process_new_messages_missing_message_id_still_processed(
+    mocker, tmp_path
+):
+    """Mail hỏng định dạng thiếu Message-ID -> fail-open, vẫn nạp bình thường
+    (bỏ sót 1 trùng lặp hiếm còn hơn bỏ sót 1 mail hợp lệ thật)."""
+    mocker.patch(
+        "app.services.email_watch_service.settings",
+        dataclasses.replace(settings, email_archive_dir=str(tmp_path)),
+    )
+    send_event = mocker.patch(
+        "app.services.email_watch_service.kafka_producer.send_event",
+        new_callable=AsyncMock,
+    )
+    service = EmailWatchService()
+    service.client = MagicMock()
+    service.client.search.return_value = [301]
+    raw = _build_email_bytes([("a.pdf", b"noi dung")])  # không set Message-ID
+    service.client.fetch.return_value = {301: {b"RFC822": raw}}
+
+    count = await service._process_new_messages()
+
+    assert count == 1
+    send_event.assert_awaited_once()
 
 
 # ── idle_cycle ───────────────────────────────────────────────────────────────

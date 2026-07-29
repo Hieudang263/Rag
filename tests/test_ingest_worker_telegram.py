@@ -222,3 +222,18 @@ def test_notify_telegram_deleted_sends_confirmation(mocker):
     assert send_message.call_args.args[1] == 42
     assert "Đã xóa" in send_message.call_args.args[2]
     assert "lab1.pdf" in send_message.call_args.args[2]
+
+
+def test_notify_telegram_done_for_cross_source_duplicate(mocker):
+    worker = IngestWorker.__new__(IngestWorker)
+    send_message = mocker.patch(
+        "app.workers.ingest_worker.telegram_client.send_message"
+    )
+    worker._notify_telegram_done(
+        "telegram/42/report.pdf",
+        "report.pdf",
+        {"action": "skipped_duplicate_content"},
+    )
+    text = send_message.call_args.args[2]
+    assert "nguồn khác" in text
+    assert "report.pdf" in text
