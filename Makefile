@@ -44,13 +44,17 @@ help:
 
 # ── Một-chạm ─────────────────────────────────────────────────────────────────
 ## up: Dựng toàn bộ stack → pull model → ingest → sẵn sàng dùng ngay
-up: check
+up: check dirs
 	@printf "$(CYAN)[1/5] Build & khởi động stack...$(NC)\n"
 	@$(COMPOSE) up -d --build
 	@$(MAKE) --no-print-directory wait-health
 	@$(MAKE) --no-print-directory models
 	@$(MAKE) --no-print-directory ingest
 	@printf "$(GREEN)✔ Sẵn sàng! API: $(API_URL)/docs$(NC)\n"
+
+## dirs: Tạo sẵn các thư mục bind-mount (nếu thiếu, Docker tạo với quyền root)
+dirs:
+	@mkdir -p data/inbox/openwebui data/inbox/manual data/gdrive data/s3 data/email data/telegram
 
 ## check: Kiểm tra Docker daemon sẵn sàng
 check:

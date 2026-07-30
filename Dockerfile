@@ -1,3 +1,12 @@
+# ── Stage 1: Build Next.js Static Export trong Docker ─────────────────────────
+FROM node:20-alpine AS frontend-builder
+WORKDIR /frontend
+COPY src/frontend/package*.json ./
+RUN npm ci
+COPY src/frontend ./
+RUN npm run build
+
+# ── Stage 2: Python API + FastAPI Web Server ──────────────────────────────────
 FROM python:3.11-slim
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
@@ -18,6 +27,9 @@ RUN poetry config virtualenvs.create false && \
 
 COPY src/app ./app
 COPY *.json ./
+
+# Copy kết quả static export của Next.js từ Stage 1 thẳng vào /app/app/static
+COPY --from=frontend-builder /frontend/out ./app/static
 
 EXPOSE 8000
 

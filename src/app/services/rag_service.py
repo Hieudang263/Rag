@@ -1,5 +1,6 @@
 import asyncio
 import logging
+import re
 import time
 from typing import Any
 
@@ -15,6 +16,23 @@ logger = logging.getLogger(__name__)
 
 MAX_CONTEXT_CHARS = 3000
 EMPTY_INDEX_MESSAGE = "Chưa có tài liệu, vui lòng POST /ingest/run trước"
+
+# OpenWebUI đặt tên file upload là "<uuid>_<tên gốc>.pdf". Cắt tiền tố đó đi khi
+# HIỂN THỊ citation cho user (source_file trong Qdrant vẫn giữ nguyên để khớp key).
+_UUID_PREFIX_RE = re.compile(
+    r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}_", re.IGNORECASE
+)
+
+
+def display_name(source_file: str) -> str:
+    """Tên tài liệu dễ đọc cho citation: bỏ thư mục cha và tiền tố uuid của OpenWebUI.
+
+    ``openwebui/8f3a1c2d-...-9b7e_bao-cao.pdf`` → ``bao-cao.pdf``
+    """
+    if not source_file:
+        return "unknown"
+    base = source_file.rsplit("/", 1)[-1]
+    return _UUID_PREFIX_RE.sub("", base) or base
 
 
 class RagService:
@@ -148,12 +166,18 @@ class RagService:
 
         lines = ["\n\n---\n**📌 Trích dẫn đoạn văn bản từ tài liệu (Context Chunks):**"]
         for i, c in enumerate(chunks, 1):
-            file_name = c.get("source_file", "unknown")
+            file_name = display_name(c.get("source_file", ""))
             score = round(c.get("score", 0.0) * 100, 1)
+            # 8 ký tự đầu của chunk_id là đủ để đối chiếu với dashboard Tab 2 /
+            # Qdrant mà không làm rối dòng trích dẫn.
+            chunk_ref = str(c.get("chunk_id", ""))[:8]
             text_snippet = c.get("text", "").strip().replace("\n", " ")
             if len(text_snippet) > 220:
                 text_snippet = text_snippet[:220] + "..."
-            lines.append(f"{i}. **[{file_name}]** (Độ khớp: `{score}%`)\n   > *\"{text_snippet}\"*")
+            meta = f"Độ khớp: `{score}%`"
+            if chunk_ref:
+                meta += f" · chunk `{chunk_ref}`"
+            lines.append(f"{i}. **[{file_name}]** ({meta})\n   > *\"{text_snippet}\"*")
 
         return answer + "\n" + "\n".join(lines)
 
@@ -208,10 +232,20 @@ class RagService:
             logger.warning("Lỗi phát RAG trace vào Redis: %s", exc)
 
     async def ask(
-        self, question: str, history: list[dict] | None = None, top_k: int = 5
+        self,
+        question: str,
+        history: list[dict] | None = None,
+        top_k: int = 5,
+        include_footer: bool = True,
     ) -> tuple[
         str, list[dict[str, Any]], float, str, dict[str, int], str, float, list[str]
     ]:
+        """Trả lời câu hỏi bằng hybrid RAG.
+
+        ``include_footer``: chèn khối markdown "📌 Trích dẫn" vào cuối ``answer``.
+        Đặt ``False`` khi caller tự render citation từ ``sources`` trả về (vd
+        OpenWebUI hiển thị badge nguồn native) để tránh hiện trích dẫn hai lần.
+        """
         guardrail_start_time = time.perf_counter()
 
         if QdrantClient().count_points() == 0:
@@ -300,7 +334,11 @@ class RagService:
 
             data = response.json()
             raw_answer = data.get("response", "")
-            answer = self._append_citations_footer(raw_answer, truncated_chunks)
+            answer = (
+                self._append_citations_footer(raw_answer, truncated_chunks)
+                if include_footer
+                else raw_answer
+            )
 
             prompt_eval_count = data.get("prompt_eval_count", 0)
             eval_count = data.get("eval_count", 0)

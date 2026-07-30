@@ -191,6 +191,10 @@ services:
       # container này) GHI file đính kèm vào đây; ingest-worker ĐỌC lại từ
       # cùng volume host để parse/chunk/embed (2 container khác nhau).
       - ./data/email:/app/data/email
+      # Mirror mode ghi vào data/inbox/gdrive (nằm trong volume inbox ở trên),
+      # nhưng _reconcile_deletions còn đối chiếu với archive dir → mount cho đủ,
+      # nếu không rclone/reconcile ghi vào layer ephemeral của container.
+      - ./data/gdrive:/app/data/gdrive
       - ./src/app:/app/app
       - ./capable-pixel-502006-s9-9c063f70552b.json:/app/capable-pixel-502006-s9-9c063f70552b.json:ro
       - ./config/rclone.conf:/root/.config/rclone/rclone.conf:ro
@@ -361,6 +365,13 @@ services:
       - WEBUI_AUTH=false
     volumes:
       - open_webui_data:/app/backend/data
+      # Cầu nối upload: OpenWebUI ghi file user kéo-thả vào chat ra
+      # /app/backend/data/uploads. Bind thư mục đó vào TRONG data/inbox để
+      # file-watcher (inotify, recursive) bắt được → Kafka → ingest-worker →
+      # Qdrant. Nhờ vậy tài liệu user upload vào chung một pipeline với 4 nguồn
+      # còn lại, và citation trả về trỏ đúng chunk của tài liệu đó.
+      # Mount SAU open_webui_data để nested mount này thắng.
+      - ./data/inbox/openwebui:/app/backend/data/uploads
     depends_on:
       api:
         condition: service_started

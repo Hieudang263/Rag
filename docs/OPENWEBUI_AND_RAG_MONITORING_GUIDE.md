@@ -70,38 +70,70 @@ Backend `fpt-api:8000` cung cấp 2 endpoints tương thích 100% với chuẩn 
 
 ---
 
-### 3.2. Cấu hình Nút "Upload Tri Thức Hội Bàn Tròn" trên OpenWebUI
-Để người dùng có thể tải thẳng tài liệu vào kho tri thức `data/inbox` ngay trong khung chat của OpenWebUI:
+### 3.2. Upload tài liệu từ OpenWebUI vào `data/inbox` (tự động, không cần thao tác)
 
-1. Vào OpenWebUI -> Chọn **Workspace** -> Chọn **Tools** -> Bấm **`+` (Create Tool)**.
-2. Đặt tên Tool: **`Upload Tri Thức Hội Bàn Tròn`**.
-3. Dán đoạn code Python sau:
-```python
-import requests
+OpenWebUI **không** gọi endpoint `/v1/files` của ta khi user kéo-thả file vào khung
+chat — nó ghi file vào thư mục uploads của chính nó rồi tự ingest vào RAG nội bộ.
+Vì vậy cầu nối được làm ở tầng volume: `docker-compose.yml` bind thư mục uploads đó
+vào **trong** `data/inbox`.
 
-
-class Tools:
-
-    def __init__(self):
-        pass
-
-    def upload_to_hoibantron(self, file_path: str, filename: str) -> str:
-        """
-        Upload một file tài liệu trực tiếp vào kho tri thức Hội Bàn Tròn (data/inbox)
-        để băm BM25 và nạp vào Qdrant.
-
-        :param file_path: Đường dẫn file cục bộ cần upload.
-        :param filename: Tên file (ví dụ: hopdong.pdf).
-        """
-        with open(file_path, "rb") as f:
-            res = requests.post(
-                f"http://fpt-api:8000/ingest/upload?filename={filename}",
-                data=f.read(),
-            )
-        return res.json().get("message", "Upload thành công vào Hội Bàn Tròn!")
+```yaml
+  open-webui:
+    volumes:
+      - open_webui_data:/app/backend/data
+      - ./data/inbox/openwebui:/app/backend/data/uploads   # ← cầu nối
 ```
-4. Bấm **Save**.
-5. Khi chat, bật Tool này lên -> Tài liệu gửi qua Tool sẽ đi vào thẳng `data/inbox` và được `fpt-watcher` kích hoạt luồng Celery nạp vào Qdrant tự động.
+
+Luồng chạy hoàn toàn tự động:
+
+```
+User kéo file vào khung chat OpenWebUI
+  → /app/backend/data/uploads/<uuid>_baocao.pdf
+  → host: data/inbox/openwebui/<uuid>_baocao.pdf
+  → file-watcher (inotify, đệ quy trên data/inbox) → Kafka document-file-events
+  → ingest-worker → parse → chunk → embed → Qdrant
+  → Dashboard Tab 1, hàng "inbox" sáng lên
+```
+
+Ghi chú:
+- File **không bị xóa** sau khi nạp, nên OpenWebUI vẫn dùng được bản của nó.
+- User xóa file trong OpenWebUI → watcher phát event `REMOVED` → vector tự bị gỡ
+  khỏi Qdrant. Hai bên luôn đồng bộ.
+- Tên file có tiền tố uuid của OpenWebUI được cắt bỏ khi **hiển thị** citation
+  (`rag_service.display_name`); `source_file` trong Qdrant vẫn giữ nguyên.
+- Thư mục `data/inbox/openwebui/` phải tồn tại trước khi `docker compose up`, nếu
+  không Docker tạo nó với quyền root (đã có sẵn `.gitkeep` trong repo).
+- Có độ trễ vài giây tới vài phút giữa lúc upload và lúc hỏi được qua RAG của ta.
+  Trong lượt chat đầu tiên, ngữ cảnh vẫn do RAG nội bộ OpenWebUI cung cấp.
+
+Đường **tuỳ chọn** (gọi API thủ công, dùng cho script/tự động hoá): xem
+`scripts/setup_openwebui_tool.py` — Tool gọi `POST /ingest/upload` bằng multipart
+field `files`.
+
+---
+
+### 3.3. Citation theo chunk trong câu trả lời
+
+`POST /v1/chat/completions` trả citation theo **hai đường song song**, để hiện được
+trên mọi phiên bản OpenWebUI:
+
+1. **Citation native** — response (và một SSE chunk riêng khi stream) mang thêm
+   trường `sources` + `citations` với shape OpenWebUI hiểu. Mỗi entry là **một
+   chunk**, kèm `chunk_id`, `doc_id`, `score`. OpenWebUI render thành badge nguồn
+   bấm-xem-được dưới câu trả lời.
+2. **Footer markdown** — `RagService._append_citations_footer` chèn khối
+   `📌 Trích dẫn` vào cuối `answer`. Đây là đường **đảm bảo luôn hiện**, kể cả khi
+   phiên bản OpenWebUI đang dùng bỏ qua trường `sources`.
+
+Kiểm tra nhanh citation thô:
+```bash
+curl -s localhost:8000/v1/chat/completions -H 'Content-Type: application/json' \
+  -d '{"messages":[{"role":"user","content":"<câu hỏi>"}]}' \
+  | jq '.sources[] | {name: .source.name, chunk: .metadata[0].chunk_id, score: .metadata[0].score}'
+```
+
+Nếu OpenWebUI đã hiện badge nguồn native, có thể tắt footer cho khỏi trùng bằng
+cách truyền `include_footer=False` vào `RagService.ask()` trong `openai_compat.py`.
 
 ---
 
@@ -109,6 +141,61 @@ class Tools:
 
 | Endpoint | Method | Mô tả |
 | :--- | :--- | :--- |
-| **`/ingest/upload`** | `POST` | Upload trực tiếp file tài liệu vào `data/inbox` (Hỗ trợ nhị phân/form-data). |
+| **`/ingest/upload`** | `POST` | Upload tài liệu vào `data/inbox/manual`. **multipart**, field `files` (nhận nhiều file), query `auto_run` / `dry_run`. |
+| **`/v1/files`** | `POST` | Upload chuẩn OpenAI (field `file`). Dành cho client gọi API thủ công — OpenWebUI không tự gọi endpoint này. |
 | **`/v1/models`** | `GET` | Danh sách model tương thích chuẩn OpenAI (`id: hoibantron-rag-hybrid`). |
-| **`/v1/chat/completions`** | `POST` | Nhận tin nhắn chuẩn OpenAI, chạy qua luồng RAG Hybrid & RAG Fusion. |
+| **`/v1/chat/completions`** | `POST` | Nhận tin nhắn chuẩn OpenAI, chạy qua luồng RAG Hybrid & RAG Fusion, trả kèm `sources`/`citations`. |
+
+---
+
+## 5. Test S3 ingestion bằng LocalStack (không cần tài khoản AWS)
+
+Cơ chế: S3 Event Notification → SQS → `scheduler` long-poll → Kafka → `ingest-worker`
+tải file bằng boto3 → chunk/embed → Qdrant. Không có polling định kỳ.
+
+```bash
+# 1. Bật connector trong .env
+S3_ENABLED=true
+
+# 2. Bật LocalStack + rebuild scheduler/ingest-worker
+make s3-up
+
+# 3. Chờ init script tạo bucket + queue + notification
+docker compose logs --tail=30 localstack | grep localstack-init
+
+# 4. Xác nhận hạ tầng đã sẵn sàng
+docker exec fpt-localstack awslocal s3 ls
+docker exec fpt-localstack awslocal sqs list-queues
+docker exec fpt-localstack awslocal s3api get-bucket-notification-configuration --bucket documents
+
+# 5. Xác nhận scheduler đang long-poll SQS
+docker compose logs --tail=50 scheduler | grep -i s3
+
+# 6. Nạp 1 file test vào bucket
+make s3-seed FILE=data/inbox/<file-có-sẵn>.pdf
+
+# 7. Theo dõi luồng chạy
+make logs-s3
+#   scheduler    : "S3Watch phát created s3/documents/<file>"
+#   ingest-worker: "Nạp 's3/documents/<file>' xong [action=created, chunks=N]"
+
+# 8. Dashboard Tab 1 → hàng "s3" sáng lên kèm log
+# 9. Xác nhận đã vào Qdrant
+curl -s 'http://localhost:8000/search?q=<từ khóa>&top_k=3' | jq '.[].source_file'
+#   → "s3/documents/<file>.pdf"
+
+# 10. Bản archive trên host
+ls -la data/s3/
+
+# 11. Test xóa (ObjectRemoved → gỡ vector khỏi Qdrant)
+docker exec fpt-localstack awslocal s3 rm s3://documents/<file>.pdf
+```
+
+**Nếu không chạy, kiểm tra theo thứ tự:**
+
+| Triệu chứng | Kiểm tra |
+| :--- | :--- |
+| Scheduler không log gì về S3 | `docker exec fpt-scheduler env \| grep S3_ENABLED` — phải là `true`; nếu vừa sửa `.env` thì cần restart container |
+| Có file trong bucket nhưng queue rỗng | `awslocal s3api get-bucket-notification-configuration --bucket documents` — phải có `QueueConfigurations` |
+| Queue có message nhưng worker im | Xem log `ingest-worker`; kiểm tra network — `scheduler`/`ingest-worker`/`localstack` đều phải ở `ragnet` |
+| File vào bucket nhưng bị bỏ qua âm thầm | Đuôi file phải nằm trong `SUPPORTED_EXTENSIONS` (`s3_watch_service.py` lọc trước khi phát event) |

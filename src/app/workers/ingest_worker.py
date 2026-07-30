@@ -382,13 +382,34 @@ class IngestWorker:
         CHỈ có ý nghĩa với connector "gdrive": cờ này tồn tại để né race của vòng
         poll lsjson-diff (``GDriveChangeDetector``) — không có tương đương ở
         connector khác (S3 không tự re-scan để phát hiện đổi, SQS notification tự
-        nó đã là diff). Gọi hàm này CHỈ khi ``event.connector == "gdrive"``."""
+        nó đã là diff). Gọi hàm này CHỈ khi ``event.connector == "gdrive"``.
+
+        PHẢI được gọi trong ``finally``: nếu bỏ sót (worker crash / lỗi ngoài dự
+        kiến), cờ sống hết TTL và vòng poll bỏ qua MỌI thay đổi tiếp theo của file
+        đó một cách âm thầm."""
         rel_path = source_path[len("gdrive/") :]
         try:
             job_store.redis.delete(f"gdrive:in_flight:{rel_path}")
             logger.debug("Đã xóa cờ in_flight cho '%s'", rel_path)
         except Exception as exc:  # noqa: BLE001
             logger.warning("Lỗi xóa cờ in_flight '%s': %s", rel_path, exc)
+
+    @staticmethod
+    def _mark_gdrive_dirty(source_path: str) -> None:
+        """Xóa entry ``gdrive:seen`` để vòng poll sau phát hiện lại file này.
+
+        Detector dùng "emit-then-mark": nó ghi md5 mới vào ``gdrive:seen`` NGAY SAU
+        khi phát event, tức TRƯỚC khi biết worker nạp thành công hay không. Nếu file
+        rơi vào DLQ, ``seen`` đã mang md5 mới còn Qdrant vẫn giữ vector cũ → nhánh
+        self-healing (dò file vắng trong Qdrant) cũng không kích hoạt vì source vẫn
+        tồn tại → **thay đổi mất vĩnh viễn**. Gỡ entry để lần poll kế tiếp coi đây
+        là thay đổi mới và thử lại."""
+        rel_path = source_path[len("gdrive/") :]
+        try:
+            job_store.redis.hdel("gdrive:seen", rel_path)
+            logger.info("Đã gỡ 'gdrive:seen[%s]' để poll sau retry lại.", rel_path)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("Lỗi gỡ gdrive:seen '%s': %s", rel_path, exc)
 
     @staticmethod
     def _publish_pipeline_update(
@@ -398,6 +419,7 @@ class IngestWorker:
         step: str = "read_and_parse",
         stage: str = "Processing",
         message: str = "",
+        chunks_count: int = 0,
     ) -> None:
         try:
             import time
@@ -423,6 +445,9 @@ class IngestWorker:
                 "source": source,
                 "stage": stage,
                 "message": message,
+                # Dashboard đọc thẳng field này (thay vì regex trên 'message') để
+                # hiện số chunk trên node Chunker của luồng document.
+                "chunks_count": chunks_count,
                 "timestamp": time.time(),
             }
             job_store.redis.publish(
@@ -511,11 +536,16 @@ class IngestWorker:
                         step="indexing",
                         stage="Indexed",
                         message=f"Nạp xong {result.get('chunks_count', 0)} chunks vào Qdrant",
+                        chunks_count=int(result.get("chunks_count", 0) or 0),
                     )
                 except Exception as exc:  # noqa: BLE001 - hết retry hoặc non-retryable
                     logger.error("Đẩy '%s' sang DLQ: %s", event.source_path, exc)
                     await self._send_to_dlq(json.dumps(value), str(exc))
                     result_label = "failed"
+                    # Gỡ state 'seen' để vòng poll sau phát hiện lại — nếu không,
+                    # thay đổi này mất vĩnh viễn (xem _mark_gdrive_dirty).
+                    if event.connector == "gdrive":
+                        self._mark_gdrive_dirty(event.source_path)
                     self._publish_pipeline_update(
                         file_path=event.source_path,
                         status="failed",
@@ -534,8 +564,6 @@ class IngestWorker:
                     result_label,
                     settings.ingest_folder,
                 )
-            if event.connector == "gdrive":
-                self._clear_in_flight(event.source_path)
             return True
 
         except Exception as exc:  # noqa: BLE001 - lỗi ngoài dự kiến (vd Kafka/DLQ hỏng)
@@ -546,6 +574,12 @@ class IngestWorker:
                 exc,
             )
             return False  # KHÔNG commit → Kafka redeliver
+
+        finally:
+            # Luôn gỡ cờ, kể cả khi rơi vào nhánh lỗi ngoài dự kiến ở trên. Bỏ sót
+            # ở đây = file bị vòng poll làm ngơ suốt TTL của cờ.
+            if event.connector == "gdrive":
+                self._clear_in_flight(event.source_path)
 
     async def _guarded(self, msg: Any) -> bool:
         """Bọc _process_one bằng semaphore để giới hạn số file song song."""
