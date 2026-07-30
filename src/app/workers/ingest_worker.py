@@ -390,6 +390,47 @@ class IngestWorker:
         except Exception as exc:  # noqa: BLE001
             logger.warning("Lỗi xóa cờ in_flight '%s': %s", rel_path, exc)
 
+    @staticmethod
+    def _publish_pipeline_update(
+        file_path: str,
+        status: str = "processing",
+        connector: str | None = None,
+        step: str = "read_and_parse",
+        stage: str = "Processing",
+        message: str = "",
+    ) -> None:
+        try:
+            import time
+
+            source = "inbox"
+            c = (connector or "").lower()
+            if "gdrive" in c or file_path.startswith("gdrive/"):
+                source = "gdrive"
+            elif "s3" in c or file_path.startswith("s3/"):
+                source = "s3"
+            elif "email" in c or file_path.startswith("email/"):
+                source = "email"
+            elif "telegram" in c or file_path.startswith("telegram/"):
+                source = "telegram"
+
+            filename = Path(file_path).name if file_path else "unknown"
+
+            update_data = {
+                "file_path": file_path,
+                "filename": filename,
+                "status": status,
+                "step": step,
+                "source": source,
+                "stage": stage,
+                "message": message,
+                "timestamp": time.time(),
+            }
+            job_store.redis.publish(
+                "pipeline_updates", json.dumps(update_data, ensure_ascii=False)
+            )
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("Lỗi phát update pipeline vào Redis: %s", exc)
+
     async def _process_one(self, msg: Any) -> bool:
         """Xử lý 1 message, KHÔNG commit. Trả ``True`` nếu AN TOÀN để commit (đã nạp
         xong hoặc đã chủ động đẩy DLQ), ``False`` nếu gặp lỗi NGOÀI dự kiến (Kafka/DLQ
@@ -423,22 +464,35 @@ class IngestWorker:
         if event.job_id:
             job_store.set_file_status(event.job_id, filename, "processing")
 
+        self._publish_pipeline_update(
+            file_path=event.source_path,
+            status="processing",
+            connector=event.connector,
+            step="read_and_parse",
+            stage="Processing",
+            message=f"Đang xử lý nạp {event.source_path}",
+        )
+
         result_label = "failed"
         try:
             # 2. Xử lý theo change_type
             if event.change_type == ChangeType.REMOVED:
                 await asyncio.to_thread(self.qdrant.delete_by_source, event.source_path)
                 logger.info("Đã xóa vector của '%s' (removed).", event.source_path)
-                # Xóa triệt để: bỏ luôn file gốc trong archive dir (nếu connector
-                # có) — chạy trong thread vì unlink/rmdir là blocking I/O.
                 await asyncio.to_thread(self._delete_archived_file, event)
                 if event.connector == "telegram":
-                    # Xác nhận SAU KHI đã xóa thật (vector + file), không phải
-                    # lúc vừa nhận lệnh — tin nhắn phản ánh đúng sự thật.
                     await asyncio.to_thread(
                         self._notify_telegram_deleted, event.source_path
                     )
                 result_label = "processed"
+                self._publish_pipeline_update(
+                    file_path=event.source_path,
+                    status="success",
+                    connector=event.connector,
+                    step="completed",
+                    stage="Removed",
+                    message=f"Đã xóa vector {event.source_path}",
+                )
             else:
                 try:
                     result = await self._process_with_retry(event)
@@ -450,10 +504,26 @@ class IngestWorker:
                         result.get("chunks_count", 0),
                         msg.offset,
                     )
+                    self._publish_pipeline_update(
+                        file_path=event.source_path,
+                        status="success",
+                        connector=event.connector,
+                        step="indexing",
+                        stage="Indexed",
+                        message=f"Nạp xong {result.get('chunks_count', 0)} chunks vào Qdrant",
+                    )
                 except Exception as exc:  # noqa: BLE001 - hết retry hoặc non-retryable
                     logger.error("Đẩy '%s' sang DLQ: %s", event.source_path, exc)
                     await self._send_to_dlq(json.dumps(value), str(exc))
                     result_label = "failed"
+                    self._publish_pipeline_update(
+                        file_path=event.source_path,
+                        status="failed",
+                        connector=event.connector,
+                        step="read_and_parse",
+                        stage="Failed",
+                        message=f"Lỗi: {exc}",
+                    )
 
             # 3. Cộng dồn counter job (chỉ khi event thuộc 1 batch job)
             if event.job_id:
@@ -464,8 +534,6 @@ class IngestWorker:
                     result_label,
                     settings.ingest_folder,
                 )
-            # 4. Xóa cờ in_flight khi đã xử lý xong hoặc đẩy sang DLQ (chỉ gdrive có
-            # cờ này — xem docstring _clear_in_flight).
             if event.connector == "gdrive":
                 self._clear_in_flight(event.source_path)
             return True

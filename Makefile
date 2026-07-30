@@ -10,13 +10,15 @@
 SHELL := /bin/bash
 .DEFAULT_GOAL := help
 
+-include .env
+
 # ── Cấu hình (override được: `make up LLM_MODEL=...`) ─────────────────────────
 COMPOSE          ?= docker compose --profile webhook --profile s3
 OLLAMA_CONTAINER ?= fpt-ollama
 API_URL          ?= http://127.0.0.1:8000
 QDRANT_URL       ?= http://127.0.0.1:6333
-LLM_MODEL        ?= llama3.2
-EMBED_MODEL      ?= nomic-embed-text
+LLM_MODEL        ?= $(or $(OLLAMA_LLM_MODEL),qwen2.5:3b-instruct)
+EMBED_MODEL      ?= $(or $(OLLAMA_EMBED_MODEL),nomic-embed-text)
 COLLECTION       ?= documents
 HEALTH_TIMEOUT   ?= 180   # giây chờ stack healthy
 INGEST_TIMEOUT   ?= 600   # giây chờ ingest xong

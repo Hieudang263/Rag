@@ -53,3 +53,6 @@ data/s3/*
 data/inbox/*
 !data/inbox/.gitkeep
 !data/inbox/manual/.gitkeep
+
+# Frontend
+src/app/static

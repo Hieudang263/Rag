@@ -348,14 +348,33 @@ services:
       test: [ "CMD-SHELL", "python -c \"import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/ready').read()\"" ]
       interval: 15s
       timeout: 5s
+  # ── OpenWebUI: Giao diện Chat RAG chuẩn OpenAI API (Port 3000) ───────────────
+  open-webui:
+    image: ghcr.io/open-webui/open-webui:main
+    container_name: fpt-open-webui
+    restart: unless-stopped
+    ports:
+      - "3000:8080"
+    environment:
+      - OPENAI_API_BASE_URL=http://fpt-api:8000/v1
+      - OPENAI_API_KEY=hoibantron
+      - WEBUI_AUTH=false
+    volumes:
+      - open_webui_data:/app/backend/data
+    depends_on:
+      api:
+        condition: service_started
+    networks:
+      - frontend
+
 volumes:
   qdrant_storage:
   ollama_models:
   redis_data:
   model_cache:
-    # cache model reranker (fastembed/HF) để không tải lại khi restart
   localstack_data:
-    # state S3/SQS (bucket/queue) của LocalStack, giữ qua restart
+  open_webui_data:
+
 
 networks:
   frontend:
