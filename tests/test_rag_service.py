@@ -132,7 +132,7 @@ async def test_ask_success(rag_service):
             confidence,
             top_score,
             sub_queries,
-        ) = await rag_service.ask(question)
+        ) = await rag_service.ask(question, include_footer=False)
 
         assert answer == "This is the answer."
         assert len(sources) == 1

@@ -54,19 +54,49 @@ Hệ thống được thiết kế phân tách vai trò rõ ràng giữa **Quả
 
 ## 3. Hướng dẫn Tích hợp OpenWebUI (Cổng 3000)
 
-### 3.1. Kết nối Model AI `hoibantron-rag-hybrid` vào OpenWebUI
+### 3.1. Kết nối Model AI vào OpenWebUI — Alex Dang Pro / Alex Dang Flash
 Backend `fpt-api:8000` cung cấp 2 endpoints tương thích 100% với chuẩn OpenAI API:
 - `GET /v1/models`: Trả về danh sách model.
 - `POST /v1/chat/completions`: Xử lý hỏi đáp RAG Hybrid (Hỗ trợ Stream SSE).
 
-#### Các bước cài đặt trên OpenWebUI:
-1. Mở trình duyệt vào **`http://localhost:3000`**.
-2. Nhấp vào nút **Settings (Cài đặt)** ở góc dưới bên trái -> Chọn **Admin Settings** -> Chọn **Connections**.
-3. Tại phần **OpenAI API**, nhấp nút **`+` (Add Connection)**:
+`/v1/models` trả về **2 model**, cùng pipeline RAG Hybrid nhưng khác nhau ở RAG
+Fusion (multi-query expansion — khi câu hỏi ≥ `MULTI_QUERY_WORD_THRESHOLD` từ,
+`app.services.multi_query_service`, gọi thêm 1 lượt Ollama sinh sub-query rồi
+retrieve song song):
+- **Alex Dang Pro** (`alex-dang-pro`) — bật RAG Fusion. Chất lượng cao hơn với
+  câu hỏi phức tạp/dài, nhưng chậm hơn (thêm 1 lượt gọi LLM + retrieve nhiều lần).
+- **Alex Dang Flash** (`alex-dang-flash`) — tắt hẳn RAG Fusion, luôn retrieve
+  đúng 1 lượt bằng câu hỏi gốc. Nhanh hơn đáng kể (đo thực tế: ~62s so với ~111s
+  cho cùng 1 câu hỏi dài trên máy hiện tại — giảm ~45%).
+
+Chọn model bằng cách truyền `"model": "alex-dang-pro"` hoặc `"alex-dang-flash"`
+trong request `/v1/chat/completions` (Pipe ở dưới tự forward đúng giá trị này).
+
+**Quan trọng:** OpenWebUI **không đọc được** field `sources`/`citations` tùy chỉnh khi
+kết nối kiểu "Direct Connection" (Admin > Connections > OpenAI API) — citation hiện ra
+chỉ là do LLM tự viết `[Nguồn: ...]` trong text, không phải badge bấm-xem-được, và
+không đảm bảo đúng top-5 theo điểm. Để có citation badge THẬT, dùng **Pipe function**
+(xem §3.3) thay vì Direct Connection.
+
+#### Cài Pipe function (khuyến nghị — có citation badge thật):
+1. Chạy `python scripts/setup_openwebui_pipe.py`, copy phần code in ra (`PIPE_CODE`).
+2. Mở **`http://localhost:3000`** (đăng nhập quyền Admin).
+3. **Admin Settings -> Functions -> `+` (Create Function)**, paste code vào, Save.
+4. Bấm icon **Valves** (bánh răng) của function vừa tạo, điền `RAG_API_KEY` = giá trị
+   `OPENAI_COMPAT_API_KEY` trong `.env`. `RAG_API_BASE_URL` để mặc định nếu chạy cùng
+   máy Docker Desktop.
+5. Bật (enable) function. Tại màn hình Chat, chọn **"Alex Dang Pro"** hoặc
+   **"Alex Dang Flash"** trong dropdown model (Pipe này là 1 "manifold" — 1
+   function, 2 model chọn được, xem §3.3).
+6. Nếu trước đó đã tạo Direct Connection (mục cũ bên dưới), nên xoá/tắt nó trong
+   Admin > Connections để tránh model trùng tên trong dropdown.
+
+#### Cách cũ — Direct Connection (KHÔNG có citation badge thật, chỉ dùng nếu không cần citation):
+1. **Settings (Cài đặt)** ở góc dưới bên trái -> **Admin Settings** -> **Connections**.
+2. Tại phần **OpenAI API**, nhấp nút **`+` (Add Connection)**:
    - **API Base URL:** `http://fpt-api:8000/v1` (hoặc `http://host.docker.internal:8000/v1` / IP LAN).
-   - **API Key:** `hoibantron`
-4. Bấm nút **Verify Connection** (tải lại model) -> Báo màu xanh lá cây thành công.
-5. Tại màn hình Chat chính, chọn Model **`hoibantron-rag-hybrid`** và bắt đầu trải nghiệm.
+   - **API Key:** giá trị `OPENAI_COMPAT_API_KEY` trong `.env`.
+3. Bấm nút **Verify Connection** (tải lại model) -> Báo màu xanh lá cây thành công.
 
 ---
 
@@ -114,26 +144,38 @@ field `files`.
 
 ### 3.3. Citation theo chunk trong câu trả lời
 
-`POST /v1/chat/completions` trả citation theo **hai đường song song**, để hiện được
-trên mọi phiên bản OpenWebUI:
+`POST /v1/chat/completions` (backend, không đổi gì) trả sẵn trường `sources` +
+`citations` — mỗi entry là **một chunk**, kèm `source`/`document`/`metadata`
+(`chunk_id`, `doc_id`, `score`), sắp xếp giảm dần theo điểm. Khi stream, trường này
+nằm trong 1 SSE chunk riêng (`"choices": []`) gửi TRƯỚC nội dung câu trả lời.
 
-1. **Citation native** — response (và một SSE chunk riêng khi stream) mang thêm
-   trường `sources` + `citations` với shape OpenWebUI hiểu. Mỗi entry là **một
-   chunk**, kèm `chunk_id`, `doc_id`, `score`. OpenWebUI render thành badge nguồn
-   bấm-xem-được dưới câu trả lời.
-2. **Footer markdown** — `RagService._append_citations_footer` chèn khối
-   `📌 Trích dẫn` vào cuối `answer`. Đây là đường **đảm bảo luôn hiện**, kể cả khi
-   phiên bản OpenWebUI đang dùng bỏ qua trường `sources`.
+**OpenWebUI không tự đọc field này** nếu dùng Direct Connection — đây là dữ liệu
+dành cho **Pipe function** (`scripts/setup_openwebui_pipe.py`, xem §3.1) tiêu thụ:
+Pipe gọi `/v1/chat/completions`, đọc từng chunk, và với mỗi phần tử trong `sources`
+gọi `await __event_emitter__({"type": "source", "data": src})` — đây mới là cơ chế
+OpenWebUI thật sự hiểu để render badge nguồn bấm-xem-được (xem
+[docs.openwebui.com — Events](https://docs.openwebui.com/features/extensibility/plugin/development/events/)).
 
-Kiểm tra nhanh citation thô:
+Pipe là 1 **manifold** (`self.type = "manifold"`, có `async def pipes()`) — 1
+function trả về 2 model (`alex-dang-pro`/`alex-dang-flash`, xem §3.1). OpenWebUI
+gắn thêm prefix trước dấu `.` vào `body["model"]` khi gọi `pipe()`
+(vd `alex-dang-rag.alex-dang-flash`); Pipe chỉ so khớp chuỗi con
+(`"alex-dang-flash" in raw_model`) thay vì parse cứng vị trí dấu chấm, để không
+phụ thuộc định dạng prefix chính xác của từng phiên bản OpenWebUI.
+
+`RagService._append_citations_footer` (chèn khối `📌 Trích dẫn` vào cuối `answer`)
+là đường dự phòng cho các endpoint KHÔNG tự dựng citation riêng (vd `/rag/stream`
+thô). `/rag/chat` và `/v1/chat/completions` gọi `RagService.ask(..., include_footer=False)`
+vì cả hai đã trả `sources` có cấu trúc riêng — bật `include_footer=True` sẽ hiện
+trùng thông tin citation 2 lần trong cùng câu trả lời.
+
+Kiểm tra nhanh citation thô (không qua Pipe):
 ```bash
 curl -s localhost:8000/v1/chat/completions -H 'Content-Type: application/json' \
+  -H 'Authorization: Bearer <OPENAI_COMPAT_API_KEY>' \
   -d '{"messages":[{"role":"user","content":"<câu hỏi>"}]}' \
   | jq '.sources[] | {name: .source.name, chunk: .metadata[0].chunk_id, score: .metadata[0].score}'
 ```
-
-Nếu OpenWebUI đã hiện badge nguồn native, có thể tắt footer cho khỏi trùng bằng
-cách truyền `include_footer=False` vào `RagService.ask()` trong `openai_compat.py`.
 
 ---
 

@@ -32,6 +32,10 @@ class Settings:
     # --- Retrieval ---
     top_k: int = int(os.getenv("TOP_K", "5"))
     rag_min_score: float = float(os.getenv("RAG_MIN_SCORE", "0.65"))
+    # Ngưỡng guardrail khi reranker đang bật, áp lên sigmoid(rerank_score) —
+    # cosine thô về 0.0 với chunk chỉ khớp qua nhánh sparse/BM25 (không nằm
+    # trong dense prefetch), nên không dùng RAG_MIN_SCORE (thang cosine) được.
+    rag_min_rerank_score: float = float(os.getenv("RAG_MIN_RERANK_SCORE", "0.5"))
 
     # --- Hybrid Search (dense + sparse BM25, hợp nhất bằng RRF) ---
     hybrid_enabled: bool = os.getenv("HYBRID_ENABLED", "true").lower() == "true"
@@ -243,6 +247,23 @@ class Settings:
     chat_window_size: int = int(
         os.getenv("CHAT_WINDOW_SIZE", "5")
     )  # Use last 5 turns for LLM prompt
+
+    # --- OpenAI-compatible API (cho Open WebUI / client OpenAI khác) ---
+    # Bearer token bắt buộc cho /v1/*. Rỗng = endpoint từ chối MỌI request (an
+    # toàn theo mặc định) — phải set tay trong .env trước khi dùng.
+    openai_compat_api_key: str = os.getenv("OPENAI_COMPAT_API_KEY", "")
+    # Danh sách origin được phép gọi API qua trình duyệt (CORS), phân tách bởi
+    # dấu phẩy. Rỗng mặc định = không bật CORS cho origin nào — set khi có
+    # frontend/widget browser-based cần gọi thẳng (Open WebUI tự nó KHÔNG cần
+    # mục này vì gọi server-to-server, xem docstring routes/openai_compat.py).
+    # rstrip("/") vì trình duyệt gửi header Origin KHÔNG có dấu / cuối — nếu
+    # không strip, "https://x.com/" sẽ không khớp "https://x.com" và CORS bị
+    # chặn âm thầm dù đã cấu hình đúng domain.
+    cors_origins: tuple[str, ...] = tuple(
+        o.strip().rstrip("/")
+        for o in os.getenv("CORS_ORIGINS", "").split(",")
+        if o.strip()
+    )
 
     def __post_init__(self):
         if self.chunk_overlap >= self.chunk_size:

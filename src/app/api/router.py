@@ -20,4 +20,3 @@ api_router.include_router(chat_router)
 api_router.include_router(eval_router)
 api_router.include_router(webhooks_router)
 api_router.include_router(openai_compat_router)
-

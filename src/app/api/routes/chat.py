@@ -168,6 +168,7 @@ async def rag_chat(body: ChatRequest) -> ChatResponse:
             question=body.question,
             history=history,
             top_k=effective_top_k,
+            include_footer=False,
         )
     except RuntimeError:
         logger.exception("RAG generate failed")

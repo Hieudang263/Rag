@@ -3,6 +3,11 @@ OpenAI-Compatible Router – Hỗ trợ kết nối trực tiếp với OpenWebU
 ==================================================================
 Cung cấp các endpoint theo chuẩn OpenAI API (`/v1/models` và `/v1/chat/completions`)
 để OpenWebUI có thể kết nối trực tiếp và nhận diện Hội Bàn Tròn RAG như một model AI.
+
+Auth: Bearer token đơn giản (``OPENAI_COMPAT_API_KEY`` trong ``.env``) —
+``/rag/chat``/``/rag/stream`` hiện KHÔNG có auth nào; endpoint này lộ diện
+rộng hơn (UI dùng thường xuyên, có thể chạy từ máy khác) nên bắt buộc phải
+xác thực. Rỗng trong ``.env`` = từ chối MỌI request (an toàn theo mặc định).
 """
 
 from __future__ import annotations
@@ -10,10 +15,20 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import secrets
 import time
 from typing import Any
 
-from fastapi import APIRouter, File, Form, UploadFile, status
+from fastapi import (
+    APIRouter,
+    Depends,
+    File,
+    Form,
+    Header,
+    HTTPException,
+    UploadFile,
+    status,
+)
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
@@ -24,8 +39,30 @@ logger = logging.getLogger(__name__)
 
 router = APIRouter(tags=["openai-compatible"])
 
-MODEL_ID = "hoibantron-rag-hybrid"
-MODEL_NAME = "Hội Bàn Tròn RAG (Hybrid BM25 + RAG Fusion)"
+PRO_MODEL_ID = "alex-dang-pro"
+PRO_MODEL_NAME = "Alex Dang Pro"
+FLASH_MODEL_ID = "alex-dang-flash"
+FLASH_MODEL_NAME = "Alex Dang Flash"
+
+# Alias giữ tương thích ngược cho code/caller cũ còn tham chiếu MODEL_ID.
+MODEL_ID = PRO_MODEL_ID
+MODEL_NAME = PRO_MODEL_NAME
+
+
+def _verify_api_key(authorization: str | None = Header(default=None)) -> None:
+    """So khớp Bearer token với OPENAI_COMPAT_API_KEY. Rỗng trong .env = từ
+    chối MỌI request (an toàn theo mặc định, không có "tắt auth" ngầm)."""
+    expected = settings.openai_compat_api_key
+    if not expected:
+        raise HTTPException(
+            status.HTTP_401_UNAUTHORIZED,
+            "OPENAI_COMPAT_API_KEY chưa được cấu hình trên server.",
+        )
+    token = ""
+    if authorization and authorization.lower().startswith("bearer "):
+        token = authorization[7:].strip()
+    if not token or not secrets.compare_digest(token, expected):
+        raise HTTPException(status.HTTP_401_UNAUTHORIZED, "API key không hợp lệ.")
 
 
 def _to_openwebui_sources(sources_raw: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -59,31 +96,68 @@ def _to_openwebui_sources(sources_raw: list[dict[str, Any]]) -> list[dict[str, A
     return citations
 
 
+# Câu hỏi cuối vượt ngưỡng này bị cắt bớt trước khi ghép prompt — tự nó có thể
+# ngốn hết ngân sách max_tokens=3000 của truncate_context() nếu để nguyên (hàm
+# đó KHÔNG tự cắt phần question, chỉ cắt history/chunk).
+MAX_QUESTION_TOKENS = 1500
+_CHARS_PER_TOKEN_ESTIMATE = 4  # khớp RagService._estimate_token_count
+
+
+def _content_to_text(content: Any) -> str:
+    """Chuẩn hóa content về str — Open WebUI gửi list khi kèm ảnh/file (chuẩn
+    multimodal OpenAI: ``[{"type":"text","text":...},{"type":"image_url",...}]``).
+    RAG hiện tại không xử lý ảnh nên chỉ giữ phần text, bỏ qua phần khác (tránh
+    ``AttributeError`` khi gặp list/dict thay vì str)."""
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        return " ".join(
+            item.get("text", "")
+            for item in content
+            if isinstance(item, dict) and item.get("type") == "text"
+        )
+    return str(content) if content is not None else ""
+
+
 def _split_question_and_history(
-    messages: list["ChatCompletionMessage"],
+    messages: list[ChatCompletionMessage],
 ) -> tuple[str, list[dict]]:
     """Tách câu hỏi hiện tại (user message CUỐI) khỏi lịch sử hội thoại.
 
     Cắt history tại đúng vị trí user message cuối — dùng ``messages[:-1]`` sẽ đưa
     chính câu hỏi vào history khi message cuối không phải của user (vd OpenWebUI
-    gửi kèm 1 system message ở cuối).
+    gửi kèm 1 system message ở cuối). Lịch sử được cắt còn ``chat_window_size``
+    lượt gần nhất (tái dùng đúng hằng số đang giới hạn ``/rag/chat`` qua Redis)
+    để tránh Open WebUI luôn gửi lại TOÀN BỘ hội thoại nuốt hết ngân sách token
+    của ``truncate_context()`` trước khi có chunk RAG nào được thêm.
     """
-    if not messages:
-        return "Xin chào", []
+    user_indices = [i for i, m in enumerate(messages) if m.role == "user"]
+    if not user_indices:
+        raise HTTPException(
+            status.HTTP_400_BAD_REQUEST,
+            "messages phải có ít nhất 1 message với role='user'.",
+        )
+    last_user_idx = user_indices[-1]
+    question = _content_to_text(messages[last_user_idx].content).strip()
 
-    last_user_idx = next(
-        (i for i in range(len(messages) - 1, -1, -1) if messages[i].role == "user"),
-        None,
-    )
-    if last_user_idx is None:
-        return messages[-1].content, [
-            {"role": m.role, "content": m.content} for m in messages[:-1] if m.content
-        ]
+    question_tokens = len(question) // _CHARS_PER_TOKEN_ESTIMATE
+    if question_tokens > MAX_QUESTION_TOKENS:
+        max_chars = MAX_QUESTION_TOKENS * _CHARS_PER_TOKEN_ESTIMATE
+        logger.warning(
+            "OpenAI-compat: question ước lượng %d token > ngưỡng %d — cắt còn "
+            "%d ký tự.",
+            question_tokens,
+            MAX_QUESTION_TOKENS,
+            max_chars,
+        )
+        question = question[:max_chars]
 
-    question = messages[last_user_idx].content
+    prior = messages[:last_user_idx] + messages[last_user_idx + 1 :]
+    max_messages = settings.chat_window_size * 2
+    prior = prior[-max_messages:] if max_messages > 0 else []
     history = [
-        {"role": m.role, "content": m.content}
-        for m in messages[:last_user_idx]
+        {"role": m.role, "content": _content_to_text(m.content)}
+        for m in prior
         if m.content
     ]
     return question, history
@@ -91,7 +165,9 @@ def _split_question_and_history(
 
 class ChatCompletionMessage(BaseModel):
     role: str = "user"
-    content: str = ""
+    # Any: Open WebUI gửi content dạng list khi kèm ảnh/file (chuẩn multimodal
+    # OpenAI), không phải lúc nào cũng là str thuần.
+    content: Any = None
 
 
 class ChatCompletionRequest(BaseModel):
@@ -110,24 +186,39 @@ class ChatCompletionRequest(BaseModel):
     "/v1/models",
     status_code=status.HTTP_200_OK,
     summary="Danh sách AI models chuẩn OpenAI",
+    dependencies=[Depends(_verify_api_key)],
 )
 @router.get(
     "/models",
     status_code=status.HTTP_200_OK,
     summary="Danh sách AI models chuẩn OpenAI (không có /v1)",
+    dependencies=[Depends(_verify_api_key)],
 )
 def list_models() -> dict[str, Any]:
-    """Trả về danh sách model để OpenWebUI hiển thị trong menu chọn Model."""
+    """Trả về danh sách model để OpenWebUI hiển thị trong menu chọn Model.
+
+    2 model cùng pipeline RAG Hybrid, khác nhau ở RAG Fusion (multi-query
+    expansion): Pro bật (chất lượng cao hơn, chậm hơn với câu hỏi phức tạp),
+    Flash tắt (luôn 1 lượt retrieve, nhanh hơn — bỏ qua lượt gọi Ollama sinh
+    sub-query)."""
+    created = int(time.time())
     return {
         "object": "list",
         "data": [
             {
-                "id": MODEL_ID,
+                "id": PRO_MODEL_ID,
                 "object": "model",
-                "created": int(time.time()),
+                "created": created,
                 "owned_by": "hoibantron-ai",
-                "name": MODEL_NAME,
-            }
+                "name": PRO_MODEL_NAME,
+            },
+            {
+                "id": FLASH_MODEL_ID,
+                "object": "model",
+                "created": created,
+                "owned_by": "hoibantron-ai",
+                "name": FLASH_MODEL_NAME,
+            },
         ],
     }
 
@@ -136,6 +227,7 @@ async def _stream_openai_response(question: str, history: list[dict], model_id: 
     rag = RagService()
     created_ts = int(time.time())
     chunk_id = f"chatcmpl-{int(time.time() * 1000)}"
+    use_multi_query = model_id != FLASH_MODEL_ID
 
     sources_raw: list[dict[str, Any]] = []
     try:
@@ -149,7 +241,11 @@ async def _stream_openai_response(question: str, history: list[dict], model_id: 
             top_score,
             sub_queries,
         ) = await rag.ask(
-            question=question, history=history, top_k=settings.top_k
+            question=question,
+            history=history,
+            top_k=settings.top_k,
+            include_footer=False,
+            use_multi_query=use_multi_query,
         )
     except Exception as e:
         logger.error(f"Error in OpenAI stream generator: {e}", exc_info=True)
@@ -216,11 +312,13 @@ async def _stream_openai_response(question: str, history: list[dict], model_id: 
     "/v1/chat/completions",
     status_code=status.HTTP_200_OK,
     summary="Chat Completions chuẩn OpenAI API cho OpenWebUI",
+    dependencies=[Depends(_verify_api_key)],
 )
 @router.post(
     "/chat/completions",
     status_code=status.HTTP_200_OK,
     summary="Chat Completions chuẩn OpenAI API (không có /v1)",
+    dependencies=[Depends(_verify_api_key)],
 )
 async def chat_completions(request: ChatCompletionRequest):
     """
@@ -238,6 +336,7 @@ async def chat_completions(request: ChatCompletionRequest):
 
     # Xử lý Non-streaming
     rag = RagService()
+    use_multi_query = model_id != FLASH_MODEL_ID
     sources_raw: list[dict[str, Any]] = []
     try:
         (
@@ -250,7 +349,11 @@ async def chat_completions(request: ChatCompletionRequest):
             top_score,
             sub_queries,
         ) = await rag.ask(
-            question=question, history=history, top_k=settings.top_k
+            question=question,
+            history=history,
+            top_k=settings.top_k,
+            include_footer=False,
+            use_multi_query=use_multi_query,
         )
     except Exception as e:
         logger.error(f"Error in OpenAI completions endpoint: {e}", exc_info=True)
@@ -291,11 +394,13 @@ async def chat_completions(request: ChatCompletionRequest):
     "/v1/files",
     status_code=status.HTTP_200_OK,
     summary="Upload file chuẩn OpenAI API (dành cho OpenWebUI)",
+    dependencies=[Depends(_verify_api_key)],
 )
 @router.post(
     "/files",
     status_code=status.HTTP_200_OK,
     summary="Upload file chuẩn OpenAI API (không có /v1)",
+    dependencies=[Depends(_verify_api_key)],
 )
 async def upload_file_openai(
     file: UploadFile = File(...),
@@ -329,7 +434,9 @@ async def upload_file_openai(
     try:
         await start_batch_ingestion([rel_source])
     except Exception as exc:  # noqa: BLE001
-        logger.warning("Auto-ingest file '%s' từ OpenWebUI có cảnh báo: %s", filename, exc)
+        logger.warning(
+            "Auto-ingest file '%s' từ OpenWebUI có cảnh báo: %s", filename, exc
+        )
         # File đã lưu trên đĩa nhưng CHƯA vào Qdrant — không báo "processed",
         # nếu không client tưởng đã hỏi được về nội dung file này ngay.
         ingest_status = "error"
@@ -343,4 +450,3 @@ async def upload_file_openai(
         "purpose": purpose,
         "status": ingest_status,
     }
-

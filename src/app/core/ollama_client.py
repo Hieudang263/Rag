@@ -20,7 +20,7 @@ from app.core.config import settings
 logger = logging.getLogger(__name__)
 
 # Dùng chung 1 httpx Client (sync) để tối ưu connection pool cho toàn bộ system
-_http_client = httpx.Client(timeout=60.0)
+_http_client = httpx.Client(timeout=float(settings.ollama_generate_timeout))
 
 
 class OllamaClient:

@@ -1,5 +1,6 @@
 import asyncio
 import logging
+import math
 import re
 import time
 from typing import Any
@@ -69,13 +70,13 @@ class RagService:
         ]
 
     async def _search_chunks(
-        self, question: str, top_k: int
+        self, question: str, top_k: int, allow_expand: bool = True
     ) -> tuple[list[dict[str, Any]], list[str], dict]:
         """Sử dụng MultiQueryService để lấy kết quả (chạy trong threadpool)."""
 
         def _sync_search():
             results, sub_queries, token_usage = self.multi_query.retrieve_and_merge(
-                question, top_k
+                question, top_k, allow_expand
             )
             return self._results_to_chunks(results), sub_queries, token_usage
 
@@ -156,8 +157,8 @@ class RagService:
         )
         return prompt
 
-    @staticmethod
-    def _append_citations_footer(answer: str, chunks: list[dict[str, Any]]) -> str:
+    @classmethod
+    def _append_citations_footer(cls, answer: str, chunks: list[dict[str, Any]]) -> str:
         if not chunks:
             return answer
 
@@ -167,7 +168,7 @@ class RagService:
         lines = ["\n\n---\n**📌 Trích dẫn đoạn văn bản từ tài liệu (Context Chunks):**"]
         for i, c in enumerate(chunks, 1):
             file_name = display_name(c.get("source_file", ""))
-            score = round(c.get("score", 0.0) * 100, 1)
+            score = round(cls._effective_score(c) * 100, 1)
             # 8 ký tự đầu của chunk_id là đủ để đối chiếu với dashboard Tab 2 /
             # Qdrant mà không làm rối dòng trích dẫn.
             chunk_ref = str(c.get("chunk_id", ""))[:8]
@@ -177,12 +178,38 @@ class RagService:
             meta = f"Độ khớp: `{score}%`"
             if chunk_ref:
                 meta += f" · chunk `{chunk_ref}`"
-            lines.append(f"{i}. **[{file_name}]** ({meta})\n   > *\"{text_snippet}\"*")
+            lines.append(f'{i}. **[{file_name}]** ({meta})\n   > *"{text_snippet}"*')
 
         return answer + "\n" + "\n".join(lines)
 
     @staticmethod
-    def _build_sources(chunks: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    def _effective_score(chunk: dict[str, Any]) -> float:
+        """Điểm dùng cho guardrail & hiển thị.
+
+        Cosine thô (``chunk["score"]``) về 0.0 với chunk chỉ khớp qua nhánh
+        sparse/BM25 của hybrid search (không nằm trong dense prefetch) — dùng
+        nó sẽ khiến guardrail chặn nhầm câu trả lời đúng tìm được qua từ khóa.
+        Khi reranker đang bật, dùng sigmoid(rerank_score) — tín hiệu liên quan
+        thật sự cuối cùng — thay vì cosine thô.
+        """
+        if settings.reranker_type != "none" and "rerank_score" in chunk:
+            return 1.0 / (1.0 + math.exp(-chunk["rerank_score"]))
+        return chunk.get("score", 0.0)
+
+    @classmethod
+    def _top_score(cls, chunks: list[dict[str, Any]]) -> float:
+        return max((cls._effective_score(c) for c in chunks), default=0.0)
+
+    @staticmethod
+    def _min_score_threshold() -> float:
+        return (
+            settings.rag_min_rerank_score
+            if settings.reranker_type != "none"
+            else settings.rag_min_score
+        )
+
+    @classmethod
+    def _build_sources(cls, chunks: list[dict[str, Any]]) -> list[dict[str, Any]]:
         """3.2.1: mỗi source đủ 5 trường, excerpt là text GỐC của chunk (≤200),
         KHÔNG do LLM sinh. 3.2.2: sắp xếp giảm dần theo score."""
         sources = [
@@ -190,7 +217,7 @@ class RagService:
                 "source_file": c["source_file"],
                 "doc_id": c.get("doc_id", ""),
                 "chunk_id": c["chunk_id"],
-                "score": round(c["score"], 4),
+                "score": round(cls._effective_score(c), 4),
                 "excerpt": c.get("text", "")[:200],
             }
             for c in chunks
@@ -211,6 +238,7 @@ class RagService:
     ) -> None:
         try:
             import json
+
             from app.core.job_store import job_store
 
             trace_data = {
@@ -237,6 +265,7 @@ class RagService:
         history: list[dict] | None = None,
         top_k: int = 5,
         include_footer: bool = True,
+        use_multi_query: bool = True,
     ) -> tuple[
         str, list[dict[str, Any]], float, str, dict[str, int], str, float, list[str]
     ]:
@@ -245,6 +274,8 @@ class RagService:
         ``include_footer``: chèn khối markdown "📌 Trích dẫn" vào cuối ``answer``.
         Đặt ``False`` khi caller tự render citation từ ``sources`` trả về (vd
         OpenWebUI hiển thị badge nguồn native) để tránh hiện trích dẫn hai lần.
+        ``use_multi_query``: bật RAG Fusion (multi-query expansion). Đặt ``False``
+        cho model "Flash" — bỏ qua lượt gọi Ollama sinh sub-query, giảm độ trễ.
         """
         guardrail_start_time = time.perf_counter()
 
@@ -276,16 +307,15 @@ class RagService:
             settings.rerank_top_n if settings.reranker_type != "none" else top_k
         )
         chunks, sub_queries, mq_token_usage = await self._search_chunks(
-            question, retrieve_k
+            question, retrieve_k, allow_expand=use_multi_query
         )
 
         chunks = apply_rerank(question, chunks, top_k)
 
-        top_score = max((c["score"] for c in chunks), default=0.0)
-        if top_score < settings.rag_min_score:
-            logger.info(
-                f"Guardrail triggered: top_score={top_score} < {settings.rag_min_score}"
-            )
+        top_score = self._top_score(chunks)
+        min_score = self._min_score_threshold()
+        if top_score < min_score:
+            logger.info(f"Guardrail triggered: top_score={top_score} < {min_score}")
             latency_ms = (time.perf_counter() - guardrail_start_time) * 1000.0
             answer = (
                 "Không tìm thấy thông tin đủ tin cậy trong tài liệu "
@@ -394,10 +424,14 @@ class RagService:
         session_id: str | None = None,
         history: list[dict] | None = None,
         top_k: int = 5,
+        use_multi_query: bool = True,
     ) -> Any:
         """
         Streaming pipeline: Trả về Generator yield các dòng Server-Sent Events (SSE).
         Sử dụng cho endpoint /rag/stream.
+
+        ``use_multi_query``: bật RAG Fusion (multi-query expansion). Đặt ``False``
+        cho model "Flash" — bỏ qua lượt gọi Ollama sinh sub-query, giảm độ trễ.
         """
         import json
 
@@ -409,21 +443,20 @@ class RagService:
             settings.rerank_top_n if settings.reranker_type != "none" else top_k
         )
         results, sub_queries, mq_token_usage = self.multi_query.retrieve_and_merge(
-            question, retrieve_k
+            question, retrieve_k, use_multi_query
         )
         chunks = self._results_to_chunks(results)
 
         # Rerank (cross-encoder) → cắt còn top_k, TRƯỚC guardrail & prompt.
         chunks = apply_rerank(question, chunks, top_k)
 
-        # Hybrid xếp theo RRF nên chunks[0] chưa chắc có cosine cao nhất → dùng max
-        # cosine làm tín hiệu guardrail (giữ nguyên ý nghĩa chống hallucination).
-        top_score = max((c["score"] for c in chunks), default=0.0)
-        if top_score < settings.rag_min_score:
+        top_score = self._top_score(chunks)
+        min_score = self._min_score_threshold()
+        if top_score < min_score:
             logger.info(
                 "Guardrail block: top_score %.4f < %.4f",
                 top_score,
-                settings.rag_min_score,
+                min_score,
             )
             answer = "Tôi không tìm thấy thông tin này trong tài liệu."
             payload = {
@@ -456,7 +489,9 @@ class RagService:
                 full_answer.append(response_text)
 
                 if chunk_data.get("done", False):
-                    citations_footer = self._append_citations_footer("", truncated_chunks)
+                    citations_footer = self._append_citations_footer(
+                        "", truncated_chunks
+                    )
                     if citations_footer:
                         full_answer.append(citations_footer)
                         footer_payload = {

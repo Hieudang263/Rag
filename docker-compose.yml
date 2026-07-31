@@ -26,9 +26,16 @@ services:
     expose:
       - "11434"
     environment:
-      # Xử lý song song nhiều request embedding (dùng chung model weights trong RAM/VRAM)
-      # → tăng throughput micro-batching của IngestWorker.
-      OLLAMA_NUM_PARALLEL: 4
+      # 1 slot duy nhất — GPU 4GB (RTX 3050) không đủ VRAM giữ KV cache cho >1 slot
+      # SONG SONG với LLM chat + model embedding cùng lúc: n_ctx thực tế = n_ctx_per_seq
+      # (OLLAMA_CONTEXT_LENGTH) × NUM_PARALLEL, để =4 từng khiến LLM 3B chỉ fit
+      # 35/37 layer trên GPU (2 layer tràn sang CPU → chậm ~6-7 token/s). Đổi lấy
+      # ingest hàng loạt (embedding) chạy tuần tự ở tầng Ollama thay vì song song.
+      OLLAMA_NUM_PARALLEL: 1
+      # Giữ model trong RAM/VRAM 30 phút sau lần dùng cuối (mặc định Ollama chỉ
+      # 5 phút) — tránh phải load lại (vài giây tới vài chục giây) giữa các lượt
+      # chat cách nhau trong phiên làm việc, đổi lấy chiếm dụng VRAM lâu hơn.
+      OLLAMA_KEEP_ALIVE: 30m
     volumes:
       - ollama_models:/root/.ollama
     networks:
@@ -352,31 +359,6 @@ services:
       test: [ "CMD-SHELL", "python -c \"import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/ready').read()\"" ]
       interval: 15s
       timeout: 5s
-  # ── OpenWebUI: Giao diện Chat RAG chuẩn OpenAI API (Port 3000) ───────────────
-  open-webui:
-    image: ghcr.io/open-webui/open-webui:main
-    container_name: fpt-open-webui
-    restart: unless-stopped
-    ports:
-      - "3000:8080"
-    environment:
-      - OPENAI_API_BASE_URL=http://fpt-api:8000/v1
-      - OPENAI_API_KEY=hoibantron
-      - WEBUI_AUTH=false
-    volumes:
-      - open_webui_data:/app/backend/data
-      # Cầu nối upload: OpenWebUI ghi file user kéo-thả vào chat ra
-      # /app/backend/data/uploads. Bind thư mục đó vào TRONG data/inbox để
-      # file-watcher (inotify, recursive) bắt được → Kafka → ingest-worker →
-      # Qdrant. Nhờ vậy tài liệu user upload vào chung một pipeline với 4 nguồn
-      # còn lại, và citation trả về trỏ đúng chunk của tài liệu đó.
-      # Mount SAU open_webui_data để nested mount này thắng.
-      - ./data/inbox/openwebui:/app/backend/data/uploads
-    depends_on:
-      api:
-        condition: service_started
-    networks:
-      - frontend
 
 volumes:
   qdrant_storage:
@@ -384,7 +366,6 @@ volumes:
   redis_data:
   model_cache:
   localstack_data:
-  open_webui_data:
 
 
 networks:

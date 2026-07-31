@@ -33,6 +33,7 @@ NC    := \033[0m
 .PHONY: help up down stop restart rebuild ps logs logs-api logs-ingest-worker \
         logs-watcher logs-scheduler logs-kafka \
         check models ensure-collection ingest reindex wait-health \
+        ui-up ui-down logs-ui \
         test lint fmt shell-api clean
 
 ## help: Hiển thị danh sách lệnh
@@ -215,6 +216,20 @@ s3-seed:
 ## logs-s3: Xem log LocalStack + scheduler (SQS long-poll) + ingest-worker
 logs-s3:
 	@$(COMPOSE) logs -f --tail=100 localstack scheduler ingest-worker
+
+## ui-up: Bật Open WebUI (Phương án B — tách biệt, KHÔNG chung network với stack
+## chính). Cần OPENAI_COMPAT_API_KEY trong .env trước khi chạy (xem .env.example).
+ui-up:
+	@docker compose -f docker-compose.ui.yml up -d
+	@printf "$(GREEN)✔ Open WebUI: http://localhost:3000$(NC)\n"
+
+## ui-down: Tắt Open WebUI
+ui-down:
+	@docker compose -f docker-compose.ui.yml down
+
+## logs-ui: Xem log Open WebUI
+logs-ui:
+	@docker compose -f docker-compose.ui.yml logs -f --tail=100
 
 ## shell-api: Mở shell trong container API
 shell-api:

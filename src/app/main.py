@@ -5,6 +5,7 @@ from contextlib import asynccontextmanager
 
 import redis.asyncio as redis_async
 from fastapi import FastAPI, Request, WebSocket, WebSocketDisconnect
+from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
@@ -34,6 +35,16 @@ async def lifespan(app: FastAPI):
 app = FastAPI(title="Document Ingestion Pipeline", version="0.1.0", lifespan=lifespan)
 app.add_middleware(RequestIdMiddleware)
 app.add_middleware(MetricsMiddleware)
+# Chỉ bật khi có CORS_ORIGINS trong .env — mặc định KHÔNG whitelist origin nào
+# (an toàn theo mặc định, giống các secret/token khác trong Settings).
+if settings.cors_origins:
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=list(settings.cors_origins),
+        allow_credentials=True,
+        allow_methods=["*"],
+        allow_headers=["*"],
+    )
 app.include_router(api_router)
 
 

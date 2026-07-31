@@ -106,8 +106,35 @@ class CohereReranker(BaseReranker):
         return ranked
 
 
+class FallbackReranker(BaseReranker):
+    """Thực thi primary_reranker, nếu lỗi runtime thì fallback sang secondary_reranker."""
+
+    def __init__(self, primary: BaseReranker, secondary: BaseReranker) -> None:
+        self.primary = primary
+        self.secondary = secondary
+
+    def rerank(self, query: str, chunks: list[dict], top_k: int) -> list[dict]:
+        try:
+            return self.primary.rerank(query, chunks, top_k)
+        except Exception:
+            logger.warning(
+                "Primary reranker (%s) thất bại → fallback sang secondary reranker (%s)...",
+                type(self.primary).__name__,
+                type(self.secondary).__name__,
+                exc_info=True,
+            )
+            try:
+                return self.secondary.rerank(query, chunks, top_k)
+            except Exception:
+                logger.exception(
+                    "Secondary reranker (%s) cũng thất bại → giữ nguyên thứ tự hybrid.",
+                    type(self.secondary).__name__,
+                )
+                return chunks[:top_k]
+
+
 class RerankerFactory:
-    """Khởi tạo reranker theo ``settings.reranker_type`` với graceful fallback."""
+    """Khởi tạo reranker theo ``settings.reranker_type`` với graceful multi-tier fallback."""
 
     @staticmethod
     def create(reranker_type: str | None = None) -> BaseReranker:
@@ -116,11 +143,32 @@ class RerankerFactory:
         if rtype == "none":
             return NullReranker()
 
+        if rtype == "cohere":
+            try:
+                cohere_reranker = CohereReranker()
+                try:
+                    onnx_reranker = ONNXReranker()
+                    return FallbackReranker(cohere_reranker, onnx_reranker)
+                except Exception:
+                    logger.warning(
+                        "Không thể tạo ONNXReranker cho fallback tier 2 → chỉ dùng CohereReranker."
+                    )
+                    return cohere_reranker
+            except Exception:
+                logger.warning(
+                    "Khởi tạo CohereReranker thất bại → fallback ONNXReranker."
+                )
+                try:
+                    return ONNXReranker()
+                except Exception:
+                    logger.exception(
+                        "Khởi tạo ONNXReranker cũng thất bại → fallback NullReranker."
+                    )
+                    return NullReranker()
+
         try:
             if rtype == "onnx":
                 return ONNXReranker()
-            if rtype == "cohere":
-                return CohereReranker()
             logger.warning(
                 "RERANKER_TYPE='%s' không hợp lệ → dùng NullReranker.", rtype
             )
