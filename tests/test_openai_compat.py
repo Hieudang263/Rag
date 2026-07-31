@@ -13,7 +13,14 @@ import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
-from app.api.routes.openai_compat import FLASH_MODEL_ID, PRO_MODEL_ID, router
+from app.api.routes.openai_compat import (
+    FLASH_MODEL_ID,
+    FLASH_TOP_K,
+    PRO_MODEL_ID,
+    PRO_TEMPERATURE,
+    PRO_TOP_K,
+    router,
+)
 from app.core.config import settings
 
 app = FastAPI()
@@ -149,6 +156,8 @@ def test_pro_model_enables_multi_query(mock_rag):
     )
     assert resp.status_code == 200
     assert mock_rag.ask.call_args.kwargs["use_multi_query"] is True
+    assert mock_rag.ask.call_args.kwargs["temperature"] == PRO_TEMPERATURE
+    assert mock_rag.ask.call_args.kwargs["top_k"] == PRO_TOP_K
 
 
 def test_flash_model_disables_multi_query(mock_rag):
@@ -163,6 +172,8 @@ def test_flash_model_disables_multi_query(mock_rag):
     )
     assert resp.status_code == 200
     assert mock_rag.ask.call_args.kwargs["use_multi_query"] is False
+    assert mock_rag.ask.call_args.kwargs["temperature"] is None
+    assert mock_rag.ask.call_args.kwargs["top_k"] == FLASH_TOP_K
 
 
 def test_default_model_behaves_like_pro(mock_rag):
@@ -173,6 +184,7 @@ def test_default_model_behaves_like_pro(mock_rag):
     )
     assert resp.status_code == 200
     assert mock_rag.ask.call_args.kwargs["use_multi_query"] is True
+    assert mock_rag.ask.call_args.kwargs["temperature"] == PRO_TEMPERATURE
 
 
 def test_history_is_capped_to_chat_window_size(mock_rag):
@@ -245,6 +257,39 @@ def test_messages_without_user_role_returns_400(mock_rag):
         headers=AUTH_HEADER,
     )
     assert resp.status_code == 400
+
+
+def test_system_role_is_filtered_from_history(mock_rag):
+    """Sửa 1: Đảm bảo message role='system' bị lọc bỏ khỏi history."""
+    resp = client.post(
+        "/v1/chat/completions",
+        json={
+            "messages": [
+                {"role": "user", "content": "hello"},
+                {"role": "assistant", "content": "hi there"},
+                {"role": "system", "content": "### Task: huge context from open webui"},
+                {"role": "user", "content": "what is this?"},
+            ],
+            "stream": False,
+        },
+        headers=AUTH_HEADER,
+    )
+    assert resp.status_code == 200
+
+    # Kiểm tra history truyền vào `ask`
+    history = mock_rag.ask.call_args.kwargs["history"]
+    # Nên chỉ còn 2 message đầu (user "hello" và assistant "hi there")
+    assert len(history) == 2
+    assert history[0]["role"] == "user"
+    assert history[0]["content"] == "hello"
+    assert history[1]["role"] == "assistant"
+    assert history[1]["content"] == "hi there"
+
+    # Message system phải biến mất
+    assert all(m["role"] != "system" for m in history)
+
+    # Câu hỏi phải là tin nhắn cuối cùng (đã lọc)
+    assert mock_rag.ask.call_args.kwargs["question"] == "what is this?"
 
 
 def test_multimodal_content_list_extracts_text_only(mock_rag):

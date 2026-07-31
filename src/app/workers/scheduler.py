@@ -196,16 +196,21 @@ class Scheduler:
 
         watch = TelegramWatchService()
 
-        async def _register(reason: str) -> None:
+        async def _register(reason: str) -> bool:
             ok = await asyncio.to_thread(watch.register_webhook)
             if ok:
                 logger.info("Scheduler: webhook Telegram sẵn sàng (%s).", reason)
+                return True
             else:
                 logger.warning(
                     "Scheduler: đăng ký webhook Telegram thất bại (%s).", reason
                 )
+                return False
 
-        await _register("khởi động")
+        while self._running:
+            if await _register("khởi động"):
+                break
+            await asyncio.sleep(5)
 
         pubsub = watch.redis.pubsub()
         await asyncio.to_thread(pubsub.subscribe, "gdrive:webhook_url_changed")

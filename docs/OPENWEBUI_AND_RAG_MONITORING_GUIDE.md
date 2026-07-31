@@ -59,15 +59,21 @@ Backend `fpt-api:8000` cung cấp 2 endpoints tương thích 100% với chuẩn 
 - `GET /v1/models`: Trả về danh sách model.
 - `POST /v1/chat/completions`: Xử lý hỏi đáp RAG Hybrid (Hỗ trợ Stream SSE).
 
-`/v1/models` trả về **2 model**, cùng pipeline RAG Hybrid nhưng khác nhau ở RAG
-Fusion (multi-query expansion — khi câu hỏi ≥ `MULTI_QUERY_WORD_THRESHOLD` từ,
-`app.services.multi_query_service`, gọi thêm 1 lượt Ollama sinh sub-query rồi
-retrieve song song):
-- **Alex Dang Pro** (`alex-dang-pro`) — bật RAG Fusion. Chất lượng cao hơn với
-  câu hỏi phức tạp/dài, nhưng chậm hơn (thêm 1 lượt gọi LLM + retrieve nhiều lần).
+`/v1/models` trả về **2 model**, cùng pipeline RAG Hybrid nhưng khác nhau ở 3 điểm
+(xem `PRO_TEMPERATURE`/`PRO_TOP_K`/`FLASH_TOP_K` trong `openai_compat.py`):
+- **Alex Dang Pro** (`alex-dang-pro`) — bật RAG Fusion (multi-query expansion —
+  khi câu hỏi ≥ `MULTI_QUERY_WORD_THRESHOLD` từ, gọi thêm 1 lượt Ollama sinh
+  sub-query rồi retrieve song song); `temperature=0.3` (bám tài liệu chặt hơn,
+  giảm ảo giác/suy diễn ngoài ngữ cảnh); `top_k` cao hơn (= `settings.top_k`,
+  retrieve nhiều chunk hơn, giảm bỏ sót thông tin liên quan).
 - **Alex Dang Flash** (`alex-dang-flash`) — tắt hẳn RAG Fusion, luôn retrieve
-  đúng 1 lượt bằng câu hỏi gốc. Nhanh hơn đáng kể (đo thực tế: ~62s so với ~111s
-  cho cùng 1 câu hỏi dài trên máy hiện tại — giảm ~45%).
+  đúng 1 lượt bằng câu hỏi gốc; `temperature` mặc định Ollama (không truyền);
+  `top_k` thấp hơn (tối đa 5).
+
+Sau khi GPU chạy 100% (xem §2.3 / fix `OLLAMA_NUM_PARALLEL`), cả 2 model đều
+nhanh (đo thực tế ~5-10s/câu trên máy hiện tại) — khác biệt tốc độ Pro/Flash
+không còn lớn như trước; Pro giờ "VIP hơn" chủ yếu ở độ chính xác/độ sâu ngữ
+cảnh, không phải vì đánh đổi tốc độ.
 
 Chọn model bằng cách truyền `"model": "alex-dang-pro"` hoặc `"alex-dang-flash"`
 trong request `/v1/chat/completions` (Pipe ở dưới tự forward đúng giá trị này).

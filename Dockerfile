@@ -28,8 +28,10 @@ RUN poetry config virtualenvs.create false && \
 COPY src/app ./app
 COPY *.json ./
 
-# Copy kết quả static export của Next.js từ Stage 1 thẳng vào /app/app/static
-COPY --from=frontend-builder /frontend/out ./app/static
+# Copy static export của Next.js vào /app/static — PHẢI nằm NGOÀI /app/app vì
+# docker-compose bind-mount ./src/app:/app/app sẽ đè mất mọi thứ bên trong đó
+# (host không có src/app/static/), khiến dashboard 404 dù image đã build đúng.
+COPY --from=frontend-builder /frontend/out ./static
 
 EXPOSE 8000
 

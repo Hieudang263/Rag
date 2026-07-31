@@ -82,7 +82,12 @@ async def websocket_endpoint(websocket: WebSocket):
             pass
 
 
-static_dir = os.path.join(os.path.dirname(__file__), "static")
+# /app/static (thư mục CHA của package app/), KHÔNG phải /app/app/static — vì
+# docker-compose bind-mount ./src/app:/app/app sẽ che mất mọi thứ nằm trong đó.
+# Vẫn bọc os.path.exists() bên dưới nên chạy uvicorn ngoài Docker không lỗi.
+static_dir = os.path.join(
+    os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "static"
+)
 if os.path.exists(static_dir):
     next_static_dir = os.path.join(static_dir, "_next")
     if os.path.exists(next_static_dir):

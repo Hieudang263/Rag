@@ -15,6 +15,16 @@ def get_basic_metrics() -> dict[str, object]:
     except Exception:
         vectors_count = None  # Qdrant không reachable, vẫn trả metrics khác bình thường
 
+    try:
+        # Số TÀI LIỆU VẬT LÝ duy nhất (khác vectors_count = số CHUNK), đếm
+        # theo content_hash — count_unique_documents() (KHÁC get_all_sources(),
+        # vốn đếm cả source_aliases như path riêng) nên 1 tài liệu trùng nội
+        # dung ingest từ nhiều nguồn (vd cùng file qua cả Drive lẫn Telegram)
+        # chỉ tính 1 lần.
+        total_documents = QdrantClient().count_unique_documents()
+    except Exception:
+        total_documents = None
+
     return {
         "uptime": metrics_state.uptime_seconds,
         "total_requests": metrics_state.total_requests,
@@ -22,4 +32,5 @@ def get_basic_metrics() -> dict[str, object]:
         "error_rate": metrics_state.error_rate,
         "last_ingest_job_status": last_job_status,
         "vectors_count": vectors_count,
+        "total_documents": total_documents,
     }

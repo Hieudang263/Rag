@@ -44,6 +44,13 @@ PRO_MODEL_NAME = "Alex Dang Pro"
 FLASH_MODEL_ID = "alex-dang-flash"
 FLASH_MODEL_NAME = "Alex Dang Flash"
 
+# Pro: temperature thấp hơn → bám tài liệu chặt hơn, giảm ảo giác/suy diễn ngoài
+# ngữ cảnh; retrieve nhiều chunk hơn (top_k) → giảm bỏ sót thông tin liên quan.
+# Flash: dùng settings.top_k (mặc định Ollama cho temperature — không truyền).
+PRO_TEMPERATURE = 0.3
+PRO_TOP_K = settings.top_k
+FLASH_TOP_K = min(5, settings.top_k)
+
 # Alias giữ tương thích ngược cho code/caller cũ còn tham chiếu MODEL_ID.
 MODEL_ID = PRO_MODEL_ID
 MODEL_NAME = PRO_MODEL_NAME
@@ -131,14 +138,15 @@ def _split_question_and_history(
     để tránh Open WebUI luôn gửi lại TOÀN BỘ hội thoại nuốt hết ngân sách token
     của ``truncate_context()`` trước khi có chunk RAG nào được thêm.
     """
-    user_indices = [i for i, m in enumerate(messages) if m.role == "user"]
+    convo = [m for m in messages if m.role != "system"]
+    user_indices = [i for i, m in enumerate(convo) if m.role == "user"]
     if not user_indices:
         raise HTTPException(
             status.HTTP_400_BAD_REQUEST,
             "messages phải có ít nhất 1 message với role='user'.",
         )
     last_user_idx = user_indices[-1]
-    question = _content_to_text(messages[last_user_idx].content).strip()
+    question = _content_to_text(convo[last_user_idx].content).strip()
 
     question_tokens = len(question) // _CHARS_PER_TOKEN_ESTIMATE
     if question_tokens > MAX_QUESTION_TOKENS:
@@ -152,7 +160,7 @@ def _split_question_and_history(
         )
         question = question[:max_chars]
 
-    prior = messages[:last_user_idx] + messages[last_user_idx + 1 :]
+    prior = convo[:last_user_idx] + convo[last_user_idx + 1 :]
     max_messages = settings.chat_window_size * 2
     prior = prior[-max_messages:] if max_messages > 0 else []
     history = [
@@ -227,7 +235,7 @@ async def _stream_openai_response(question: str, history: list[dict], model_id: 
     rag = RagService()
     created_ts = int(time.time())
     chunk_id = f"chatcmpl-{int(time.time() * 1000)}"
-    use_multi_query = model_id != FLASH_MODEL_ID
+    is_pro = model_id != FLASH_MODEL_ID
 
     sources_raw: list[dict[str, Any]] = []
     try:
@@ -243,9 +251,10 @@ async def _stream_openai_response(question: str, history: list[dict], model_id: 
         ) = await rag.ask(
             question=question,
             history=history,
-            top_k=settings.top_k,
+            top_k=PRO_TOP_K if is_pro else FLASH_TOP_K,
             include_footer=False,
-            use_multi_query=use_multi_query,
+            use_multi_query=is_pro,
+            temperature=PRO_TEMPERATURE if is_pro else None,
         )
     except Exception as e:
         logger.error(f"Error in OpenAI stream generator: {e}", exc_info=True)
@@ -336,7 +345,7 @@ async def chat_completions(request: ChatCompletionRequest):
 
     # Xử lý Non-streaming
     rag = RagService()
-    use_multi_query = model_id != FLASH_MODEL_ID
+    is_pro = model_id != FLASH_MODEL_ID
     sources_raw: list[dict[str, Any]] = []
     try:
         (
@@ -351,9 +360,10 @@ async def chat_completions(request: ChatCompletionRequest):
         ) = await rag.ask(
             question=question,
             history=history,
-            top_k=settings.top_k,
+            top_k=PRO_TOP_K if is_pro else FLASH_TOP_K,
             include_footer=False,
-            use_multi_query=use_multi_query,
+            use_multi_query=is_pro,
+            temperature=PRO_TEMPERATURE if is_pro else None,
         )
     except Exception as e:
         logger.error(f"Error in OpenAI completions endpoint: {e}", exc_info=True)

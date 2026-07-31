@@ -45,3 +45,23 @@ def test_metrics_basic_endpoint(client):
     data = response.json()
     assert "error_rate" in data
     assert "total_requests" in data
+    assert "total_documents" in data
+
+
+@patch("app.controllers.metrics_controller.QdrantClient")
+def test_metrics_basic_total_documents_counts_unique_files(mock_qdrant_cls, client):
+    """total_documents = số FILE duy nhất (get_all_sources, đã gộp alias) —
+    KHÁC vectors_count (số chunk). Bug đã sửa: dashboard từng đếm nhầm theo số
+    lượt job ingest thay vì số file thật trong Qdrant."""
+    mock_qdrant_cls.return_value.get_all_sources.return_value = {
+        "gdrive/a.pdf",
+        "email/b.pdf",
+        "manual/c.md",
+    }
+    mock_qdrant_cls.return_value.count_points.return_value = 999
+
+    response = client.get("/metrics/basic")
+    assert response.status_code == 200
+    data = response.json()
+    assert data["total_documents"] == 3
+    assert data["vectors_count"] == 999

@@ -529,15 +529,36 @@ class IngestWorker:
                         result.get("chunks_count", 0),
                         msg.offset,
                     )
-                    self._publish_pipeline_update(
-                        file_path=event.source_path,
-                        status="success",
-                        connector=event.connector,
-                        step="indexing",
-                        stage="Indexed",
-                        message=f"Nạp xong {result.get('chunks_count', 0)} chunks vào Qdrant",
-                        chunks_count=int(result.get("chunks_count", 0) or 0),
-                    )
+                    action = result.get("action", "")
+                    if action.startswith("skipped"):
+                        if action == "skipped_duplicate":
+                            skip_message = "File chưa thay đổi, bỏ qua."
+                        elif action == "skipped_duplicate_content":
+                            skip_message = (
+                                "Trùng nội dung với tài liệu đã có, gắn làm alias."
+                            )
+                        else:  # skipped_empty
+                            skip_message = (
+                                "File rỗng hoặc không đọc được nội dung, bỏ qua."
+                            )
+                        self._publish_pipeline_update(
+                            file_path=event.source_path,
+                            status="skipped",
+                            connector=event.connector,
+                            step="completed",
+                            stage="Skipped",
+                            message=skip_message,
+                        )
+                    else:
+                        self._publish_pipeline_update(
+                            file_path=event.source_path,
+                            status="success",
+                            connector=event.connector,
+                            step="indexing",
+                            stage="Indexed",
+                            message=f"Nạp xong {result.get('chunks_count', 0)} chunks vào Qdrant",
+                            chunks_count=int(result.get("chunks_count", 0) or 0),
+                        )
                 except Exception as exc:  # noqa: BLE001 - hết retry hoặc non-retryable
                     logger.error("Đẩy '%s' sang DLQ: %s", event.source_path, exc)
                     await self._send_to_dlq(json.dumps(value), str(exc))

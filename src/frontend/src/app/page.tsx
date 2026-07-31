@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useState, useRef } from 'react';
+import React, { useCallback, useEffect, useState, useRef } from 'react';
 import { motion } from 'framer-motion';
 import { DashboardStats } from '@/components/DashboardStats';
 import { PipelineChart } from '@/components/PipelineChart';
@@ -27,7 +27,57 @@ export interface RagTraceEvent {
   answer: string;
   latency_ms: number;
   confidence: string;
+  // Cấu hình thật của lượt chạy (backend `_publish_rag_trace` gửi kèm) — dùng để
+  // render breadcrumb theo dữ liệu thay vì hardcode. Optional vì trace cũ chưa có.
+  reranker_type?: string;
+  reranker_model?: string;
+  hybrid_enabled?: boolean;
+  multi_query_used?: boolean;
 }
+
+/** Số liệu từ GET /metrics/basic — đổ vào lúc mở trang để dashboard không trống. */
+export interface SystemMetrics {
+  uptime: number;
+  total_requests: number;
+  error_requests: number;
+  error_rate: number;
+  last_ingest_job_status: string | null;
+  vectors_count: number;
+  // Số FILE duy nhất trong Qdrant (get_all_sources, đã gộp alias) — KHÁC
+  // vectors_count (số chunk). Dùng cho thẻ Total, tách hẳn khỏi lịch sử job.
+  total_documents: number | null;
+}
+
+/** 1 job ingest từ GET /jobs (khớp `JobDetailResponse` của routes/jobs.py).
+ *  CỐ TÌNH tách khỏi PipelineEvent: job ≠ file — 1 job xử lý nhiều file, trộn
+ *  chung sẽ làm các ô thống kê total/success/failed đếm sai. */
+export interface JobItem {
+  job_id: string;
+  status: string;
+  created_at: string;
+  duration_seconds: number | null;
+  docs_total: number;
+  docs_processed: number;
+  docs_failed: number;
+  docs_skipped: number;
+}
+
+/** 1 file trong job, từ GET /jobs/{id}/files. Endpoint /jobs (list) trả
+ *  `files: []` nên tên file phải lấy riêng — nạp theo yêu cầu lúc bấm mở rộng
+ *  thay vì fetch sẵn cho mọi job (100 job = 100 request). */
+export interface JobFile {
+  filename: string;
+  status: string;
+}
+
+/** Base URL của API: dev chạy Next riêng cổng 3001 nên phải trỏ tuyệt đối;
+ *  production FastAPI serve static nên cùng origin. Khớp quy ước của WebSocket. */
+const API_BASE = process.env.NODE_ENV === 'development' ? 'http://localhost:8000' : '';
+
+/** Số job hiện mặc định, và trần cứng của endpoint (`Query(20, ge=1, le=100)`)
+ *  — không thể lấy quá 100 dù bấm "Xem tất cả". */
+const JOBS_COLLAPSED = 10;
+const JOBS_MAX = 100;
 
 const SOURCES = [
   { id: 'inbox', name: 'Local Inbox', desc: 'Watch folder (data/inbox)', icon: '📁', color: 'from-blue-500 to-cyan-500' },
@@ -50,20 +100,184 @@ export default function Dashboard() {
   const [activeSource, setActiveSource] = useState<string | null>(null);
   const [ragTraces, setRagTraces] = useState<RagTraceEvent[]>([]);
   const [isConnected, setIsConnected] = useState(false);
+  const [metrics, setMetrics] = useState<SystemMetrics | null>(null);
+  const [recentJobs, setRecentJobs] = useState<JobItem[]>([]);
+  const [jobsTotal, setJobsTotal] = useState(0);
+  const [jobsExpanded, setJobsExpanded] = useState(false);
+  const [openJob, setOpenJob] = useState<string | null>(null);
+  const [jobFiles, setJobFiles] = useState<Record<string, JobFile[]>>({});
   const ws = useRef<WebSocket | null>(null);
+  // Cho phép cleanup chặn vòng reconnect sau khi component unmount.
+  const shouldReconnect = useRef(true);
+  const reconnectTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const retryCount = useRef(0);
+
+  const jobsLimit = jobsExpanded ? JOBS_MAX : JOBS_COLLAPSED;
+
+  // Nạp dữ liệu quá khứ: WebSocket chỉ đẩy sự kiện MỚI nên nếu không fetch thì mở
+  // trang lúc hệ thống rảnh sẽ trống trơn (trông như hỏng). Dùng chung cho: lúc
+  // mount, poll định kỳ, và ngay sau khi reconnect (lấp dữ liệu mất lúc đứt).
+  const hydrate = useCallback(async () => {
+    const [metricsRes, jobsRes] = await Promise.allSettled([
+      fetch(`${API_BASE}/metrics/basic`).then((r) => (r.ok ? r.json() : null)),
+      fetch(`${API_BASE}/jobs?limit=${jobsLimit}`).then((r) => (r.ok ? r.json() : null)),
+    ]);
+    if (metricsRes.status === 'fulfilled' && metricsRes.value) {
+      setMetrics(metricsRes.value as SystemMetrics);
+    }
+    if (jobsRes.status === 'fulfilled' && jobsRes.value) {
+      setRecentJobs(jobsRes.value.items ?? []);
+      setJobsTotal(jobsRes.value.total_count ?? 0);
+    }
+    // API chưa sẵn sàng → im lặng, lần poll sau tự thử lại.
+  }, [jobsLimit]);
+
+  // Backfill lịch sử cấp-FILE — chỉ 1 LẦN lúc mount, KHÔNG lặp mỗi 15s.
+  // Card Total/Processing/Success/Failed (DashboardStats) và PipelineChart/
+  // RealtimeTable/PipelineFlow đều đọc từ `documents`, mà state đó CHỈ được
+  // WebSocket đổ vào — mở trang lúc không có ingest nào đang chạy thì mọi thứ
+  // = 0 dù kho tri thức đã có hàng nghìn chunk từ trước. Không có endpoint
+  // liệt kê file cross-job nên phải ghép `/jobs` + `/jobs/{id}/files` (N+1,
+  // chấp nhận được vì chỉ chạy 1 lần, không phải polling).
+  useEffect(() => {
+    let alive = true;
+    const backfillDocuments = async () => {
+      try {
+        const jobsRes = await fetch(`${API_BASE}/jobs?limit=${JOBS_COLLAPSED}`);
+        if (!jobsRes.ok) return;
+        const jobsData = await jobsRes.json();
+        const jobs: JobItem[] = jobsData.items ?? [];
+
+        const perJobFiles = await Promise.all(
+          jobs.map((j) =>
+            fetch(`${API_BASE}/jobs/${j.job_id}/files`)
+              .then((r) => (r.ok ? r.json() : null))
+              .catch(() => null)
+          )
+        );
+        if (!alive) return;
+
+        // Nhãn status của job_store (processing/failed/processed/updated/skipped)
+        // không trùng union PipelineStatus của RealtimeTable — quy đổi tương ứng.
+        const mapStatus = (raw: string): PipelineEvent['status'] => {
+          if (raw === 'processing') return 'processing';
+          if (raw === 'failed') return 'failed';
+          if (raw === 'skipped') return 'skipped';
+          if (raw === 'processed' || raw === 'updated') return 'success';
+          return 'ok';
+        };
+
+        // Khoá theo TÊN FILE (không phải job_id:filename) — 1 file bị quét lại
+        // ở nhiều job (vd re-scan folder không đổi nội dung) chỉ nên tính 1 lần,
+        // không lặp lại thành nhiều dòng trong bảng Live Pipeline Stream. `jobs`
+        // đã được backend sort mới nhất → cũ nhất (job_store.list_jobs():
+        // `sort(reverse=True)` theo created_at), nên chỉ ghi khi CHƯA có —
+        // occurrence đầu tiên gặp phải luôn là bản mới nhất.
+        const backfilled: Record<string, PipelineEvent> = {};
+        jobs.forEach((job, idx) => {
+          const files: JobFile[] = perJobFiles[idx]?.files ?? [];
+          const ts = new Date(job.created_at).getTime() / 1000;
+          files.forEach((f) => {
+            if (backfilled[f.filename]) return; // đã có bản mới hơn từ job trước đó
+            backfilled[f.filename] = {
+              file_path: f.filename,
+              filename: f.filename.split('/').pop() || f.filename,
+              status: mapStatus(f.status),
+              step: 'completed',
+              timestamp: ts,
+            };
+          });
+        });
+
+        // Chỉ điền vào chỗ TRỐNG — sự kiện WebSocket sống (mới hơn) luôn thắng,
+        // tránh backfill đè lên trạng thái real-time đang cập nhật.
+        setDocuments((prev) => ({ ...backfilled, ...prev }));
+      } catch {
+        /* best-effort — không có lịch sử thì card vẫn hiện 0, không chặn UI */
+      }
+    };
+    backfillDocuments();
+    return () => {
+      alive = false;
+    };
+  }, []);
+
+  // Mở/đóng 1 job để xem tên file bên trong. Chỉ fetch lần đầu rồi cache lại.
+  const toggleJob = useCallback(
+    async (jobId: string) => {
+      if (openJob === jobId) {
+        setOpenJob(null);
+        return;
+      }
+      setOpenJob(jobId);
+      if (jobFiles[jobId]) return; // đã có trong cache
+      try {
+        const res = await fetch(`${API_BASE}/jobs/${jobId}/files`);
+        if (!res.ok) return;
+        const data = await res.json();
+        setJobFiles((prev) => ({ ...prev, [jobId]: data.files ?? [] }));
+      } catch {
+        /* im lặng — bấm lại sẽ thử lại */
+      }
+    },
+    [openJob, jobFiles]
+  );
+
+  // Giữ hydrate trong ref để WebSocket effect gọi được mà KHÔNG cần đưa vào deps —
+  // nếu đưa vào deps thì mỗi lần bấm "Xem tất cả" sẽ huỷ & tạo lại socket.
+  const hydrateRef = useRef(hydrate);
+  useEffect(() => {
+    hydrateRef.current = hydrate;
+  }, [hydrate]);
 
   useEffect(() => {
-    const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-    const wsUrl = process.env.NODE_ENV === 'development'
-      ? `ws://localhost:8000/ws/pipeline-status`
-      : `${protocol}//${window.location.host}/ws/pipeline-status`;
+    let alive = true;
+    const run = () => {
+      if (alive) hydrate();
+    };
+    run();
+    const id = setInterval(run, 15000);
+    return () => {
+      alive = false;
+      clearInterval(id);
+    };
+  }, [hydrate]);
 
-    ws.current = new WebSocket(wsUrl);
+  useEffect(() => {
+    shouldReconnect.current = true;
 
-    ws.current.onopen = () => setIsConnected(true);
-    ws.current.onclose = () => setIsConnected(false);
+    const connect = () => {
+      const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+      const wsUrl = process.env.NODE_ENV === 'development'
+        ? `ws://localhost:8000/ws/pipeline-status`
+        : `${protocol}//${window.location.host}/ws/pipeline-status`;
 
-    ws.current.onmessage = (event) => {
+      const socket = new WebSocket(wsUrl);
+      ws.current = socket;
+
+      socket.onopen = () => {
+        setIsConnected(true);
+        retryCount.current = 0;
+        // Nạp lại ngay sau khi nối lại: mọi sự kiện phát ra trong lúc đứt kết nối
+        // đã mất vĩnh viễn, không hydrate thì UI sẽ có "lỗ" dữ liệu âm thầm.
+        hydrateRef.current();
+      };
+
+      // Tự kết nối lại với backoff luỹ thừa (1s → 2s → … trần 30s). Không có
+      // đoạn này thì mỗi lần `docker compose restart api` là dashboard đứng
+      // vĩnh viễn cho tới khi F5 tay.
+      socket.onclose = () => {
+        setIsConnected(false);
+        if (!shouldReconnect.current) return;
+        const delay = Math.min(1000 * 2 ** retryCount.current, 30000);
+        retryCount.current += 1;
+        reconnectTimer.current = setTimeout(connect, delay);
+      };
+
+      // onerror sẽ kéo theo onclose → để onclose lo việc hẹn kết nối lại.
+      socket.onerror = () => socket.close();
+
+      socket.onmessage = (event) => {
       try {
         const data = JSON.parse(event.data);
 
@@ -114,9 +328,16 @@ export default function Dashboard() {
       } catch (err) {
         console.error("Failed to parse WS message", err);
       }
+      };
     };
 
+    connect();
+
     return () => {
+      // Chặn reconnect TRƯỚC khi close, nếu không onclose sẽ hẹn lại timer sau
+      // khi component đã unmount (rò rỉ + cảnh báo setState trên node đã gỡ).
+      shouldReconnect.current = false;
+      if (reconnectTimer.current) clearTimeout(reconnectTimer.current);
       ws.current?.close();
     };
   }, []);
@@ -124,9 +345,16 @@ export default function Dashboard() {
   const docList = Object.values(documents).sort((a, b) => b.timestamp - a.timestamp);
 
   const stats = {
-    total: docList.length,
+    // Số file THẬT trong Qdrant (từ /metrics/basic), KHÔNG phải docList.length —
+    // trước đây đếm từ lịch sử job nên bị lặp mỗi lần 1 file bị quét lại
+    // (10 job re-scan cùng 8 file → hiện "80").
+    total: metrics?.total_documents ?? 0,
     processing: docList.filter(d => d.status === 'processing' || d.status === 'queued').length,
     success: docList.filter(d => d.status === 'success' || d.status === 'ok').length,
+    // Real-time từ docList (WebSocket + backfill job gần nhất) — tăng ngay khi
+    // 1 file bị phát hiện trùng, KHÔNG làm total tăng theo (skip không tạo
+    // point mới trong Qdrant).
+    skipped: docList.filter(d => d.status === 'skipped').length,
     failed: docList.filter(d => d.status === 'failed').length,
   };
 
@@ -174,6 +402,33 @@ export default function Dashboard() {
             </a>
           </div>
         </motion.header>
+
+        {/* Số liệu hệ thống từ GET /metrics/basic — luôn có dữ liệu ngay khi mở
+            trang, kể cả lúc không có sự kiện WebSocket nào. */}
+        {metrics && (
+          <div className="flex flex-wrap items-center gap-x-6 gap-y-2 px-4 py-2.5 rounded-xl bg-white/80 border border-slate-200 shadow-sm backdrop-blur text-xs">
+            <span className="font-bold text-slate-600 uppercase tracking-wider">System</span>
+            <span className="text-slate-500">
+              vectors <strong className="font-mono text-indigo-600">{metrics.vectors_count.toLocaleString()}</strong>
+            </span>
+            <span className="text-slate-500">
+              uptime <strong className="font-mono text-slate-700">{Math.floor(metrics.uptime / 60)}m</strong>
+            </span>
+            <span className="text-slate-500">
+              requests <strong className="font-mono text-slate-700">{metrics.total_requests}</strong>
+            </span>
+            <span className="text-slate-500">
+              error rate{' '}
+              <strong className={`font-mono ${metrics.error_rate > 0.05 ? 'text-red-600' : 'text-emerald-600'}`}>
+                {(metrics.error_rate * 100).toFixed(2)}%
+              </strong>
+            </span>
+            <span className="text-slate-500">
+              last ingest{' '}
+              <strong className="font-mono text-slate-700">{metrics.last_ingest_job_status ?? 'n/a'}</strong>
+            </span>
+          </div>
+        )}
 
         {/* Tab Navigation */}
         <div className="flex gap-3 border-b border-slate-200 pb-2">
@@ -241,6 +496,155 @@ export default function Dashboard() {
                 <RealtimeTable documents={docList} />
               </div>
             </div>
+
+            {/* Job ingest gần đây — lấy qua REST (GET /jobs), KHÔNG trộn vào
+                `documents` của WebSocket vì 1 job xử lý nhiều file. Nhờ panel này
+                mà mở trang lúc hệ thống rảnh vẫn thấy lịch sử, không trống trơn. */}
+            <div className="bg-white/80 rounded-2xl border border-slate-200 shadow-sm p-5">
+              <div className="flex flex-wrap items-center justify-between gap-3 mb-3">
+                <h2 className="text-base font-bold text-slate-800">
+                  🗂️ Job Ingest Gần Đây
+                  <span className="ml-2 text-[11px] font-normal text-slate-400">
+                    nguồn: REST /jobs (lịch sử) — khác luồng WebSocket (real-time)
+                  </span>
+                </h2>
+
+                {jobsTotal > JOBS_COLLAPSED && (
+                  <button
+                    onClick={() => setJobsExpanded((v) => !v)}
+                    className="px-3 py-1.5 text-xs font-bold rounded-lg border border-slate-200 bg-white text-slate-700 hover:bg-slate-50 transition"
+                  >
+                    {jobsExpanded ? '▲ Thu gọn' : `▼ Xem tất cả (${jobsTotal})`}
+                  </button>
+                )}
+              </div>
+
+              {recentJobs.length === 0 ? (
+                <p className="text-xs text-slate-400 italic py-3">
+                  Chưa có job ingest nào.
+                </p>
+              ) : (
+                <>
+                  <div className="overflow-x-auto max-h-[420px] overflow-y-auto">
+                    <table className="w-full text-xs">
+                      <thead className="text-slate-500 border-b border-slate-200 sticky top-0 bg-white">
+                        <tr>
+                          <th className="text-left py-2 pr-3 font-semibold">Tài liệu</th>
+                          <th className="text-left py-2 pr-3 font-semibold">Job</th>
+                          <th className="text-left py-2 pr-3 font-semibold">Trạng thái</th>
+                          <th className="text-left py-2 pr-3 font-semibold">Thời điểm</th>
+                          <th className="text-right py-2 pr-3 font-semibold">Tổng</th>
+                          <th className="text-right py-2 pr-3 font-semibold">Nạp</th>
+                          <th className="text-right py-2 pr-3 font-semibold">Bỏ qua</th>
+                          <th className="text-right py-2 pr-3 font-semibold">Lỗi</th>
+                          <th className="text-right py-2 font-semibold">Thời gian</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {recentJobs.map((job) => {
+                          const files = jobFiles[job.job_id];
+                          const isOpen = openJob === job.job_id;
+                          return (
+                          <React.Fragment key={job.job_id}>
+                          <tr
+                            onClick={() => toggleJob(job.job_id)}
+                            className="border-b border-slate-100 last:border-0 cursor-pointer hover:bg-slate-50"
+                          >
+                            {/* Tên tài liệu — thứ người dùng thực sự nhận ra, đặt
+                                trước job_id. Danh sách file lấy khi bấm mở rộng. */}
+                            <td className="py-2 pr-3 text-slate-700">
+                              <span className="text-slate-400 mr-1">{isOpen ? '▾' : '▸'}</span>
+                              {files && files.length > 0 ? (
+                                <span title={files.map((f) => f.filename).join('\n')}>
+                                  <strong>{files[0].filename.split('/').pop()}</strong>
+                                  {files.length > 1 && (
+                                    <span className="text-slate-400"> +{files.length - 1} file khác</span>
+                                  )}
+                                </span>
+                              ) : (
+                                <span className="text-slate-400">
+                                  {job.docs_total} tài liệu — bấm để xem tên
+                                </span>
+                              )}
+                            </td>
+                            <td className="py-2 pr-3 font-mono text-slate-400">
+                              {job.job_id.slice(0, 8)}
+                            </td>
+                            <td className="py-2 pr-3">
+                              <span className={`px-2 py-0.5 rounded-full text-[10px] font-bold ${
+                                job.status === 'succeeded'
+                                  ? 'bg-emerald-100 text-emerald-700'
+                                  : job.status === 'failed'
+                                    ? 'bg-red-100 text-red-700'
+                                    : 'bg-amber-100 text-amber-700'
+                              }`}>
+                                {job.status}
+                              </span>
+                            </td>
+                            <td className="py-2 pr-3 text-slate-500 font-mono">
+                              {new Date(job.created_at).toLocaleString()}
+                            </td>
+                            <td className="py-2 pr-3 text-right font-mono text-slate-700">{job.docs_total}</td>
+                            <td className="py-2 pr-3 text-right font-mono text-emerald-600">{job.docs_processed}</td>
+                            <td className="py-2 pr-3 text-right font-mono text-slate-400">{job.docs_skipped}</td>
+                            <td className="py-2 pr-3 text-right font-mono text-red-600">{job.docs_failed}</td>
+                            <td className="py-2 text-right font-mono text-slate-500">
+                              {job.duration_seconds != null ? `${job.duration_seconds}s` : '—'}
+                            </td>
+                          </tr>
+
+                          {/* Hàng mở rộng: liệt kê ĐẦY ĐỦ tên file của job này */}
+                          {isOpen && (
+                            <tr className="bg-slate-50/70 border-b border-slate-100">
+                              <td colSpan={9} className="py-2 px-6">
+                                {!files ? (
+                                  <span className="text-slate-400 italic">Đang tải danh sách file…</span>
+                                ) : files.length === 0 ? (
+                                  <span className="text-slate-400 italic">Job này không có file nào.</span>
+                                ) : (
+                                  <ul className="space-y-1">
+                                    {files.map((f) => (
+                                      <li key={f.filename} className="flex items-center gap-2">
+                                        <span className={`px-1.5 py-0.5 rounded text-[10px] font-bold shrink-0 ${
+                                          f.status === 'failed'
+                                            ? 'bg-red-100 text-red-700'
+                                            : f.status === 'skipped'
+                                              ? 'bg-slate-200 text-slate-600'
+                                              : 'bg-emerald-100 text-emerald-700'
+                                        }`}>
+                                          {f.status}
+                                        </span>
+                                        {/* Tên ngắn dễ đọc, hover xem đường dẫn đầy đủ */}
+                                        <span className="text-slate-700" title={f.filename}>
+                                          {f.filename.split('/').pop()}
+                                        </span>
+                                        <span className="text-slate-400 text-[10px] truncate">
+                                          {f.filename.includes('/') && f.filename.split('/').slice(0, -1).join('/')}
+                                        </span>
+                                      </li>
+                                    ))}
+                                  </ul>
+                                )}
+                              </td>
+                            </tr>
+                          )}
+                          </React.Fragment>
+                          );
+                        })}
+                      </tbody>
+                    </table>
+                  </div>
+
+                  {/* Nói thật khi bị trần API chặn: endpoint /jobs chỉ cho tối đa
+                      100 bản ghi nên "Xem tất cả" KHÔNG thể hiện hết nếu vượt mốc. */}
+                  <p className="mt-2 text-[11px] text-slate-400">
+                    {jobsExpanded && jobsTotal > JOBS_MAX
+                      ? `Hiển thị ${recentJobs.length}/${jobsTotal} job mới nhất (API giới hạn ${JOBS_MAX}).`
+                      : `Hiển thị ${recentJobs.length}/${jobsTotal} job.`}
+                  </p>
+                </>
+              )}
+            </div>
           </motion.div>
         )}
 
@@ -296,9 +700,24 @@ export default function Dashboard() {
                     const subQueries = trace.sub_queries || [];
                     const uniqueDocs = new Set(sources.map((s) => s.source_file)).size;
 
+                    // Hiển thị đúng cấu hình THẬT của lượt chạy. Fallback về nhãn
+                    // chung chung cho trace cũ (chưa có các field này) — tuyệt đối
+                    // không hardcode tên model, tránh ghi "BGE" khi đang chạy Cohere.
+                    const multiQueryUsed = trace.multi_query_used ?? true;
+                    const hybridEnabled = trace.hybrid_enabled ?? true;
+                    const rerankLabel =
+                      trace.reranker_type === 'none'
+                        ? 'No rerank'
+                        : trace.reranker_model
+                          ? `${trace.reranker_type} ${trace.reranker_model}`
+                          : 'Rerank';
+
                     return (
                       <motion.div
-                        key={idx}
+                        // key ổn định: trace được CHÈN ĐẦU danh sách nên dùng idx
+                        // sẽ khiến React map sai node và framer-motion chạy lại
+                        // animation cho toàn bộ card mỗi lần có trace mới.
+                        key={`${trace.timestamp}-${trace.user_prompt.slice(0, 24)}`}
                         initial={{ opacity: 0, y: 10 }}
                         animate={{ opacity: 1, y: 0 }}
                         className="bg-white rounded-2xl border border-slate-200 shadow-md overflow-hidden"
@@ -342,12 +761,16 @@ export default function Dashboard() {
                           <span className="px-2 py-0.5 rounded bg-cyan-50 text-cyan-700 border border-cyan-100">1 Input</span>
                           <span className="text-slate-300">›</span>
                           <span className="px-2 py-0.5 rounded bg-blue-50 text-blue-700 border border-blue-100">
-                            2 Multi-Query ({subQueries.length || 1})
+                            2 {multiQueryUsed ? `Multi-Query (${subQueries.length || 1})` : 'Single Query'}
                           </span>
                           <span className="text-slate-300">›</span>
-                          <span className="px-2 py-0.5 rounded bg-purple-50 text-purple-700 border border-purple-100">3 Dense+BM25 RRF</span>
+                          <span className="px-2 py-0.5 rounded bg-purple-50 text-purple-700 border border-purple-100">
+                            3 {hybridEnabled ? 'Dense+BM25 RRF' : 'Dense only'}
+                          </span>
                           <span className="text-slate-300">›</span>
-                          <span className="px-2 py-0.5 rounded bg-indigo-50 text-indigo-700 border border-indigo-100">4 BGE Rerank</span>
+                          <span className="px-2 py-0.5 rounded bg-indigo-50 text-indigo-700 border border-indigo-100">
+                            4 {rerankLabel}
+                          </span>
                           <span className="text-slate-300">›</span>
                           <span className={`px-2 py-0.5 rounded border ${
                             isBlocked
@@ -469,5 +892,3 @@ export default function Dashboard() {
     </>
   );
 }
-
-

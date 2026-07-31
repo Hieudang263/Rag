@@ -409,6 +409,40 @@ class QdrantClient:
                 break
         return sources
 
+    def count_unique_documents(self) -> int:
+        """Đếm số TÀI LIỆU VẬT LÝ duy nhất đang có trong Qdrant, theo
+        ``content_hash`` — KHÁC ``get_all_sources()`` (đếm cả ``source_file``
+        lẫn từng ``source_aliases`` như các path riêng biệt, nên 1 tài liệu
+        trùng nội dung ingest từ 3 nguồn sẽ bị đếm thành 3). Dùng cho card
+        Total Documents trên dashboard, nơi cần con số phản ánh đúng số file
+        gốc không trùng nội dung."""
+        hashes = set()
+        next_offset = None
+        while True:
+            body: dict[str, Any] = {
+                "limit": 100,
+                "with_payload": ["content_hash"],
+                "with_vector": False,
+            }
+            if next_offset:
+                body["offset"] = next_offset
+            try:
+                resp = self._request(
+                    "POST", f"/collections/{self.collection}/points/scroll", body
+                )
+            except Exception:
+                break
+            result = resp.get("result", {})
+            points = result.get("points", [])
+            for p in points:
+                content_hash = p.get("payload", {}).get("content_hash")
+                if content_hash:
+                    hashes.add(content_hash)
+            next_offset = result.get("next_page_offset")
+            if not next_offset or not points:
+                break
+        return len(hashes)
+
     def _query(self, body: dict) -> list[dict]:
         """Gọi Query API (/points/query) và chuẩn hoá về list điểm.
         Trả về ``[]`` nếu collection chưa tồn tại."""

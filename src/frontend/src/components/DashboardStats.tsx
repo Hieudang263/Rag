@@ -2,7 +2,7 @@
 
 import { motion, Variants } from "framer-motion";
 import { GlassCard } from "./ui/GlassCard";
-import { FileText, RefreshCw, CheckCircle, AlertTriangle } from "lucide-react";
+import { FileText, RefreshCw, CheckCircle, AlertTriangle, CopyX } from "lucide-react";
 
 interface StatsProps {
   stats: {
@@ -10,6 +10,7 @@ interface StatsProps {
     processing: number;
     success: number;
     failed: number;
+    skipped: number;
   };
 }
 
@@ -33,6 +34,7 @@ export function DashboardStats({ stats }: StatsProps) {
     { label: "Total Documents", value: stats.total, color: "text-slate-900", icon: <FileText className="w-5 h-5 text-slate-500" /> },
     { label: "Processing", value: stats.processing, color: "text-[#0891b2]", icon: <RefreshCw className="w-5 h-5 text-[#0891b2]" /> },
     { label: "Indexed Successfully", value: stats.success, color: "text-[#10b981]", icon: <CheckCircle className="w-5 h-5 text-[#10b981]" /> },
+    { label: "Skipped (Duplicate)", value: stats.skipped, color: "text-amber-500", icon: <CopyX className="w-5 h-5 text-amber-500" /> },
     { label: "Failed", value: stats.failed, color: "text-[#ef4444]", icon: <AlertTriangle className="w-5 h-5 text-[#ef4444]" /> },
   ];
 
@@ -41,7 +43,7 @@ export function DashboardStats({ stats }: StatsProps) {
       variants={containerVariants}
       initial="hidden"
       animate="show"
-      className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-6"
+      className="grid grid-cols-1 md:grid-cols-3 lg:grid-cols-5 gap-6"
     >
       {statItems.map((item, index) => (
         <motion.div key={index} variants={itemVariants}>

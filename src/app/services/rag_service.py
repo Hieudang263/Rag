@@ -15,7 +15,8 @@ from app.services.reranker import apply_rerank
 
 logger = logging.getLogger(__name__)
 
-MAX_CONTEXT_CHARS = 3000
+MAX_CONTEXT_TOKENS = 3000
+MIN_RESCUE_TOKENS = 200
 EMPTY_INDEX_MESSAGE = "Chưa có tài liệu, vui lòng POST /ingest/run trước"
 
 # OpenWebUI đặt tên file upload là "<uuid>_<tên gốc>.pdf". Cắt tiền tố đó đi khi
@@ -48,9 +49,8 @@ class RagService:
             "Bạn là một trợ lý ảo chuyên gia RAG. Hãy trả lời câu hỏi của người dùng "
             "CHỈ DỰA VÀO các ngữ cảnh (context) được cung cấp bên dưới.\n"
             "QUY TẮC BẮT BUỘC:\n"
-            "1. Trong từng ý trả lời, hãy trích dẫn tên tài liệu chứa thông tin đó (ví dụ: [Nguồn: filename.md]).\n"
-            "2. Tuyệt đối KHÔNG ĐƯỢC tự bịa đặt thông tin nằm ngoài ngữ cảnh (no hallucination).\n"
-            "3. Nếu ngữ cảnh không chứa thông tin để trả lời, hãy nói rõ là bạn không tìm thấy trong tài liệu."
+            "1. Tuyệt đối KHÔNG ĐƯỢC tự bịa đặt thông tin nằm ngoài ngữ cảnh (no hallucination).\n"
+            "2. Nếu ngữ cảnh không chứa thông tin để trả lời, hãy nói rõ là bạn không tìm thấy trong tài liệu."
         )
 
     def _results_to_chunks(self, results: list) -> list[dict[str, Any]]:
@@ -87,12 +87,38 @@ class RagService:
             return 0
         return len(text) // 4
 
+    def _trim_history(
+        self,
+        history: list[dict] | None,
+        max_tokens: int = MAX_CONTEXT_TOKENS,
+        reserve_ratio: float = 0.6,
+    ) -> list[dict] | None:
+        """Cắt history theo TOKEN (giữ lượt mới nhất), chừa >=60% budget cho chunk RAG.
+        Cap theo SỐ MESSAGE (chat_window_size) là không đủ — 1 message đơn lẻ có thể
+        dài hàng chục nghìn token."""
+        if not history:
+            return history
+        budget = int(max_tokens * (1 - reserve_ratio))
+        kept, used = [], 0
+        for msg in reversed(history):
+            t = self._estimate_token_count(msg.get("content", "")) + 5
+            if used + t > budget:
+                break
+            kept.insert(0, msg)
+            used += t
+        if len(kept) < len(history):
+            logger.warning(
+                "Đã cắt %d message history vượt hạn mức token.",
+                len(history) - len(kept),
+            )
+        return kept
+
     def truncate_context(
         self,
         chunks: list[dict[str, Any]],
         question: str,
         history: list[dict] | None = None,
-        max_tokens: int = 3000,
+        max_tokens: int = MAX_CONTEXT_TOKENS,
     ) -> tuple[list[dict[str, Any]], int]:
 
         base_prompt = (
@@ -116,7 +142,11 @@ class RagService:
             chunk_tokens = self._estimate_token_count(chunk_text) + delimiter_tokens
 
             if current_tokens + chunk_tokens > max_tokens:
-                logger.info(
+                if not truncated_chunks:
+                    room = max(max_tokens - current_tokens, MIN_RESCUE_TOKENS)
+                    chunk = {**chunk, "text": chunk["text"][: room * 4]}
+                    truncated_chunks.append(chunk)
+                logger.warning(
                     "Context window limit reached. "
                     f"Truncating {len(chunks) - len(truncated_chunks)} chunks."
                 )
@@ -145,7 +175,9 @@ class RagService:
         if history:
             h_lines = []
             for msg in history:
-                role = "User" if msg.get("role") == "user" else "AI"
+                role = {"user": "User", "assistant": "AI"}.get(
+                    msg.get("role"), "System"
+                )
                 h_lines.append(f"{role}: {msg.get('content', '')}")
             history_str = "[History]\n" + "\n".join(h_lines) + "\n\n"
 
@@ -235,6 +267,7 @@ class RagService:
         latency_ms: float,
         confidence: str,
         guardrail_blocked: bool = False,
+        multi_query_used: bool = True,
     ) -> None:
         try:
             import json
@@ -252,6 +285,17 @@ class RagService:
                 "answer": answer,
                 "latency_ms": round(latency_ms, 2),
                 "confidence": confidence,
+                # Cấu hình THẬT của lượt chạy này — dashboard render breadcrumb theo
+                # các field này thay vì hardcode, tránh hiển thị sai tên thành phần
+                # (vd vẫn ghi "BGE Rerank" trong khi đang chạy Cohere).
+                "reranker_type": settings.reranker_type,
+                "reranker_model": (
+                    settings.cohere_reranker_model
+                    if settings.reranker_type == "cohere"
+                    else settings.onnx_reranker_model
+                ),
+                "hybrid_enabled": settings.hybrid_enabled,
+                "multi_query_used": multi_query_used,
             }
             job_store.redis.publish(
                 "pipeline_updates", json.dumps(trace_data, ensure_ascii=False)
@@ -266,6 +310,8 @@ class RagService:
         top_k: int = 5,
         include_footer: bool = True,
         use_multi_query: bool = True,
+        temperature: float | None = None,
+        top_p: float | None = None,
     ) -> tuple[
         str, list[dict[str, Any]], float, str, dict[str, int], str, float, list[str]
     ]:
@@ -276,6 +322,9 @@ class RagService:
         OpenWebUI hiển thị badge nguồn native) để tránh hiện trích dẫn hai lần.
         ``use_multi_query``: bật RAG Fusion (multi-query expansion). Đặt ``False``
         cho model "Flash" — bỏ qua lượt gọi Ollama sinh sub-query, giảm độ trễ.
+        ``temperature``/``top_p``: ``None`` = dùng mặc định Ollama (hành vi cũ,
+        không đổi). Model "Pro" dùng temperature thấp hơn để bám tài liệu chặt
+        hơn, giảm ảo giác/suy diễn ngoài ngữ cảnh.
         """
         guardrail_start_time = time.perf_counter()
 
@@ -291,6 +340,7 @@ class RagService:
                 latency_ms=latency_ms,
                 confidence="no_data",
                 guardrail_blocked=True,
+                multi_query_used=use_multi_query,
             )
             return (
                 answer,
@@ -330,6 +380,7 @@ class RagService:
                 latency_ms=latency_ms,
                 confidence="low",
                 guardrail_blocked=True,
+                multi_query_used=use_multi_query,
             )
             return (
                 answer,
@@ -342,8 +393,9 @@ class RagService:
                 sub_queries,
             )
 
-        truncated_chunks, estimated_tokens = self.truncate_context(
-            chunks, question, history, max_tokens=3000
+        history = self._trim_history(history, max_tokens=MAX_CONTEXT_TOKENS)
+        truncated_chunks, _ = self.truncate_context(
+            chunks, question, history, max_tokens=MAX_CONTEXT_TOKENS
         )
 
         sources = self._build_sources(truncated_chunks)
@@ -352,6 +404,13 @@ class RagService:
         answer = ""
         token_usage = mq_token_usage.copy()
         payload = {"model": self.model_name, "prompt": prompt, "stream": False}
+        options = {
+            k: v
+            for k, v in {"temperature": temperature, "top_p": top_p}.items()
+            if v is not None
+        }
+        if options:
+            payload["options"] = options
 
         try:
             client = HttpClientManager.get_client()
@@ -405,6 +464,7 @@ class RagService:
             latency_ms=latency_ms,
             confidence=confidence,
             guardrail_blocked=False,
+            multi_query_used=use_multi_query,
         )
 
         return (
@@ -470,8 +530,9 @@ class RagService:
                 MemoryService().add_turn(session_id, question, answer)
             return
 
+        history = self._trim_history(history, max_tokens=MAX_CONTEXT_TOKENS)
         truncated_chunks, _ = self.truncate_context(
-            chunks, question, history, max_tokens=3000
+            chunks, question, history, max_tokens=MAX_CONTEXT_TOKENS
         )
         sources = self._build_sources(truncated_chunks)
         prompt = self.build_prompt(truncated_chunks, question, history)

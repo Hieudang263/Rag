@@ -33,7 +33,7 @@ NC    := \033[0m
 .PHONY: help up down stop restart rebuild ps logs logs-api logs-ingest-worker \
         logs-watcher logs-scheduler logs-kafka \
         check models ensure-collection ingest reindex wait-health \
-        ui-up ui-down logs-ui \
+        ui-up ui-down logs-ui dash-dev dash-build \
         test lint fmt shell-api clean
 
 ## help: Hiển thị danh sách lệnh
@@ -230,6 +230,23 @@ ui-down:
 ## logs-ui: Xem log Open WebUI
 logs-ui:
 	@docker compose -f docker-compose.ui.yml logs -f --tail=100
+
+## dash-dev: Chạy dashboard Next.js chế độ dev (hot-reload) qua Docker — WSL không
+## có Node nên KHÔNG chạy `npm` trực tiếp được. Cổng 3001 vì 3000 đã bị Open WebUI
+## chiếm. Cần `make up` trước để API 8000 có sẵn cho WebSocket/fetch.
+dash-dev:
+	@printf "$(CYAN)Dashboard dev → http://localhost:3001 (Ctrl-C để dừng)$(NC)\n"
+	@docker run --rm -it -v "$(PWD)/src/frontend":/frontend -w /frontend \
+		-u "$$(id -u):$$(id -g)" -e npm_config_cache=/tmp/.npm -p 3001:3000 \
+		node:20-alpine sh -c "npm install && npm run dev -- -H 0.0.0.0"
+
+## dash-build: Build static export dashboard (ra src/frontend/out) để kiểm tra
+## trước khi `docker compose build api` nhúng vào image.
+dash-build:
+	@docker run --rm -v "$(PWD)/src/frontend":/frontend -w /frontend \
+		-u "$$(id -u):$$(id -g)" -e npm_config_cache=/tmp/.npm \
+		node:20-alpine sh -c "npm install && npm run build"
+	@printf "$(GREEN)✔ Build xong: src/frontend/out$(NC)\n"
 
 ## shell-api: Mở shell trong container API
 shell-api:
