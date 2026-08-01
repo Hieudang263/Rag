@@ -56,52 +56,56 @@ export function PipelineChart({ events }: PipelineChartProps) {
       transition={{ type: "spring", stiffness: 300, damping: 30, delay: 0.2 }}
     >
       <GlassCard className="h-[400px] flex flex-col">
-        <h3 className="text-lg font-semibold text-slate-900 mb-4">Pipeline Activity (Files per Minute)</h3>
+        <h3 className="text-sm font-mono font-semibold uppercase tracking-wider text-ink mb-4">
+          Pipeline Activity — Files/Min
+        </h3>
         <div className="flex-1 w-full h-full min-h-0">
           <ResponsiveContainer width="100%" height="100%">
             <AreaChart
               data={data}
-              margin={{ top: 10, right: 30, left: 0, bottom: 0 }}
+              margin={{ top: 10, right: 20, left: 0, bottom: 0 }}
             >
               <defs>
                 <linearGradient id="colorCount" x1="0" y1="0" x2="0" y2="1">
-                  <stop offset="5%" stopColor="#0891b2" stopOpacity={0.5} />
-                  <stop offset="95%" stopColor="#9333ea" stopOpacity={0} />
+                  <stop offset="5%" stopColor="#e2932e" stopOpacity={0.35} />
+                  <stop offset="95%" stopColor="#e2932e" stopOpacity={0} />
                 </linearGradient>
               </defs>
-              <CartesianGrid strokeDasharray="3 3" stroke="rgba(0,0,0,0.05)" vertical={false} />
+              <CartesianGrid strokeDasharray="3 3" stroke="rgba(28,36,48,0.08)" vertical={false} />
               <XAxis
                 dataKey="time"
-                stroke="#64748b"
-                tick={{ fill: '#64748b', fontSize: 12 }}
+                stroke="#5b6472"
+                tick={{ fill: '#5b6472', fontSize: 11, fontFamily: 'IBM Plex Mono, monospace' }}
                 tickLine={false}
                 axisLine={false}
               />
               <YAxis
-                stroke="#64748b"
-                tick={{ fill: '#64748b', fontSize: 12 }}
+                stroke="#5b6472"
+                tick={{ fill: '#5b6472', fontSize: 11, fontFamily: 'IBM Plex Mono, monospace' }}
                 tickLine={false}
                 axisLine={false}
                 allowDecimals={false}
               />
               <Tooltip
                 contentStyle={{
-                  backgroundColor: 'rgba(255, 255, 255, 0.9)',
-                  borderColor: 'rgba(0, 0, 0, 0.1)',
-                  borderRadius: '8px',
-                  color: '#0f172a',
-                  boxShadow: '0 4px 20px rgba(0,0,0,0.1)',
+                  backgroundColor: '#ffffff',
+                  borderColor: '#d7dde6',
+                  borderRadius: '6px',
+                  color: '#1c2430',
+                  fontFamily: 'IBM Plex Mono, monospace',
+                  fontSize: '12px',
+                  boxShadow: '0 4px 16px rgba(28,36,48,0.1)',
                 }}
-                itemStyle={{ color: '#0891b2' }}
+                itemStyle={{ color: '#e2932e' }}
               />
               <Area
                 type="monotone"
                 dataKey="count"
-                stroke="#0891b2"
-                strokeWidth={3}
+                stroke="#e2932e"
+                strokeWidth={2}
                 fillOpacity={1}
                 fill="url(#colorCount)"
-                activeDot={{ r: 6, fill: '#9333ea', stroke: '#fff', strokeWidth: 2 }}
+                activeDot={{ r: 5, fill: '#e2932e', stroke: '#ffffff', strokeWidth: 2 }}
               />
             </AreaChart>
           </ResponsiveContainer>

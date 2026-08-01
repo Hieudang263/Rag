@@ -30,10 +30,10 @@ const itemVariants: Variants = {
 
 export function DashboardStats({ stats }: StatsProps) {
   const statItems = [
-    { label: "Total Documents", value: stats.total, color: "text-slate-900", icon: <FileText className="w-5 h-5 text-slate-500" /> },
-    { label: "Processing", value: stats.processing, color: "text-[#0891b2]", icon: <RefreshCw className="w-5 h-5 text-[#0891b2]" /> },
-    { label: "Indexed Successfully", value: stats.success, color: "text-[#10b981]", icon: <CheckCircle className="w-5 h-5 text-[#10b981]" /> },
-    { label: "Failed", value: stats.failed, color: "text-[#ef4444]", icon: <AlertTriangle className="w-5 h-5 text-[#ef4444]" /> },
+    { label: "Total Documents", value: stats.total, color: "text-ink", icon: <FileText className="w-5 h-5 text-ink-soft" /> },
+    { label: "Processing", value: stats.processing, color: "text-mark-amber", icon: <RefreshCw className="w-5 h-5 text-mark-amber" /> },
+    { label: "Indexed Successfully", value: stats.success, color: "text-mark-green", icon: <CheckCircle className="w-5 h-5 text-mark-green" /> },
+    { label: "Failed", value: stats.failed, color: "text-mark-red", icon: <AlertTriangle className="w-5 h-5 text-mark-red" /> },
   ];
 
   return (
@@ -41,18 +41,18 @@ export function DashboardStats({ stats }: StatsProps) {
       variants={containerVariants}
       initial="hidden"
       animate="show"
-      className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-6"
+      className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-4"
     >
       {statItems.map((item, index) => (
         <motion.div key={index} variants={itemVariants}>
           <GlassCard className="flex flex-col gap-3">
             <div className="flex items-center justify-between">
-              <span className="text-sm uppercase tracking-wider text-slate-500 font-medium">
+              <span className="text-[11px] uppercase tracking-[0.12em] text-ink-soft font-mono font-medium">
                 {item.label}
               </span>
               {item.icon}
             </div>
-            <span className={`text-4xl font-bold ${item.color}`}>
+            <span className={`text-4xl font-mono font-semibold ${item.color}`}>
               {item.value}
             </span>
           </GlassCard>

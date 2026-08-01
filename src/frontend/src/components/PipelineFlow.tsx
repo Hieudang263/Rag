@@ -62,16 +62,16 @@ export function PipelineFlow({ documents }: PipelineFlowProps) {
   const { inFlight, done, totalChunks } = useFlowCounts(documents);
 
   const nodes = [
-    { id: "inbox" as const, label: "Inbox", icon: <Folder className="w-6 h-6" /> },
-    { id: "parser" as const, label: "Parser", icon: <FileSearch className="w-6 h-6" /> },
+    { id: "inbox" as const, label: "Inbox", icon: <Folder className="w-5 h-5" /> },
+    { id: "parser" as const, label: "Parser", icon: <FileSearch className="w-5 h-5" /> },
     {
       id: "chunker" as const,
       label: "Chunker",
-      icon: <Scissors className="w-6 h-6" />,
+      icon: <Scissors className="w-5 h-5" />,
       note: totalChunks > 0 ? `${totalChunks} chunks` : undefined,
     },
-    { id: "embedder" as const, label: "Embedder", icon: <Brain className="w-6 h-6" /> },
-    { id: "qdrant" as const, label: "Qdrant DB", icon: <Database className="w-6 h-6" /> },
+    { id: "embedder" as const, label: "Embedder", icon: <Brain className="w-5 h-5" /> },
+    { id: "qdrant" as const, label: "Qdrant DB", icon: <Database className="w-5 h-5" /> },
   ];
 
   const anyInFlight = Object.values(inFlight).some((n) => n > 0);
@@ -84,11 +84,11 @@ export function PipelineFlow({ documents }: PipelineFlowProps) {
     >
       <GlassCard className="mb-8">
         <div className="flex items-center justify-between mb-6">
-          <h3 className="text-lg font-semibold text-slate-900">
+          <h3 className="text-sm font-mono font-semibold uppercase tracking-wider text-ink">
             Luồng Document Qua Hệ Thống
           </h3>
-          <span className="text-xs font-mono text-slate-500">
-            {anyInFlight ? "⚡ đang xử lý" : "○ nhàn rỗi"} · {done.inbox} tài liệu
+          <span className="text-[11px] font-mono text-ink-soft">
+            {anyInFlight ? "● đang xử lý" : "○ nhàn rỗi"} · {done.inbox} tài liệu
           </span>
         </div>
 
@@ -104,35 +104,38 @@ export function PipelineFlow({ documents }: PipelineFlowProps) {
                 <div className="flex flex-col items-center gap-2">
                   <div
                     className={`
-                      relative flex items-center justify-center w-16 h-16 rounded-2xl border-2 transition-all ${transitionClass}
+                      relative flex items-center justify-center w-14 h-14 rounded border-2 transition-all ${transitionClass}
                       ${isActive
-                        ? "border-cyan-400 bg-cyan-100/50 text-cyan-600 shadow-[0_0_20px_rgba(34,211,238,0.6)] scale-110"
+                        ? "border-mark-amber bg-mark-amber/5 text-mark-amber"
                         : passed > 0
-                          ? "border-emerald-300 bg-emerald-50 text-emerald-600 shadow-sm scale-100"
-                          : "border-slate-200 bg-slate-50 text-slate-400 shadow-sm scale-100"
+                          ? "border-mark-green bg-mark-green/5 text-mark-green"
+                          : "border-line bg-paper text-ink-soft"
                       }
                     `}
                   >
+                    {isActive && (
+                      <span className="absolute -inset-1 rounded border border-mark-amber/50 animate-ping" />
+                    )}
                     {node.icon}
 
                     {/* Badge in-flight: số document ĐANG ở bước này */}
                     {isActive && (
-                      <span className="absolute -top-3 -right-3 flex items-center justify-center min-w-[24px] h-6 px-1.5 rounded-full bg-purple-600 text-white text-xs font-bold shadow-lg animate-bounce">
+                      <span className="absolute -top-2.5 -right-2.5 flex items-center justify-center min-w-[20px] h-5 px-1 rounded-full bg-mark-amber text-white text-[10px] font-mono font-bold">
                         {running}
                       </span>
                     )}
                   </div>
 
                   <span
-                    className={`text-sm font-medium transition-colors ${transitionClass} ${
-                      isActive ? "text-cyan-700" : passed > 0 ? "text-emerald-700" : "text-slate-500"
+                    className={`text-xs font-mono font-medium transition-colors ${transitionClass} ${
+                      isActive ? "text-mark-amber" : passed > 0 ? "text-mark-green" : "text-ink-soft"
                     }`}
                   >
                     {node.label}
                   </span>
 
                   {/* Cumulative: tổng đã đi qua — giữ luồng "có dấu vết" khi rảnh */}
-                  <span className="text-[10px] font-mono text-slate-400 h-3">
+                  <span className="text-[10px] font-mono text-ink-soft h-3">
                     {node.note ?? (passed > 0 ? `${passed} đã qua` : "")}
                   </span>
                 </div>
@@ -140,15 +143,15 @@ export function PipelineFlow({ documents }: PipelineFlowProps) {
                 {/* Cạnh nối: hạt chạy khi có document in-flight, tĩnh khi rảnh */}
                 {index < nodes.length - 1 && (
                   <div className="hidden md:flex items-center mx-3 lg:mx-6">
-                    <div className="relative w-16 h-0.5 rounded-full bg-slate-200 overflow-visible">
+                    <div className="relative w-16 h-px bg-line overflow-visible">
                       <div
-                        className={`absolute inset-0 rounded-full transition-colors ${transitionClass} ${
-                          isActive ? "bg-cyan-400" : passed > 0 ? "bg-emerald-200" : "bg-slate-200"
+                        className={`absolute inset-0 transition-colors ${transitionClass} ${
+                          isActive ? "bg-mark-amber" : passed > 0 ? "bg-mark-green/60" : "bg-line"
                         }`}
                       />
                       {isActive && (
                         <motion.span
-                          className="absolute top-1/2 -translate-y-1/2 w-2 h-2 rounded-full bg-cyan-500 shadow-[0_0_8px_rgba(34,211,238,0.9)]"
+                          className="absolute top-1/2 -translate-y-1/2 w-1.5 h-1.5 rounded-full bg-mark-amber"
                           animate={{ left: ["0%", "100%"], opacity: [0, 1, 1, 0] }}
                           transition={{ duration: 1.1, repeat: Infinity, ease: "linear" }}
                         />

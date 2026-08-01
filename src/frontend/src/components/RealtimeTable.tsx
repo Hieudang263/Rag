@@ -25,21 +25,23 @@ export function RealtimeTable({ documents }: { documents: PipelineEvent[] }) {
       transition={{ type: "spring", stiffness: 300, damping: 30, delay: 0.3 }}
     >
       <GlassCard className="overflow-hidden">
-        <h3 className="text-lg font-semibold text-slate-900 mb-6">Live Pipeline Stream</h3>
+        <h3 className="text-sm font-mono font-semibold uppercase tracking-wider text-ink mb-6">
+          Live Pipeline Stream
+        </h3>
 
         {documents.length === 0 ? (
-          <div className="py-12 text-center text-slate-500">
-            Waiting for document events from Kafka...
+          <div className="py-12 text-center text-ink-soft text-sm">
+            Đang chờ sự kiện tài liệu...
           </div>
         ) : (
           <div className="overflow-x-auto">
             <table className="w-full text-left border-collapse">
               <thead>
                 <tr>
-                  <th className="pb-4 pt-2 px-4 text-xs font-medium text-slate-500 uppercase tracking-wider border-b border-[rgba(0,0,0,0.05)]">Document</th>
-                  <th className="pb-4 pt-2 px-4 text-xs font-medium text-slate-500 uppercase tracking-wider border-b border-[rgba(0,0,0,0.05)]">Status</th>
-                  <th className="pb-4 pt-2 px-4 text-xs font-medium text-slate-500 uppercase tracking-wider border-b border-[rgba(0,0,0,0.05)]">Progress</th>
-                  <th className="pb-4 pt-2 px-4 text-xs font-medium text-slate-500 uppercase tracking-wider border-b border-[rgba(0,0,0,0.05)] text-right">Time</th>
+                  <th className="pb-4 pt-2 px-4 text-[11px] font-mono font-medium text-ink-soft uppercase tracking-wider border-b border-line">Document</th>
+                  <th className="pb-4 pt-2 px-4 text-[11px] font-mono font-medium text-ink-soft uppercase tracking-wider border-b border-line">Status</th>
+                  <th className="pb-4 pt-2 px-4 text-[11px] font-mono font-medium text-ink-soft uppercase tracking-wider border-b border-line">Progress</th>
+                  <th className="pb-4 pt-2 px-4 text-[11px] font-mono font-medium text-ink-soft uppercase tracking-wider border-b border-line text-right">Time</th>
                 </tr>
               </thead>
               <tbody>
@@ -47,17 +49,17 @@ export function RealtimeTable({ documents }: { documents: PipelineEvent[] }) {
                   {documents.map((doc) => (
                     <motion.tr
                       key={doc.file_path}
-                      initial={{ opacity: 0, backgroundColor: 'rgba(8,145,178,0.1)' }}
+                      initial={{ opacity: 0, backgroundColor: 'rgba(226,147,46,0.08)' }}
                       animate={{ opacity: 1, backgroundColor: 'transparent' }}
                       exit={{ opacity: 0 }}
                       transition={{ duration: 0.5 }}
-                      className="border-b border-[rgba(0,0,0,0.02)] hover:bg-[rgba(0,0,0,0.02)] transition-colors"
+                      className="border-b border-line hover:bg-paper/60 transition-colors"
                     >
                       <td className="py-4 px-4">
-                        <div className="font-medium text-slate-900">
+                        <div className="font-medium text-ink text-sm">
                           {doc.filename || (doc.file_path ? doc.file_path.split('/').pop() : 'Document')}
                         </div>
-                        <div className="text-xs text-slate-500 truncate max-w-[250px]" title={doc.file_path || ''}>
+                        <div className="text-xs text-ink-soft truncate max-w-[250px]" title={doc.file_path || ''}>
                           {doc.file_path || 'unknown'}
                         </div>
                       </td>
@@ -67,7 +69,7 @@ export function RealtimeTable({ documents }: { documents: PipelineEvent[] }) {
                       <td className="py-4 px-4">
                         <PipelineStepper currentStep={doc.step || 'read_and_parse'} status={doc.status || 'processing'} />
                       </td>
-                      <td className="py-4 px-4 text-right text-xs text-slate-500 whitespace-nowrap">
+                      <td className="py-4 px-4 text-right text-xs font-mono text-ink-soft whitespace-nowrap">
                         {new Date((doc.timestamp || Date.now() / 1000) * 1000).toLocaleTimeString()}
                       </td>
                     </motion.tr>
@@ -85,17 +87,17 @@ export function RealtimeTable({ documents }: { documents: PipelineEvent[] }) {
 function StatusBadge({ status }: { status: PipelineStatus }) {
   const safeStatus = (status || 'processing').toLowerCase() as PipelineStatus;
   const styles: Record<string, string> = {
-    queued: "bg-orange-500/20 text-orange-600 border-orange-500/30",
-    processing: "bg-cyan-500/20 text-cyan-600 border-cyan-500/30",
-    success: "bg-emerald-500/20 text-emerald-600 border-emerald-500/30",
-    ok: "bg-emerald-500/20 text-emerald-600 border-emerald-500/30",
-    failed: "bg-red-500/20 text-red-600 border-red-500/30",
-    skipped: "bg-slate-500/20 text-slate-600 border-slate-500/30",
+    queued: "bg-mark-amber/10 text-mark-amber border-mark-amber/30",
+    processing: "bg-mark-amber/10 text-mark-amber border-mark-amber/30",
+    success: "bg-mark-green/10 text-mark-green border-mark-green/30",
+    ok: "bg-mark-green/10 text-mark-green border-mark-green/30",
+    failed: "bg-mark-red/10 text-mark-red border-mark-red/30",
+    skipped: "bg-line/40 text-ink-soft border-line",
   };
   const badgeStyle = styles[safeStatus] || styles.processing;
 
   return (
-    <span className={`inline-flex items-center px-2.5 py-1 rounded-full text-xs font-semibold border ${badgeStyle}`}>
+    <span className={`inline-flex items-center px-2.5 py-1 rounded border font-mono text-[10px] font-bold ${badgeStyle}`}>
       {safeStatus.toUpperCase()}
     </span>
   );
@@ -111,23 +113,23 @@ function PipelineStepper({ currentStep, status }: { currentStep: PipelineStep, s
         const isActive = idx === currentIndex && (status === 'processing' || status === 'queued');
         const isError = idx === currentIndex && status === 'failed';
 
-        let dotClass = "w-2.5 h-2.5 rounded-full transition-all duration-300 ";
+        let dotClass = "w-2 h-2 rounded-sm transition-all duration-300 ";
 
         if (isError) {
-          dotClass += "bg-red-500 shadow-[0_0_8px_rgba(239,68,68,0.8)]";
+          dotClass += "bg-mark-red";
         } else if (isActive) {
-          dotClass += "bg-cyan-400 shadow-[0_0_8px_rgba(6,182,212,0.8)] animate-pulse scale-125";
+          dotClass += "bg-mark-amber animate-pulse scale-125";
         } else if (isCompleted) {
-          dotClass += "bg-emerald-400";
+          dotClass += "bg-mark-green";
         } else {
-          dotClass += "bg-slate-700";
+          dotClass += "bg-line";
         }
 
         return (
           <div key={step} className="flex items-center group relative" title={step.replace(/_/g, ' ')}>
             <div className={dotClass} />
             {idx < STEPS.length - 1 && (
-              <div className={`h-[2px] w-3 mx-1 transition-colors ${idx < currentIndex ? 'bg-emerald-400' : 'bg-slate-700'}`} />
+              <div className={`h-px w-3 mx-1 transition-colors ${idx < currentIndex ? 'bg-mark-green' : 'bg-line'}`} />
             )}
           </div>
         );
