@@ -11,9 +11,12 @@ Qdrant, còn Embedder vẫn chạy thật để estimate chính xác số chunk 
 from __future__ import annotations
 
 from datetime import datetime
+import logging
 from typing import Any
 
 from app.clients.qdrant_client import QdrantPoint, make_doc_id, make_point_id
+
+logger = logging.getLogger(__name__)
 from app.core.config import settings
 from app.services.chunking_service import Chunker
 from app.services.sparse_encoder import SparseEncoder

@@ -21,19 +21,25 @@ def clean_extracted_text(text: str) -> str:
     # Lọc nốt nếu dấu câu ở cuối chuỗi (không có khoảng trắng sau)
     text = re.sub(r"\s+([,.\!?:;])", r"\1", text)
 
-    # 2. Normalize paragraph breaks: >= 2 CONSECUTIVE newlines
-    # -> replaced by <PARA_BREAK> marker
+    # 2. Bảo vệ tiêu đề Markdown (#): đảm bảo sau mỗi dòng tiêu đề có ngắt đoạn (\n\n) để không gộp với văn bản bên dưới
+    # (Nhận diện tiêu đề chi tiết do normalize_markdown_headers() trong chunking_service xử lý)
+    text = re.sub(r"(?m)^(\s*#{1,6}\s.*)$", r"\1\n\n", text)
+
+    # 3. Bảo vệ dòng danh sách (- * +), dòng bảng biểu (chứa |), mục số (1. 2.) để không bị gộp thành 1 dòng đơn
+    text = re.sub(r"\n(?=\s*(?:[-*+]\s|\d+[\.\)]\s|\d+\s*\||\|))", "\n\n", text)
+
+    # 4. Normalize paragraph breaks: >= 2 CONSECUTIVE newlines -> <PARA_BREAK>
     text = re.sub(r"\n{2,}", "<PARA_BREAK>", text)
 
-    # 3. Replace remaining single newlines and tabs with spaces
+    # 5. Replace remaining single newlines and tabs with spaces
     text = text.replace("\n", " ").replace("\t", " ")
 
-    # 4. Collapse multiple spaces into a single space
+    # 6. Collapse multiple spaces into a single space
     text = re.sub(r" +", " ", text)
 
-    # 5. Restore paragraph breaks and clean up spaces around them
+    # 7. Restore paragraph breaks and clean up spaces around them
     text = text.replace("<PARA_BREAK>", "\n\n")
     text = re.sub(r" *\n\n *", "\n\n", text)
 
-    # 6. Strip leading/trailing whitespace
+    # 8. Strip leading/trailing whitespace
     return text.strip()
