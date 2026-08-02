@@ -169,9 +169,10 @@ export default function Dashboard() {
         // không trùng union PipelineStatus của RealtimeTable — quy đổi tương ứng.
         const mapStatus = (raw: string): PipelineEvent['status'] => {
           if (raw === 'processing') return 'processing';
+          if (raw === 'queued') return 'queued';
           if (raw === 'failed') return 'failed';
           if (raw === 'skipped') return 'skipped';
-          if (raw === 'processed' || raw === 'updated') return 'success';
+          if (raw === 'processed' || raw === 'updated' || raw === 'succeeded') return 'success';
           return 'ok';
         };
 
@@ -187,11 +188,12 @@ export default function Dashboard() {
           const ts = new Date(job.created_at).getTime() / 1000;
           files.forEach((f) => {
             if (backfilled[f.filename]) return; // đã có bản mới hơn từ job trước đó
+            const st = mapStatus(f.status);
             backfilled[f.filename] = {
               file_path: f.filename,
               filename: f.filename.split('/').pop() || f.filename,
-              status: mapStatus(f.status),
-              step: 'completed',
+              status: st,
+              step: st === 'processing' ? 'read_and_parse' : st === 'queued' ? 'queued' : 'completed',
               timestamp: ts,
             };
           });
@@ -710,7 +712,11 @@ export default function Dashboard() {
                                             ? 'bg-red-100 text-red-700'
                                             : f.status === 'skipped'
                                               ? 'bg-slate-200 text-slate-600'
-                                              : 'bg-emerald-100 text-emerald-700'
+                                              : f.status === 'processing'
+                                                ? 'bg-amber-100 text-amber-700 animate-pulse'
+                                                : f.status === 'queued'
+                                                  ? 'bg-blue-100 text-blue-700'
+                                                  : 'bg-emerald-100 text-emerald-700'
                                         }`}>
                                           {f.status}
                                         </span>

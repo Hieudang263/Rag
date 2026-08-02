@@ -58,6 +58,7 @@ def test_metrics_basic_total_documents_counts_unique_files(mock_qdrant_cls, clie
         "email/b.pdf",
         "manual/c.md",
     }
+    mock_qdrant_cls.return_value.count_unique_documents.return_value = 3
     mock_qdrant_cls.return_value.count_points.return_value = 999
 
     response = client.get("/metrics/basic")

@@ -53,6 +53,28 @@ def test_parse_pdf_scanned_ocr_fallback(scanned_pdf: Path, monkeypatch):
     assert parse_pdf(scanned_pdf) == ["OCR trang 1"]
 
 
+def test_parse_pdf_garbled_ocr_fallback(scanned_pdf: Path, monkeypatch):
+    """PDF có text rác lỗi font/OCR (>8% số từ xen kẽ chữ-số) → tự động fallback sang ocr_pdf."""
+    fake_page = SimpleNamespace(
+        extract_text=lambda: "2. Chucrng trinh: . 15 Mrlc d0 tich cgc d6ng g6p cho c5c ho4t dQng ctra nh6m."
+    )
+    monkeypatch.setattr(
+        parser_service, "PdfReader", lambda p: SimpleNamespace(pages=[fake_page])
+    )
+    monkeypatch.setattr(parser_service, "settings", SimpleNamespace(ocr_enabled=True))
+    monkeypatch.setattr(
+        ocr_service,
+        "ocr_pdf",
+        lambda p: [
+            "2. Chương trình: 15. Mức độ tích cực đóng góp cho các hoạt động của nhóm."
+        ],
+    )
+
+    assert parse_pdf(scanned_pdf) == [
+        "2. Chương trình: 15. Mức độ tích cực đóng góp cho các hoạt động của nhóm."
+    ]
+
+
 def test_parse_image_returns_ocr_text(sample_image: Path, monkeypatch):
     """parse_image trả [text] khi OCR ra text."""
     monkeypatch.setattr(ocr_service, "ocr_image", lambda p: "text từ ảnh")

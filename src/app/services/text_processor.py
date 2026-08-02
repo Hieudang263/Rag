@@ -37,6 +37,14 @@ def clean_extracted_text(text: str) -> str:
     # 6. Collapse multiple spaces into a single space
     text = re.sub(r" +", " ", text)
 
+    # 6.5 Sửa lỗi font chữ tiếng Việt bị tách rời giữa từ (vd: "th ợ" -> "thợ", "Kh ổng" -> "Khổng", "vi ên" -> "viên") do lỗi kerning trong PDF
+    text = re.sub(
+        r"\b([b-df-hj-np-tv-zđ]|gh|gi|kh|ngh|ng|nh|ph|qu|th|tr|ch|vi|li|mi|ni|pi|ti|si|di|ki|hi|ri)\s+([a-zà-ỹ]*[à-ỹá-ỵ][a-zà-ỹ]*)\b",
+        r"\1\2",
+        text,
+        flags=re.IGNORECASE,
+    )
+
     # 7. Restore paragraph breaks and clean up spaces around them
     text = text.replace("<PARA_BREAK>", "\n\n")
     text = re.sub(r" *\n\n *", "\n\n", text)

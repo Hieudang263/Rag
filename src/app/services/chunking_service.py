@@ -7,8 +7,8 @@ hỗ trợ thay đổi chiến lược qua config.
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
 import re
+from dataclasses import dataclass, field
 
 from langchain_core.documents import Document
 from langchain_text_splitters import (
@@ -39,23 +39,40 @@ def normalize_markdown_headers(text: str) -> str:
             out_lines.append(line)
             continue
 
-        # 1. Từ khóa cấu trúc lớn -> Cấp 1 (#)
-        if re.match(
-            r"^(Chương\s+\d+|Bài\s+tập\s+lớn|Phần\s+\d+|Tài\s+liệu\s+tham\s+khảo|Kết\s+luận|Mục\s+lục|Lời\s+nói\s+đầu|Lời\s+mở\s+đầu|Tổng\s+quan|Phụ\s+lục|Kính\s+gửi:?.*|Danh\s+sách\s+.*|Thông\s+báo\s+.*|Quyết\s+định\s+.*|Báo\s+cáo\s+.*|Thư\s+mời\s+.*|Biên\s+bản\s+.*|Hợp\s+đồng\s+.*)",
+        # 0. Tách tiêu đề dính liền với đoạn văn trên cùng 1 dòng (bất kỳ số thứ tự hoặc từ khóa cấu trúc nào)
+        upper_vn = r"[A-ZÀÁÂÃÈÉÊÌÍÒÓÔÕÙÚÝĂĐĨŨƠƯẠẢẤẦẨẪẬẮẰẲẴẶẸẺẼẾỀỂỄỆỈỊỌỎỐỒỔỖỘỚỜỞỠỢỤỦỨỪỬỮỰỲỴỶỸ]"
+        m_split = re.match(
+            rf"^((?:(?:[IVXLCDM]+\.|\d+(?:\.\d+)*\.?|[a-z][\)\.])\s+|(?:(?i:Chương|Bài|Phần|Mục|Điều|Khoản|Câu|Phụ\s+lục|Tài\s+liệu|Kết\s+luận|Tổng\s+quan))(?:\s+[\w\d]+)?\s+)(?:[^.:!?\n]{{1,70}}?[.:](?=\s+{upper_vn})|(?:\S+\s+){{1,8}}?(?:\d+|[A-Za-zÀ-Ỹà-ỹ0-9]+)))\s+({upper_vn}.{{10,}})",
             stripped,
-            re.IGNORECASE,
+        )
+        if m_split:
+            h_part, r_part = m_split.group(1).strip(), m_split.group(2).strip()
+            if len(h_part) <= 80:
+                out_lines.append(f"# {h_part}")
+                if r_part:
+                    out_lines.append(r_part)
+                continue
+
+        # 1. Từ khóa cấu trúc lớn -> Cấp 1 (#)
+        if (
+            re.match(
+                r"^(Chương\s+\d+|Bài\s+tập\s+lớn|Phần\s+\d+|Tài\s+liệu\s+tham\s+khảo|Kết\s+luận|Mục\s+lục|Lời\s+nói\s+đầu|Lời\s+mở\s+đầu|Tổng\s+quan|Phụ\s+lục|Kính\s+gửi:?.*|Danh\s+sách\s+.*|Thông\s+báo\s+.*|Quyết\s+định\s+.*|Báo\s+cáo\s+.*|Thư\s+mời\s+.*|Biên\s+bản\s+.*|Hợp\s+đồng\s+.*)",
+                stripped,
+                re.IGNORECASE,
+            )
+            and len(stripped) <= 100
         ):
             out_lines.append(f"# {stripped}")
             continue
 
         # 2. Số La Mã: "I. ", "II. ", ... -> Cấp 1 (#)
-        if re.match(r"^(?:[IVXLCDM]+\.)\s+[A-ZÀ-Ỹ].*", stripped):
+        if re.match(r"^(?:[IVXLCDM]+\.)\s+[A-ZÀ-Ỹ].*", stripped) and len(stripped) <= 100:
             out_lines.append(f"# {stripped}")
             continue
 
         # 3. Tiêu đề số phân cấp (ví dụ: "1. ", "2.1. ", "2.2.1. ") -> yêu cầu theo sau là chữ cái hoa [A-ZÀ-Ỹ] (tránh nhầm số thứ tự trong bảng TT | Mã SV)
         m_num = re.match(r"^((?:\d+\.)+)(?:\d+)?\s+([A-ZÀ-Ỹ].*)", stripped)
-        if m_num:
+        if m_num and len(stripped) <= 100:
             prefix = m_num.group(1)
             dot_count = prefix.count(".")
             level = min(max(dot_count, 1), 4)
@@ -63,7 +80,7 @@ def normalize_markdown_headers(text: str) -> str:
             continue
 
         # 4. Tiêu đề dạng chữ cái "a) ", "b) ", "c) " hoặc "a. ", "b. " -> Cấp 2 (##)
-        if re.match(r"^[a-z](?:\)|\.)\s+[A-ZÀ-Ỹ0-9].*", stripped):
+        if re.match(r"^[a-z](?:\)|\.)\s+[A-ZÀ-Ỹ0-9].*", stripped) and len(stripped) <= 100:
             out_lines.append(f"## {stripped}")
             continue
 

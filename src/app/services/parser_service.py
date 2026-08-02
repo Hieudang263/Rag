@@ -19,6 +19,7 @@ Contract:
 from __future__ import annotations
 
 import logging
+import re
 import unicodedata
 from pathlib import Path
 
@@ -69,12 +70,21 @@ def parse_pdf(path: str | Path) -> list[str]:
         raise ParserError(f"Không đọc được PDF '{path.name}': {exc}") from exc
 
     blocks = [p for p in pages if p]
-    if not blocks:
+    words = " ".join(blocks).split()
+    is_garbled = (
+        bool(words)
+        and (sum(1 for w in words if re.search(r"[a-zA-Z]\d|\d[a-zA-Z]", w)) / len(words))
+        > 0.08
+    )
+    if not blocks or (is_garbled and settings.ocr_enabled):
         if settings.ocr_enabled:
-            # Không có text layer → coi là bản scan, fallback OCR.
+            # Không có text layer hoặc text bị rác font/OCR sai -> fallback OCR
             from app.services import ocr_service
 
-            logger.info("'%s' không có text layer → thử OCR (bản scan)", path.name)
+            logger.info(
+                "'%s' không có text layer hoặc bị lỗi font/rác chữ → thử OCR",
+                path.name,
+            )
             return ocr_service.ocr_pdf(path)
         logger.warning(
             "'%s' không trích được text (rỗng/bản scan), OCR đang tắt → trả []",

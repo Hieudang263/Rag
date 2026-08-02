@@ -199,7 +199,7 @@ class GDriveChangeDetector:
             f"gdrive:in_flight:{change.rel_path}", _IN_FLIGHT_TTL_SECONDS, str(time.time())
         )
         if job_id:
-            job_store.set_file_status(job_id, change.rel_path, "queued")
+            job_store.set_file_status(job_id, source, "queued")
         logger.info("Detector phát CREATED %s [set in_flight]", source)
 
     async def emit_removed(self, rel_path: str, job_id: str | None = None) -> None:

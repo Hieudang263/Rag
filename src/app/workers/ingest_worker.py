@@ -481,11 +481,7 @@ class IngestWorker:
             )
             return True
 
-        filename = (
-            event.source_path[len("gdrive/") :]
-            if event.connector == "gdrive"
-            else event.source_path
-        )
+        filename = event.source_path
         if event.job_id:
             job_store.set_file_status(event.job_id, filename, "processing")
 
