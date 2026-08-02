@@ -297,9 +297,13 @@ class RagService:
                 "hybrid_enabled": settings.hybrid_enabled,
                 "multi_query_used": multi_query_used,
             }
-            job_store.redis.publish(
-                "pipeline_updates", json.dumps(trace_data, ensure_ascii=False)
-            )
+            payload = json.dumps(trace_data, ensure_ascii=False)
+            job_store.redis.publish("pipeline_updates", payload)
+            try:
+                job_store.redis.lpush("hoibantron:rag_traces", payload)
+                job_store.redis.ltrim("hoibantron:rag_traces", 0, 49)
+            except Exception as e:
+                logger.warning("Không thể lưu rag_trace vào Redis list: %s", e)
         except Exception as exc:  # noqa: BLE001
             logger.warning("Lỗi phát RAG trace vào Redis: %s", exc)
 

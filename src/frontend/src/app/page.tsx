@@ -7,6 +7,7 @@ import { PipelineChart } from '@/components/PipelineChart';
 import { RealtimeTable, PipelineEvent } from '@/components/RealtimeTable';
 import { PipelineFlow } from '@/components/PipelineFlow';
 import { SourceLogRow, SourceLogEntry } from '@/components/SourceLogRow';
+import InboxFileManager from '@/components/InboxFileManager';
 
 export interface RagTraceEvent {
   event_type: 'rag_trace';
@@ -88,7 +89,7 @@ const SOURCES = [
 ];
 
 export default function Dashboard() {
-  const [activeTab, setActiveTab] = useState<'ingestion' | 'rag'>('ingestion');
+  const [activeTab, setActiveTab] = useState<'ingestion' | 'rag' | 'files'>('ingestion');
   const [documents, setDocuments] = useState<Record<string, PipelineEvent>>({});
   const [sourceLogs, setSourceLogs] = useState<Record<string, SourceLogEntry[]>>({
     inbox: [],
@@ -118,9 +119,10 @@ export default function Dashboard() {
   // trang lúc hệ thống rảnh sẽ trống trơn (trông như hỏng). Dùng chung cho: lúc
   // mount, poll định kỳ, và ngay sau khi reconnect (lấp dữ liệu mất lúc đứt).
   const hydrate = useCallback(async () => {
-    const [metricsRes, jobsRes] = await Promise.allSettled([
+    const [metricsRes, jobsRes, tracesRes] = await Promise.allSettled([
       fetch(`${API_BASE}/metrics/basic`).then((r) => (r.ok ? r.json() : null)),
       fetch(`${API_BASE}/jobs?limit=${jobsLimit}`).then((r) => (r.ok ? r.json() : null)),
+      fetch(`${API_BASE}/rag/traces`).then((r) => (r.ok ? r.json() : null)),
     ]);
     if (metricsRes.status === 'fulfilled' && metricsRes.value) {
       setMetrics(metricsRes.value as SystemMetrics);
@@ -128,6 +130,12 @@ export default function Dashboard() {
     if (jobsRes.status === 'fulfilled' && jobsRes.value) {
       setRecentJobs(jobsRes.value.items ?? []);
       setJobsTotal(jobsRes.value.total_count ?? 0);
+    }
+    if (tracesRes.status === 'fulfilled' && tracesRes.value) {
+      const traces = tracesRes.value.traces ?? [];
+      if (traces.length > 0) {
+        setRagTraces(traces);
+      }
     }
     // API chưa sẵn sàng → im lặng, lần poll sau tự thử lại.
   }, [jobsLimit]);
@@ -242,6 +250,78 @@ export default function Dashboard() {
       clearInterval(id);
     };
   }, [hydrate]);
+
+  // ── LocalStorage persistence & clear callbacks ──────────────────────────────
+  useEffect(() => {
+    try {
+      const savedSourceLogs = localStorage.getItem('hoibantron_source_logs');
+      if (savedSourceLogs) {
+        const parsed = JSON.parse(savedSourceLogs);
+        if (parsed && typeof parsed === 'object') setSourceLogs(parsed);
+      }
+      const savedDocuments = localStorage.getItem('hoibantron_documents');
+      if (savedDocuments) {
+        const parsed = JSON.parse(savedDocuments);
+        if (parsed && typeof parsed === 'object') {
+          setDocuments((prev) => ({ ...parsed, ...prev }));
+        }
+      }
+      const savedRagTraces = localStorage.getItem('hoibantron_rag_traces');
+      if (savedRagTraces) {
+        const parsed = JSON.parse(savedRagTraces);
+        if (Array.isArray(parsed) && parsed.length > 0) {
+          setRagTraces((prev) => (prev.length === 0 ? parsed : prev));
+        }
+      }
+    } catch {}
+  }, []);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem('hoibantron_source_logs', JSON.stringify(sourceLogs));
+    } catch {}
+  }, [sourceLogs]);
+
+  useEffect(() => {
+    try {
+      if (Object.keys(documents).length > 0) {
+        localStorage.setItem('hoibantron_documents', JSON.stringify(documents));
+      }
+    } catch {}
+  }, [documents]);
+
+  useEffect(() => {
+    try {
+      if (ragTraces.length > 0) {
+        localStorage.setItem('hoibantron_rag_traces', JSON.stringify(ragTraces));
+      }
+    } catch {}
+  }, [ragTraces]);
+
+  const clearIngestionLogs = useCallback(() => {
+    if (!window.confirm("Bạn có chắc muốn xóa toàn bộ lịch sử log và cache tab Data Ingestion?")) return;
+    try {
+      localStorage.removeItem('hoibantron_source_logs');
+      localStorage.removeItem('hoibantron_documents');
+    } catch {}
+    setSourceLogs({
+      inbox: [],
+      gdrive: [],
+      s3: [],
+      email: [],
+      telegram: [],
+    });
+    setDocuments({});
+  }, []);
+
+  const clearRagTraces = useCallback(async () => {
+    if (!window.confirm("Bạn có chắc muốn xóa toàn bộ lịch sử RAG Logs cả trên màn hình và trong CSDL?")) return;
+    try {
+      await fetch(`${API_BASE}/rag/traces`, { method: 'DELETE' });
+      localStorage.removeItem('hoibantron_rag_traces');
+    } catch {}
+    setRagTraces([]);
+  }, []);
 
   useEffect(() => {
     shouldReconnect.current = true;
@@ -431,7 +511,7 @@ export default function Dashboard() {
         )}
 
         {/* Tab Navigation */}
-        <div className="flex gap-3 border-b border-slate-200 pb-2">
+        <div className="flex flex-wrap gap-3 border-b border-slate-200 pb-2">
           <button
             onClick={() => setActiveTab('ingestion')}
             className={`px-5 py-2.5 text-sm font-bold rounded-xl transition flex items-center gap-2 ${
@@ -440,7 +520,7 @@ export default function Dashboard() {
                 : 'bg-white/70 text-slate-600 hover:bg-white hover:text-slate-900 border border-slate-200'
             }`}
           >
-            <span>📥 Tab 1: Data Ingestion Pipeline (5 Nguồn Nằm Ngang)</span>
+            <span>📥 Tab 1: Data Ingestion Pipeline</span>
           </button>
 
           <button
@@ -452,6 +532,17 @@ export default function Dashboard() {
             }`}
           >
             <span>🔍 Tab 2: User Chat Data Flow & Step Tracker</span>
+          </button>
+
+          <button
+            onClick={() => setActiveTab('files')}
+            className={`px-5 py-2.5 text-sm font-bold rounded-xl transition flex items-center gap-2 ${
+              activeTab === 'files'
+                ? 'bg-gradient-to-r from-emerald-600 to-teal-600 text-white shadow-md'
+                : 'bg-white/70 text-slate-600 hover:bg-white hover:text-slate-900 border border-slate-200'
+            }`}
+          >
+            <span>🗃️ Tab 3: Quản Lý File Tải Lên & File Tạm</span>
           </button>
         </div>
 
@@ -467,9 +558,18 @@ export default function Dashboard() {
 
             {/* 5 Data Sources Live Horizontal Grid */}
             <div className="space-y-4">
-              <h2 className="text-xl font-bold text-slate-800 flex items-center gap-2">
-                <span>🌐 Giám Sát 5 Nguồn Thu Thập Dữ Liệu Real-time</span>
-              </h2>
+              <div className="flex flex-wrap items-center justify-between gap-4">
+                <h2 className="text-xl font-bold text-slate-800 flex items-center gap-2">
+                  <span>🌐 Giám Sát 5 Nguồn Thu Thập Dữ Liệu Real-time</span>
+                </h2>
+                <button
+                  onClick={clearIngestionLogs}
+                  className="px-3.5 py-1.5 text-xs font-bold bg-red-50 hover:bg-red-100 text-red-600 border border-red-200 rounded-lg transition shadow-sm flex items-center gap-1.5"
+                >
+                  <span>🗑️</span>
+                  <span>Xóa Logs & Cache Tab Data</span>
+                </button>
+              </div>
 
               {/* 5 hàng ngang: mỗi nguồn chiếm trọn chiều rộng để log dễ đọc */}
               <div className="flex flex-col gap-3">
@@ -679,10 +779,21 @@ export default function Dashboard() {
 
             {/* User Data Flow & Step Tracker Timeline */}
             <div className="space-y-4">
-              <h2 className="text-xl font-bold text-slate-800 flex items-center justify-between">
-                <span>🔄 Tiến Trình Xử Lý Data User Theo Các Bước Hệ Thống (Step Flow)</span>
-                <span className="text-xs font-normal text-slate-500">Live Tracing via WebSocket</span>
-              </h2>
+              <div className="flex flex-wrap items-center justify-between gap-4">
+                <h2 className="text-xl font-bold text-slate-800 flex items-center gap-2">
+                  <span>🔄 Tiến Trình Xử Lý Data User Theo Các Bước Hệ Thống (Step Flow)</span>
+                </h2>
+                <div className="flex items-center gap-3">
+                  <span className="text-xs font-normal text-slate-500">Live Tracing via WebSocket</span>
+                  <button
+                    onClick={clearRagTraces}
+                    className="px-3.5 py-1.5 text-xs font-bold bg-red-50 hover:bg-red-100 text-red-600 border border-red-200 rounded-lg transition shadow-sm flex items-center gap-1.5"
+                  >
+                    <span>🗑️</span>
+                    <span>Xóa Logs & Lịch Sử User Chat</span>
+                  </button>
+                </div>
+              </div>
 
               {ragTraces.length === 0 ? (
                 <div className="p-12 text-center bg-white/80 rounded-2xl border border-slate-200 shadow-sm">
@@ -885,6 +996,17 @@ export default function Dashboard() {
                 </div>
               )}
             </div>
+          </motion.div>
+        )}
+
+        {/* Tab 3: Quản Lý File Tải Lên & File Tạm */}
+        {activeTab === 'files' && (
+          <motion.div
+            initial={{ opacity: 0, y: 15 }}
+            animate={{ opacity: 1, y: 0 }}
+            className="space-y-8"
+          >
+            <InboxFileManager apiBase={API_BASE} />
           </motion.div>
         )}
 

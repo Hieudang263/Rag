@@ -238,3 +238,48 @@ def rag_stream(body: ChatRequest):
     )
 
     return StreamingResponse(generator, media_type="text/event-stream")
+
+
+@router.get(
+    "/rag/traces",
+    status_code=status.HTTP_200_OK,
+    operation_id="get_rag_traces",
+    summary="Lấy danh sách các lịch sử truy vấn RAG gần đây (RAG traces)",
+    description="Trả về danh sách tối đa 50 lượt RAG trace gần đây được lưu trong Redis.",
+)
+def get_rag_traces() -> dict:
+    import json
+
+    from app.core.job_store import job_store
+
+    try:
+        raw_traces = job_store.redis.lrange("hoibantron:rag_traces", 0, 49)
+        traces = []
+        for r in raw_traces:
+            try:
+                traces.append(json.loads(r))
+            except Exception:
+                continue
+        return {"total": len(traces), "traces": traces}
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("Lỗi khi đọc RAG traces từ Redis: %s", exc)
+        return {"total": 0, "traces": []}
+
+
+@router.delete(
+    "/rag/traces",
+    status_code=status.HTTP_200_OK,
+    operation_id="delete_rag_traces",
+    summary="Xóa toàn bộ lịch sử RAG traces",
+    description="Xóa sạch danh sách RAG traces đã lưu trong Redis.",
+)
+def delete_rag_traces() -> dict:
+    from app.core.job_store import job_store
+
+    try:
+        deleted = job_store.redis.delete("hoibantron:rag_traces")
+        return {"status": "success", "deleted": deleted}
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("Lỗi khi xóa RAG traces trong Redis: %s", exc)
+        return {"status": "error", "message": str(exc)}
+

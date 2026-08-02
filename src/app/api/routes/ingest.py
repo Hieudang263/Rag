@@ -9,12 +9,15 @@ POST /ingest/run enumerate folder rồi phát per-file event (RAM bounded).
 from __future__ import annotations
 
 import asyncio
+import logging
 from pathlib import Path
 from typing import Annotated
 
 from fastapi import APIRouter, File, HTTPException, Query, UploadFile, status
 
 from app.clients.kafka_client import kafka_producer
+
+logger = logging.getLogger(__name__)
 from app.controllers.ingest_controller import (
     chunk_text,
     preview_ingestion,
@@ -82,7 +85,7 @@ async def ingest_run(
     ),
 ) -> dict:
     if dry_run:
-        return run_ingest_preview(dry_run=True)
+        return await asyncio.to_thread(run_ingest_preview, dry_run=True)
 
     sources = FolderReader(settings.ingest_folder).list_sources()
     return await _run_batch(sources)
@@ -254,7 +257,9 @@ async def ingest_upload(
     }
 
     if dry_run:
-        preview_result = run_ingest_preview(settings.ingest_folder)
+        preview_result = await asyncio.to_thread(
+            run_ingest_preview, settings.ingest_folder
+        )
         response_data["dry_run_preview"] = preview_result
     elif auto_run:
         job_data = await _run_batch(saved_files)
@@ -280,4 +285,180 @@ def reset_gdrive_state() -> dict:
     return {
         "status": "success",
         "message": f"Đã xóa {deleted} keys Redis tracking GDrive",
+    }
+
+
+@router.get(
+    "/files",
+    status_code=status.HTTP_200_OK,
+    summary="Danh sách các file trong thư mục inbox (bao gồm file tạm OpenWebUI & file tải lên manual)",
+    description=(
+        "Quét toàn bộ thư mục INGEST_FOLDER và trả về thông tin danh sách các file, "
+        "kích thước, thời gian sửa đổi cùng tên nguồn (source path)."
+    ),
+)
+def list_inbox_files(
+    folder: str | None = Query(
+        default=None,
+        description="Lọc file thuộc thư mục con cụ thể (vd: openwebui, manual, gdrive, s3, email, telegram)",
+    ),
+) -> dict:
+    archive_roots = [
+        ("", Path(settings.ingest_folder).resolve()),
+        ("telegram", Path(settings.telegram_archive_dir).resolve()),
+        ("email", Path(settings.email_archive_dir).resolve()),
+        ("s3", Path(settings.s3_archive_dir).resolve()),
+    ]
+
+    files_info = []
+    for prefix, root_path in archive_roots:
+        if not root_path.exists():
+            continue
+        for p in sorted(root_path.rglob("*")):
+            if not p.is_file() or p.name == ".gitkeep" or p.name.startswith("."):
+                continue
+            try:
+                rel_sub = str(p.relative_to(root_path))
+            except ValueError:
+                continue
+            rel_path = f"{prefix}/{rel_sub}" if prefix else rel_sub
+            if folder and not rel_path.startswith(f"{folder}/"):
+                continue
+
+            stat = p.stat()
+            display_name = p.name
+            if rel_path.startswith("openwebui/") and "_" in display_name:
+                parts = display_name.split("_", 1)
+                if len(parts[0]) in (32, 36):
+                    display_name = parts[1]
+
+            if prefix:
+                parent_folder = f"{prefix}/{p.parent.relative_to(root_path)}" if p.parent != root_path else prefix
+            else:
+                parent_folder = str(p.parent.relative_to(root_path)) if p.parent != root_path else "root"
+
+            files_info.append(
+                {
+                    "source": rel_path,
+                    "filename": p.name,
+                    "display_name": display_name,
+                    "folder": parent_folder,
+                    "size_bytes": stat.st_size,
+                    "modified_at": stat.st_mtime,
+                }
+            )
+    return {"total": len(files_info), "files": files_info}
+
+
+@router.delete(
+    "/files",
+    status_code=status.HTTP_200_OK,
+    summary="Xóa file tải lên khỏi disk và xóa vector tương ứng khỏi Qdrant",
+    description=(
+        "Xóa 1 file hoặc toàn bộ file trong thư mục con thuộc mọi nguồn "
+        "(inbox, openwebui, manual, gdrive, s3, email, telegram) khỏi disk "
+        "và gọi QdrantClient().delete_by_source để đồng bộ xóa toàn bộ vector trên Qdrant."
+    ),
+)
+def delete_inbox_file(
+    source: str | None = Query(
+        default=None,
+        description="Đường dẫn tương đối của file cần xóa (vd: openwebui/abc.pdf hoặc email/uid/doc.pdf)",
+    ),
+    folder: str | None = Query(
+        default=None,
+        description="Xóa toàn bộ file thuộc nguồn/thư mục (vd: openwebui, manual, gdrive, email, s3, telegram)",
+    ),
+) -> dict:
+    from app.clients.qdrant_client import QdrantClient
+
+    inbox_root = Path(settings.ingest_folder).resolve()
+    qdrant = QdrantClient()
+    deleted_files = []
+
+    def _resolve_source(src: str) -> tuple[Path, Path]:
+        for prefix in ("telegram/", "email/", "s3/"):
+            if src.startswith(prefix):
+                key = prefix.rstrip("/")
+                root = Path(getattr(settings, f"{key}_archive_dir")).resolve()
+                return root, (root / src[len(prefix):]).resolve()
+        return inbox_root, (inbox_root / src).resolve()
+
+    if source:
+        root_path, target_path = _resolve_source(source)
+        if root_path not in target_path.parents and target_path != root_path:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Đường dẫn file không hợp lệ (path traversal error).",
+            )
+        if target_path.exists() and target_path.is_file():
+            target_path.unlink()
+
+        # Với Google Drive, đồng thời xóa luôn bản lưu ở vị trí thứ 2 (data/gdrive archive) nếu có
+        if source.startswith("gdrive/"):
+            gdrive_archive_root = Path(settings.gdrive_archive_dir).resolve()
+            alt_path = (gdrive_archive_root / source[len("gdrive/"):]).resolve()
+            if gdrive_archive_root in alt_path.parents and alt_path.exists() and alt_path.is_file():
+                alt_path.unlink()
+
+        try:
+            qdrant.delete_by_source(source)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("Lỗi khi xóa vector Qdrant cho source '%s': %s", source, exc)
+        deleted_files.append(source)
+
+    elif folder:
+        archive_map = {
+            "telegram": Path(settings.telegram_archive_dir).resolve(),
+            "email": Path(settings.email_archive_dir).resolve(),
+            "s3": Path(settings.s3_archive_dir).resolve(),
+        }
+        if folder in archive_map:
+            root_path = archive_map[folder]
+            folder_path = root_path
+            prefix_name = folder
+        else:
+            root_path = inbox_root
+            folder_path = (inbox_root / folder).resolve()
+            prefix_name = ""
+
+        if root_path not in folder_path.parents and folder_path != root_path:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Thư mục không hợp lệ.",
+            )
+        if folder_path.exists() and folder_path.is_dir():
+            for p in sorted(folder_path.rglob("*")):
+                if p.is_file():
+                    rel_sub = str(p.relative_to(root_path))
+                    rel_source = f"{prefix_name}/{rel_sub}" if prefix_name else rel_sub
+                    p.unlink()
+                    try:
+                        qdrant.delete_by_source(rel_source)
+                    except Exception as exc:  # noqa: BLE001
+                        logger.warning(
+                            "Lỗi khi xóa vector Qdrant cho source '%s': %s",
+                            rel_source,
+                            exc,
+                        )
+                    deleted_files.append(rel_source)
+
+        # Với Google Drive, nếu xóa toàn bộ folder='gdrive' thì dọn sạch cả vị trí thứ 2 (data/gdrive archive)
+        if folder == "gdrive":
+            gdrive_archive_root = Path(settings.gdrive_archive_dir).resolve()
+            if gdrive_archive_root.exists() and gdrive_archive_root.is_dir():
+                for p in sorted(gdrive_archive_root.rglob("*")):
+                    if p.is_file():
+                        p.unlink()
+
+    else:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Cần truyền tham số query 'source' hoặc 'folder'.",
+        )
+
+    return {
+        "status": "success",
+        "deleted_count": len(deleted_files),
+        "deleted_files": deleted_files,
     }
