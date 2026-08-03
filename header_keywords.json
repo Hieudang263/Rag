@@ -1,0 +1,46 @@
+{
+  "description": "Cấu hình từ khóa và quy tắc nhận diện tiêu đề cho Heading Service (normalize_markdown_headers). Bạn có thể thêm/xóa từ khóa tại đây mà không cần sửa code Python.",
+  "glued_prefixes": [
+    "Chương",
+    "Bài",
+    "Phần",
+    "Mục",
+    "Điều",
+    "Khoản",
+    "Câu",
+    "Phụ lục",
+    "Tài liệu",
+    "Kết luận",
+    "Tổng quan"
+  ],
+  "level1_keywords": [
+    "Bài tập lớn",
+    "Tài liệu tham khảo",
+    "Kết luận",
+    "Mục lục",
+    "Lời nói đầu",
+    "Lời mở đầu",
+    "Tổng quan",
+    "Phụ lục"
+  ],
+  "level1_numbered_keywords": [
+    "Chương",
+    "Phần"
+  ],
+  "level1_prefixes": [
+    "Kính gửi",
+    "Danh sách",
+    "Thông báo",
+    "Quyết định",
+    "Báo cáo",
+    "Thư mời",
+    "Biên bản",
+    "Hợp đồng"
+  ],
+  "custom_patterns": [],
+  "enable_roman_numerals": true,
+  "enable_numbered_headings": true,
+  "enable_letter_headings": true,
+  "max_length_glued": 80,
+  "max_length_header": 100
+}

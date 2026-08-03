@@ -25,6 +25,7 @@ class Settings:
     chunk_size: int = int(os.getenv("CHUNK_SIZE", "1000"))
     chunk_overlap: int = int(os.getenv("CHUNK_OVERLAP", "150"))
     chunk_strategy: str = os.getenv("CHUNK_STRATEGY", "recursive")
+    header_keywords_path: str = os.getenv("HEADER_KEYWORDS_PATH", "header_keywords.json")
 
     # --- Vector ---
     vector_size: int = int(os.getenv("VECTOR_SIZE", "768"))
@@ -67,6 +68,7 @@ class Settings:
     bm25_avgdl: float = float(os.getenv("BM25_AVGDL", "256"))
 
     # --- Ingestion ---
+    data_dir: str = os.getenv("DATA_DIR", "/app/data")
     ingest_folder: str = os.getenv("INGEST_FOLDER", "/app/data/inbox")
 
     # --- Google Drive Sync ---
@@ -264,6 +266,9 @@ class Settings:
         for o in os.getenv("CORS_ORIGINS", "").split(",")
         if o.strip()
     )
+
+    # --- Admin Authentication ---
+    admin_password: str = os.getenv("ADMIN_PASSWORD", "admin")
 
     def __post_init__(self):
         if self.chunk_overlap >= self.chunk_size:

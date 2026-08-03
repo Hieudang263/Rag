@@ -10,10 +10,12 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import shutil
+import uuid
 from pathlib import Path
 from typing import Annotated
 
-from fastapi import APIRouter, File, HTTPException, Query, UploadFile, status
+from fastapi import APIRouter, File, Header, HTTPException, Query, UploadFile, status
 
 from app.clients.kafka_client import kafka_producer
 
@@ -79,15 +81,20 @@ def chunk_document(body: ChunkRequest) -> ChunkResponse:
     ),
 )
 async def ingest_run(
+    folder: str | None = Query(
+        default=None,
+        description="Thư mục cần quét và nạp liệu. Mặc định là toàn bộ thư mục data/ (bao gồm inbox, gdrive, s3, email, telegram).",
+    ),
     dry_run: bool = Query(
         default=False,
         description="Nếu true, trả về ước tính xem trước mà không ghi vào Qdrant.",
     ),
 ) -> dict:
+    target_folder = folder or settings.data_dir
     if dry_run:
-        return await asyncio.to_thread(run_ingest_preview, dry_run=True)
+        return await asyncio.to_thread(run_ingest_preview, target_folder, True)
 
-    sources = FolderReader(settings.ingest_folder).list_sources()
+    sources = FolderReader(target_folder).list_sources()
     return await _run_batch(sources)
 
 
@@ -228,6 +235,39 @@ async def ingest_upload(
     ),
 ) -> dict:
     """Tải lên file vào `settings.ingest_folder / manual` rồi tuỳ chọn nạp/dry_run."""
+    if dry_run:
+        tmp_dir = Path(settings.ingest_folder) / ".dryrun_tmp" / str(uuid.uuid4())
+        tmp_dir.mkdir(parents=True, exist_ok=True)
+        saved_files = []
+        try:
+            for f in files:
+                if not f.filename:
+                    continue
+                safe_name = Path(f.filename).name
+                if not safe_name:
+                    continue
+                dest_path = tmp_dir / safe_name
+                content = await f.read()
+                dest_path.write_bytes(content)
+                saved_files.append(f"manual/{safe_name}")
+
+            if not saved_files:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail="Không có file hợp lệ nào được tải lên cho dry run.",
+                )
+
+            preview_result = await asyncio.to_thread(
+                run_ingest_preview, tmp_dir, True
+            )
+            return {
+                "message": f"Đã chạy kiểm tra thử cho {len(saved_files)} file thành công.",
+                "uploaded_files": saved_files,
+                "dry_run_preview": preview_result,
+            }
+        finally:
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+
     inbox_dir = Path(settings.ingest_folder) / "manual"
     inbox_dir.mkdir(parents=True, exist_ok=True)
 
@@ -256,12 +296,7 @@ async def ingest_upload(
         "uploaded_files": saved_files,
     }
 
-    if dry_run:
-        preview_result = await asyncio.to_thread(
-            run_ingest_preview, settings.ingest_folder
-        )
-        response_data["dry_run_preview"] = preview_result
-    elif auto_run:
+    if auto_run:
         job_data = await _run_batch(saved_files)
         response_data["job"] = job_data
 
@@ -305,6 +340,7 @@ def list_inbox_files(
 ) -> dict:
     archive_roots = [
         ("", Path(settings.ingest_folder).resolve()),
+        ("gdrive", Path(settings.gdrive_archive_dir).resolve()),
         ("telegram", Path(settings.telegram_archive_dir).resolve()),
         ("email", Path(settings.email_archive_dir).resolve()),
         ("s3", Path(settings.s3_archive_dir).resolve()),
@@ -350,6 +386,33 @@ def list_inbox_files(
     return {"total": len(files_info), "files": files_info}
 
 
+@router.post(
+    "/verify-admin",
+    status_code=status.HTTP_200_OK,
+    summary="Xác thực mật khẩu admin",
+    description="Kiểm tra mật khẩu admin có hợp lệ trước khi thực hiện hành động nhạy cảm (như mở link Cloud hoặc xóa file).",
+)
+def verify_admin_password(
+    password: str | None = Query(default=None, description="Mật khẩu admin qua query"),
+    x_admin_password: str | None = Header(
+        default=None,
+        alias="X-Admin-Password",
+        description="Mật khẩu admin qua Header",
+    ),
+    authorization: str | None = Header(default=None),
+) -> dict:
+    provided_password = password or x_admin_password
+    if not provided_password and authorization and authorization.startswith("Bearer "):
+        provided_password = authorization[len("Bearer "):].strip()
+
+    if provided_password != settings.admin_password:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Mật khẩu xác nhận không hợp lệ hoặc chưa được cung cấp.",
+        )
+    return {"status": "ok", "message": "Mật khẩu hợp lệ."}
+
+
 @router.delete(
     "/files",
     status_code=status.HTTP_200_OK,
@@ -369,15 +432,38 @@ def delete_inbox_file(
         default=None,
         description="Xóa toàn bộ file thuộc nguồn/thư mục (vd: openwebui, manual, gdrive, email, s3, telegram)",
     ),
+    password: str | None = Query(
+        default=None,
+        description="Mật khẩu admin xác nhận xóa file (hoặc qua header X-Admin-Password)",
+    ),
+    x_admin_password: str | None = Header(
+        default=None,
+        alias="X-Admin-Password",
+        description="Mật khẩu admin xác nhận xóa file qua Header",
+    ),
+    authorization: str | None = Header(
+        default=None,
+        description="Bearer token (mật khẩu admin)",
+    ),
 ) -> dict:
     from app.clients.qdrant_client import QdrantClient
+
+    provided_password = password or x_admin_password
+    if not provided_password and authorization and authorization.startswith("Bearer "):
+        provided_password = authorization[len("Bearer "):].strip()
+
+    if provided_password != settings.admin_password:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Mật khẩu xác nhận xóa không hợp lệ hoặc chưa được cung cấp.",
+        )
 
     inbox_root = Path(settings.ingest_folder).resolve()
     qdrant = QdrantClient()
     deleted_files = []
 
     def _resolve_source(src: str) -> tuple[Path, Path]:
-        for prefix in ("telegram/", "email/", "s3/"):
+        for prefix in ("gdrive/", "telegram/", "email/", "s3/"):
             if src.startswith(prefix):
                 key = prefix.rstrip("/")
                 root = Path(getattr(settings, f"{key}_archive_dir")).resolve()
@@ -394,12 +480,11 @@ def delete_inbox_file(
         if target_path.exists() and target_path.is_file():
             target_path.unlink()
 
-        # Với Google Drive, đồng thời xóa luôn bản lưu ở vị trí thứ 2 (data/gdrive archive) nếu có
+        # Xóa thêm bản sao ở vị trí thứ 2 (nếu có ở cả data/inbox lẫn data/gdrive)
         if source.startswith("gdrive/"):
-            gdrive_archive_root = Path(settings.gdrive_archive_dir).resolve()
-            alt_path = (gdrive_archive_root / source[len("gdrive/"):]).resolve()
-            if gdrive_archive_root in alt_path.parents and alt_path.exists() and alt_path.is_file():
-                alt_path.unlink()
+            inbox_alt = (inbox_root / source).resolve()
+            if inbox_root in inbox_alt.parents and inbox_alt.exists() and inbox_alt.is_file():
+                inbox_alt.unlink()
 
         try:
             qdrant.delete_by_source(source)
@@ -409,6 +494,7 @@ def delete_inbox_file(
 
     elif folder:
         archive_map = {
+            "gdrive": Path(settings.gdrive_archive_dir).resolve(),
             "telegram": Path(settings.telegram_archive_dir).resolve(),
             "email": Path(settings.email_archive_dir).resolve(),
             "s3": Path(settings.s3_archive_dir).resolve(),

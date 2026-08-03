@@ -107,6 +107,12 @@ export default function Dashboard() {
   const [jobsExpanded, setJobsExpanded] = useState(false);
   const [openJob, setOpenJob] = useState<string | null>(null);
   const [jobFiles, setJobFiles] = useState<Record<string, JobFile[]>>({});
+  const [confirmModal, setConfirmModal] = useState<{
+    isOpen: boolean;
+    title: string;
+    message: string;
+    onConfirm: () => void;
+  } | null>(null);
   const ws = useRef<WebSocket | null>(null);
   // Cho phép cleanup chặn vòng reconnect sau khi component unmount.
   const shouldReconnect = useRef(true);
@@ -255,27 +261,30 @@ export default function Dashboard() {
 
   // ── LocalStorage persistence & clear callbacks ──────────────────────────────
   useEffect(() => {
-    try {
-      const savedSourceLogs = localStorage.getItem('hoibantron_source_logs');
-      if (savedSourceLogs) {
-        const parsed = JSON.parse(savedSourceLogs);
-        if (parsed && typeof parsed === 'object') setSourceLogs(parsed);
-      }
-      const savedDocuments = localStorage.getItem('hoibantron_documents');
-      if (savedDocuments) {
-        const parsed = JSON.parse(savedDocuments);
-        if (parsed && typeof parsed === 'object') {
-          setDocuments((prev) => ({ ...parsed, ...prev }));
+    const timer = setTimeout(() => {
+      try {
+        const savedSourceLogs = localStorage.getItem('hoibantron_source_logs');
+        if (savedSourceLogs) {
+          const parsed = JSON.parse(savedSourceLogs);
+          if (parsed && typeof parsed === 'object') setSourceLogs(parsed);
         }
-      }
-      const savedRagTraces = localStorage.getItem('hoibantron_rag_traces');
-      if (savedRagTraces) {
-        const parsed = JSON.parse(savedRagTraces);
-        if (Array.isArray(parsed) && parsed.length > 0) {
-          setRagTraces((prev) => (prev.length === 0 ? parsed : prev));
+        const savedDocuments = localStorage.getItem('hoibantron_documents');
+        if (savedDocuments) {
+          const parsed = JSON.parse(savedDocuments);
+          if (parsed && typeof parsed === 'object') {
+            setDocuments((prev) => ({ ...parsed, ...prev }));
+          }
         }
-      }
-    } catch {}
+        const savedRagTraces = localStorage.getItem('hoibantron_rag_traces');
+        if (savedRagTraces) {
+          const parsed = JSON.parse(savedRagTraces);
+          if (Array.isArray(parsed) && parsed.length > 0) {
+            setRagTraces((prev) => (prev.length === 0 ? parsed : prev));
+          }
+        }
+      } catch {}
+    }, 0);
+    return () => clearTimeout(timer);
   }, []);
 
   useEffect(() => {
@@ -301,28 +310,40 @@ export default function Dashboard() {
   }, [ragTraces]);
 
   const clearIngestionLogs = useCallback(() => {
-    if (!window.confirm("Bạn có chắc muốn xóa toàn bộ lịch sử log và cache tab Data Ingestion?")) return;
-    try {
-      localStorage.removeItem('hoibantron_source_logs');
-      localStorage.removeItem('hoibantron_documents');
-    } catch {}
-    setSourceLogs({
-      inbox: [],
-      gdrive: [],
-      s3: [],
-      email: [],
-      telegram: [],
+    setConfirmModal({
+      isOpen: true,
+      title: "Xác nhận xóa Logs & Cache Tab Data",
+      message: "Bạn có chắc muốn xóa toàn bộ lịch sử log và cache tab Data Ingestion?",
+      onConfirm: () => {
+        try {
+          localStorage.removeItem('hoibantron_source_logs');
+          localStorage.removeItem('hoibantron_documents');
+        } catch {}
+        setSourceLogs({
+          inbox: [],
+          gdrive: [],
+          s3: [],
+          email: [],
+          telegram: [],
+        });
+        setDocuments({});
+      },
     });
-    setDocuments({});
   }, []);
 
-  const clearRagTraces = useCallback(async () => {
-    if (!window.confirm("Bạn có chắc muốn xóa toàn bộ lịch sử RAG Logs cả trên màn hình và trong CSDL?")) return;
-    try {
-      await fetch(`${API_BASE}/rag/traces`, { method: 'DELETE' });
-      localStorage.removeItem('hoibantron_rag_traces');
-    } catch {}
-    setRagTraces([]);
+  const clearRagTraces = useCallback(() => {
+    setConfirmModal({
+      isOpen: true,
+      title: "Xác nhận xóa Lịch sử RAG Logs",
+      message: "Bạn có chắc muốn xóa toàn bộ lịch sử RAG Logs cả trên màn hình và trong CSDL?",
+      onConfirm: async () => {
+        try {
+          await fetch(`${API_BASE}/rag/traces`, { method: 'DELETE' });
+          localStorage.removeItem('hoibantron_rag_traces');
+        } catch {}
+        setRagTraces([]);
+      },
+    });
   }, []);
 
   useEffect(() => {
@@ -1014,6 +1035,54 @@ export default function Dashboard() {
           >
             <InboxFileManager apiBase={API_BASE} />
           </motion.div>
+        )}
+
+        {/* Custom Confirmation Modal */}
+        {confirmModal?.isOpen && (
+          <div className="fixed inset-0 bg-slate-900/60 backdrop-blur-sm z-50 flex items-center justify-center p-4 animate-fadeIn">
+            <div className="bg-white rounded-2xl shadow-2xl max-w-md w-full p-6 border border-slate-200 space-y-5">
+              <div className="flex items-center justify-between border-b border-slate-100 pb-3">
+                <h3 className="text-base font-bold text-slate-800 flex items-center gap-2">
+                  <span>⚠️</span>
+                  <span>{confirmModal.title}</span>
+                </h3>
+                <button
+                  onClick={() => setConfirmModal(null)}
+                  className="text-slate-400 hover:text-slate-600 font-bold"
+                >
+                  ✕
+                </button>
+              </div>
+
+              <div className="text-xs text-slate-600 space-y-2">
+                <p className="font-semibold text-slate-700 text-sm">
+                  {confirmModal.message}
+                </p>
+                <p className="text-slate-500">
+                  Hành động này sẽ xóa vĩnh viễn dữ liệu khỏi bộ nhớ cục bộ và cơ sở dữ liệu. Không thể hoàn tác sau khi thực hiện.
+                </p>
+              </div>
+
+              <div className="flex items-center justify-end gap-2.5 pt-2">
+                <button
+                  onClick={() => setConfirmModal(null)}
+                  className="px-4 py-2 text-xs font-bold bg-slate-100 hover:bg-slate-200 text-slate-700 rounded-xl transition"
+                >
+                  Hủy bỏ
+                </button>
+                <button
+                  onClick={() => {
+                    confirmModal.onConfirm();
+                    setConfirmModal(null);
+                  }}
+                  className="px-4 py-2 text-xs font-bold bg-red-600 hover:bg-red-700 text-white rounded-xl shadow-md transition flex items-center gap-1.5"
+                >
+                  <span>🗑️</span>
+                  <span>Xác nhận xóa</span>
+                </button>
+              </div>
+            </div>
+          </div>
         )}
 
       </main>

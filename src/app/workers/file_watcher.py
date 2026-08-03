@@ -42,7 +42,10 @@ class _Handler(FileSystemEventHandler):
         self._loop = loop
 
     def _dispatch(self, path: str, change_type: ChangeType) -> None:
-        if Path(path).suffix.lower() not in SUPPORTED_EXTENSIONS:
+        p = Path(path)
+        if any(part.startswith(".") for part in p.parts):
+            return  # bỏ qua file/thư mục ẩn (vd .dryrun_tmp, .gitkeep...)
+        if p.suffix.lower() not in SUPPORTED_EXTENSIONS:
             return  # bỏ qua file tạm/không hỗ trợ (rclone .partial...)
         self._loop.call_soon_threadsafe(self._on_event, path, change_type)
 

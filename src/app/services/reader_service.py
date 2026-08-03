@@ -57,6 +57,8 @@ class FolderReader:
         for path in sorted(self.folder.rglob("*")):
             if not (path.is_file() and path.suffix.lower() in SUPPORTED_EXTENSIONS):
                 continue
+            if any(part.startswith(".") for part in path.relative_to(self.folder).parts):
+                continue
             source = str(path.relative_to(self.folder))
             try:
                 content = self._read_content(path, source)
