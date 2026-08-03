@@ -26,6 +26,7 @@ import { PipelineFlow } from '@/components/PipelineFlow';
 import { SourceLogRow, SourceLogEntry } from '@/components/SourceLogRow';
 import { ThemeToggle } from '@/components/ThemeToggle';
 import AnimatedBackground from "@/components/AnimatedBackground";
+import { GlassModeToggle } from '@/components/GlassModeToggle';
 export interface RagTraceEvent {
   event_type: 'rag_trace';
   timestamp: number;
@@ -179,6 +180,7 @@ export default function Dashboard() {
 
           <div className="flex items-center gap-3">
             <ThemeToggle />
+            <GlassModeToggle />
             <div className="flex items-center gap-2 px-3.5 py-1.5 rounded border border-line bg-panel">
               <Radio className={`w-3.5 h-3.5 ${isConnected ? 'text-mark-green' : 'text-mark-red'}`} />
               <span className="text-[11px] font-mono font-semibold text-ink">

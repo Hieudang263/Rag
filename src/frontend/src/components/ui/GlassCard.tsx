@@ -21,12 +21,12 @@ export function GlassCard({ className, children, ...props }: GlassCardProps) {
       whileHover={{ y: -2 }}
       transition={{ type: "spring", stiffness: 300, damping: 30 }}
       className={cn(
-        "blueprint-panel border-beam-container relative rounded-lg p-6 overflow-hidden",
-        "bg-panel border border-line",
-        "shadow-[0_1px_2px_rgba(28,36,48,0.06)] hover:shadow-[0_6px_20px_rgba(28,36,48,0.08)]",
-        "transition-shadow duration-300",
-        className
-      )}
+  "blueprint-panel border-beam-container glass-toggle-target relative rounded-lg p-6 overflow-hidden",
+  "bg-panel border border-line",
+  "shadow-[0_1px_2px_rgba(28,36,48,0.06)] hover:shadow-[0_6px_20px_rgba(28,36,48,0.08)]",
+  "transition-shadow duration-300",
+  className
+)}
       {...props}
     >
       <div className="border-beam" />

@@ -53,14 +53,14 @@ export function SourceLogRow({ source, logs, isActive }: SourceLogRowProps) {
       layout
       animate={{ scale: isActive ? 1.004 : 1 }}
       transition={{ duration: 0.2 }}
-      className={`blueprint-panel flex flex-col md:flex-row rounded-lg border overflow-hidden transition-colors duration-300 ${
+      className={`blueprint-panel glass-toggle-target flex flex-col md:flex-row rounded-lg border overflow-hidden transition-colors duration-300 ${
         isActive
           ? "bg-panel border-mark-amber shadow-[0_0_0_1px_var(--color-mark-amber)]"
           : "bg-panel border-line"
       }`}
     >
       {/* Khối nhận dạng nguồn — bề rộng cố định để 5 hàng thẳng cột với nhau */}
-      <div className="w-full md:w-60 shrink-0 p-4 md:border-r border-line bg-paper/60 flex md:flex-col md:justify-center items-center md:items-start gap-3 md:gap-1.5">
+      <div className="w-full md:w-60 shrink-0 p-4 md:border-r border-line bg-paper/60 glass-toggle-inner flex md:flex-col md:justify-center items-center md:items-start gap-3 md:gap-1.5">
         <div className="flex items-center gap-2">
           <span className="flex items-center justify-center w-8 h-8 rounded border border-line bg-panel text-ink-soft">
             {source.icon}
