@@ -48,6 +48,110 @@ def _normalize(text: str) -> str:
     return unicodedata.normalize("NFC", text).strip()
 
 
+_DOCX_HEADING_RE = re.compile(r"^heading([1-9])$")
+
+
+def _docx_heading_level(para) -> int | None:
+    """Trả cấp tiêu đề (1..6) đọc từ style paragraph; ``None`` nếu là text thường.
+
+    Word ghi sẵn cấp tiêu đề vào XML (``w:pStyle``), nên đây là dữ liệu thật do chính
+    công cụ soạn thảo tạo ra — không phải suy đoán từ nội dung như regex từ khóa.
+    Kiểm tra cả ``style.name`` ("Heading 1") lẫn ``style.style_id`` ("Heading1") vì
+    tùy bản Word / ngôn ngữ giao diện mà trường nào có giá trị.
+    """
+    try:
+        style = para.style
+    except Exception:  # noqa: BLE001 - style hỏng/thiếu trong file lỗi
+        return None
+    if style is None:
+        return None
+    for raw in (getattr(style, "name", ""), getattr(style, "style_id", "")):
+        if not raw:
+            continue
+        key = str(raw).replace(" ", "").replace("-", "").lower()
+        if key == "title":
+            return 1
+        matched = _DOCX_HEADING_RE.match(key)
+        if matched:
+            return min(int(matched.group(1)), 6)
+    return None
+
+
+def _pdf_outline_by_page(reader: PdfReader) -> dict[int, list[tuple[int, str]]]:
+    """Đọc cây bookmark của PDF → ``{chỉ số trang: [(cấp, tiêu đề), ...]}``.
+
+    PDF xuất từ Word/LaTeX gần như luôn kèm cây bookmark — đó là cấu trúc tiêu đề
+    thật do công cụ tạo file ghi ra. Trả ``{}`` nếu PDF không có outline hoặc outline
+    hỏng, để caller thoái lui về cách cũ.
+    """
+    result: dict[int, list[tuple[int, str]]] = {}
+
+    def walk(items, level: int) -> None:
+        for item in items:
+            if isinstance(item, list):
+                walk(item, level + 1)
+                continue
+            try:
+                page_idx = reader.get_destination_page_number(item)
+                title = _normalize(str(item.title))
+            except Exception:  # noqa: BLE001 - bookmark trỏ đích không hợp lệ
+                continue
+            if title and page_idx is not None and page_idx >= 0:
+                result.setdefault(page_idx, []).append((min(level, 6), title))
+
+    try:
+        walk(reader.outline, 1)
+    except Exception as exc:  # noqa: BLE001
+        logger.debug("Không đọc được outline PDF: %s", exc)
+        return {}
+    return result
+
+
+def _pymupdf4llm_pages(path: Path, expected_pages: int) -> list[str] | None:
+    """Trích PDF thành Markdown theo từng trang bằng ``pymupdf4llm``.
+
+    Dùng ``IdentifyHeaders`` — quét cỡ chữ toàn tài liệu để tự suy ra cấp tiêu đề
+    (``#``..``####``) — thay vì đoán qua danh sách từ khóa. Cách này không phụ thuộc
+    ngôn ngữ tài liệu (tiếng Việt/Anh/định dạng lạ đều chạy được như nhau).
+
+    QUAN TRỌNG: ``pymupdf4llm`` kéo theo gói ``pymupdf-layout`` (model layout ML,
+    dùng ONNX) và MẶC ĐỊNH bật model đó. Ta chủ động tắt bằng ``use_layout(False)``
+    ngay sau khi import để chỉ dùng heuristic cỡ chữ nhẹ — không tải/chạy thêm model
+    nào, đúng yêu cầu không tốn thêm tài nguyên.
+
+    Trả ``None`` nếu thư viện không dùng được, file lỗi, hoặc kết quả không khớp số
+    trang mong đợi — caller khi đó thoái lui về nhánh pypdf/outline sẵn có.
+    """
+    try:
+        import pymupdf4llm
+
+        pymupdf4llm.use_layout(False)
+        page_dicts = pymupdf4llm.to_markdown(str(path), page_chunks=True)
+    except (
+        Exception
+    ) as exc:  # noqa: BLE001 - thư viện lỗi/thiếu → thoái lui, không raise
+        logger.debug(
+            "pymupdf4llm không xử lý được '%s': %s → dùng pypdf", path.name, exc
+        )
+        return None
+
+    if len(page_dicts) != expected_pages:
+        logger.debug(
+            "pymupdf4llm trả %d trang khác pypdf (%d trang) cho '%s' → dùng pypdf",
+            len(page_dicts),
+            expected_pages,
+            path.name,
+        )
+        return None
+
+    md_pages = [_normalize(d.get("text", "") or "") for d in page_dicts]
+    md_pages = [p for p in md_pages if p]  # bỏ trang rỗng, khớp contract của pypdf
+    if not md_pages:
+        return None
+    logger.info("'%s': dùng pymupdf4llm (cỡ chữ) để nhận diện tiêu đề PDF", path.name)
+    return md_pages
+
+
 def parse_pdf(path: str | Path) -> list[str]:
     """
     Trích text từ PDF text-based bằng pypdf.
@@ -73,7 +177,9 @@ def parse_pdf(path: str | Path) -> list[str]:
     words = " ".join(blocks).split()
     is_garbled = (
         bool(words)
-        and (sum(1 for w in words if re.search(r"[a-zA-Z]\d|\d[a-zA-Z]", w)) / len(words))
+        and (
+            sum(1 for w in words if re.search(r"[a-zA-Z]\d|\d[a-zA-Z]", w)) / len(words)
+        )
         > 0.08
     )
     if not blocks or (is_garbled and settings.ocr_enabled):
@@ -91,7 +197,34 @@ def parse_pdf(path: str | Path) -> list[str]:
             path.name,
         )
         return []
-    return blocks
+
+    # Tầng 1: PDF text-based hợp lệ (không scan, không rác) → tăng cường bằng
+    # pymupdf4llm, quét cỡ chữ toàn tài liệu để tự nhận diện tiêu đề (không phụ
+    # thuộc từ khóa ngôn ngữ, không cần model layout ML nặng — xem ghi chú trong
+    # _pymupdf4llm_pages). Đây là nhánh chính cho việc gắn tiêu đề PDF.
+    enhanced = _pymupdf4llm_pages(path, expected_pages=len(pages))
+    if enhanced is not None:
+        return enhanced
+
+    # Tầng 0 (fallback): pymupdf4llm không dùng được → thử cây bookmark PDF, nếu có.
+    outline = _pdf_outline_by_page(reader)
+    if not outline:
+        return blocks
+
+    marked: list[str] = []
+    for idx, page_text in enumerate(pages):
+        if not page_text:
+            continue
+        heads = "".join(
+            f"{'#' * level} {title}\n\n" for level, title in outline.get(idx, [])
+        )
+        marked.append(f"{heads}{page_text}" if heads else page_text)
+    logger.info(
+        "'%s': dùng cây bookmark PDF cho %d tiêu đề (bỏ qua regex)",
+        path.name,
+        sum(len(v) for v in outline.values()),
+    )
+    return marked
 
 
 def parse_image(path: str | Path) -> list[str]:
@@ -116,12 +249,14 @@ def parse_docx(path: str | Path) -> list[str]:
     """
     Trích text từ DOCX bằng python-docx.
 
-    Flatten heading/bullet/paragraph và cả text trong bảng thành các block text phẳng.
+    Paragraph mang style ``Heading N`` / ``Title`` được phát ra kèm tiền tố Markdown
+    (``#``..``######``) đọc thẳng từ XML của Word; các paragraph còn lại và text trong
+    bảng giữ nguyên dạng phẳng.
 
     Returns
     -------
-    list[str]: mỗi phần tử là một paragraph / cell bảng không rỗng (đã NFC-normalize).
-    Trả ``[]`` nếu file không có text.
+    list[str]: mỗi phần tử là một paragraph / cell bảng không rỗng (đã NFC-normalize),
+    riêng tiêu đề có tiền tố ``#``. Trả ``[]`` nếu file không có text.
 
     Raises
     ------
@@ -135,10 +270,24 @@ def parse_docx(path: str | Path) -> list[str]:
         raise ParserError(f"Không đọc được DOCX '{path.name}': {exc}") from exc
 
     blocks: list[str] = []
+    heading_count = 0
     for para in doc.paragraphs:
         text = _normalize(para.text)
-        if text:
+        if not text:
+            continue
+        # Tầng 0: cấp tiêu đề lấy thẳng từ style Word, không đoán từ nội dung.
+        level = _docx_heading_level(para)
+        if level:
+            heading_count += 1
+            blocks.append(f"{'#' * level} {text}")
+        else:
             blocks.append(text)
+    if heading_count:
+        logger.info(
+            "'%s': dùng style Word cho %d tiêu đề (bỏ qua regex)",
+            path.name,
+            heading_count,
+        )
     for table in doc.tables:
         for row in table.rows:
             for cell in row.cells:

@@ -333,6 +333,26 @@ class IngestWorker:
             logger.warning("Không xóa được file gốc '%s': %s", target, exc)
 
     def _process_doc(self, source: str, content: str, identity: dict) -> dict:
+        def _emit_step(step: str, message: str, chunks_count: int) -> None:
+            # Nguồn hiển thị (gdrive/s3/email/telegram/inbox) được
+            # _publish_pipeline_update suy ra từ tiền tố source, không cần
+            # truyền connector vào đây.
+            self._publish_pipeline_update(
+                file_path=source,
+                status="processing",
+                step=step,
+                stage="Processing",
+                message=message,
+                chunks_count=chunks_count,
+            )
+            if step == "indexing":
+                # Đúng lúc process_document_file vừa qdrant_client.upsert() xong.
+                self._publish_qdrant_log(
+                    file_path=source,
+                    stage="Upsert",
+                    message=f"Upsert {chunks_count} điểm cho '{source}'",
+                )
+
         return process_document_file(
             source=source,
             content=content,
@@ -343,6 +363,7 @@ class IngestWorker:
             chunk_overlap=settings.chunk_overlap,
             chunk_strategy=settings.chunk_strategy,
             dry_run=False,
+            on_step=_emit_step,
         )
 
     async def _process_with_retry(self, event: FileIngestEvent) -> dict:
@@ -456,6 +477,34 @@ class IngestWorker:
         except Exception as exc:  # noqa: BLE001
             logger.warning("Lỗi phát update pipeline vào Redis: %s", exc)
 
+    @staticmethod
+    def _publish_qdrant_log(file_path: str, stage: str, message: str) -> None:
+        """Log RIÊNG cho thao tác ghi/xóa vector Qdrant — cạnh log của các nguồn
+        thu thập (inbox/gdrive/s3/email/telegram) trên dashboard.
+
+        Gắn ``event_type: "qdrant_log"`` để frontend chỉ đẩy vào cột log
+        ``sourceLogs['qdrant']``, KHÔNG đụng map ``documents`` (đường đã có sẵn
+        ``_publish_pipeline_update`` step=indexing lo việc đó) — tránh 1 lần
+        upsert bị đếm thành 2 document trên dashboard.
+        """
+        try:
+            import time
+
+            payload = {
+                "event_type": "qdrant_log",
+                "file_path": file_path,
+                "filename": Path(file_path).name if file_path else "unknown",
+                "status": "ok",
+                "stage": stage,
+                "message": message,
+                "timestamp": time.time(),
+            }
+            job_store.redis.publish(
+                "pipeline_updates", json.dumps(payload, ensure_ascii=False)
+            )
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("Lỗi phát log Qdrant vào Redis: %s", exc)
+
     async def _process_one(self, msg: Any) -> bool:
         """Xử lý 1 message, KHÔNG commit. Trả ``True`` nếu AN TOÀN để commit (đã nạp
         xong hoặc đã chủ động đẩy DLQ), ``False`` nếu gặp lỗi NGOÀI dự kiến (Kafka/DLQ
@@ -500,6 +549,11 @@ class IngestWorker:
             if event.change_type == ChangeType.REMOVED:
                 await asyncio.to_thread(self.qdrant.delete_by_source, event.source_path)
                 logger.info("Đã xóa vector của '%s' (removed).", event.source_path)
+                self._publish_qdrant_log(
+                    file_path=event.source_path,
+                    stage="Delete",
+                    message=f"Xóa vector của '{event.source_path}'",
+                )
                 await asyncio.to_thread(self._delete_archived_file, event)
                 if event.connector == "telegram":
                     await asyncio.to_thread(

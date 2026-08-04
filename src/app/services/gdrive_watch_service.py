@@ -201,7 +201,9 @@ class GDriveWatchService:
 
         try:
             start_token = (
-                self.service.changes().getStartPageToken().execute()["startPageToken"]
+                self.service.changes()
+                .getStartPageToken(supportsAllDrives=True)
+                .execute()["startPageToken"]
             )
             self.redis.set(_PAGE_TOKEN_KEY, start_token)
 
@@ -216,7 +218,14 @@ class GDriveWatchService:
                 "token": token,
             }
             resp = (
-                self.service.changes().watch(pageToken=start_token, body=body).execute()
+                self.service.changes()
+                .watch(
+                    pageToken=start_token,
+                    body=body,
+                    supportsAllDrives=True,
+                    includeItemsFromAllDrives=True,
+                )
+                .execute()
             )
             self.redis.hset(
                 _CHANNEL_KEY,
@@ -306,6 +315,8 @@ class GDriveWatchService:
                 .list(
                     pageToken=page_token,
                     spaces="drive",
+                    supportsAllDrives=True,
+                    includeItemsFromAllDrives=True,
                     fields=(
                         "nextPageToken, newStartPageToken, "
                         "changes(fileId, removed, file(id, name, parents, trashed, "

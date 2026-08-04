@@ -5,12 +5,22 @@ cần commit file nhị phân vào repo.
 
 from __future__ import annotations
 
-from pathlib import Path
+import os
 
-import pytest
-from docx import Document as DocxDocument
-from PIL import Image as PILImage
-from pypdf import PdfWriter
+# Tắt Semantic Response Cache cho toàn bộ unit test, TRƯỚC khi app.core.config
+# được import (Settings đọc env ngay lúc khởi tạo class).
+# Lý do: cache cần Ollama (embed câu hỏi) + Qdrant. Chạy test ngoài Docker thì
+# OLLAMA_URL trỏ tới hostname 'ollama' không resolve được, và DNS lookup hỏng
+# tốn ~10s mà timeout tầng HTTP KHÔNG cắt được (getaddrinfo là call blocking) —
+# đủ để kéo suite từ ~26s lên ~4 phút. Test nào cần cache thì bật lại tường minh.
+os.environ.setdefault("SEMANTIC_CACHE_ENABLED", "false")
+
+from pathlib import Path  # noqa: E402
+
+import pytest  # noqa: E402
+from docx import Document as DocxDocument  # noqa: E402
+from PIL import Image as PILImage  # noqa: E402
+from pypdf import PdfWriter  # noqa: E402
 
 PDF_SAMPLE_TEXT = "Hello Parser Test PDF 123"
 DOCX_PARAGRAPHS = [

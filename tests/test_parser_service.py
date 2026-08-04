@@ -155,3 +155,132 @@ def test_normalize_unicode_nfc():
     # Chuỗi NFD dài hơn chuỗi NFC vì dùng dấu tổ hợp rời
     assert len(normalized) < len(nfd_text)
     assert unicodedata.is_normalized("NFC", normalized)
+
+
+# ---------------------------------------------------------------------------
+# Tầng 0 — đọc cấu trúc file đã ghi sẵn, không đoán từ nội dung
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture
+def styled_docx(tmp_path: Path) -> Path:
+    """DOCX dùng style Heading thật của Word.
+
+    Cố ý chọn tiêu đề KHÔNG chứa từ khóa tiếng Việt ("Chương", "Điều"...) và
+    KHÔNG đánh số, để chứng minh cấp tiêu đề đến từ style chứ không từ regex.
+    """
+    from docx import Document as DocxDocument
+
+    path = tmp_path / "styled.docx"
+    doc = DocxDocument()
+    doc.add_paragraph("Zebra Configuration Notes", style="Heading 1")
+    doc.add_paragraph("Nội dung phần một nói về cấu hình chung của hệ thống.")
+    doc.add_paragraph("Widget Calibration", style="Heading 2")
+    doc.add_paragraph("Nội dung phần hai mô tả cách hiệu chỉnh thiết bị đo.")
+    doc.save(str(path))
+    return path
+
+
+def test_parse_docx_reads_heading_style(styled_docx: Path):
+    """Cấp tiêu đề đọc từ style Word → phát ra tiền tố Markdown tương ứng."""
+    blocks = parse_docx(styled_docx)
+
+    assert "# Zebra Configuration Notes" in blocks
+    assert "## Widget Calibration" in blocks
+    # Văn bản thường không bị gắn '#'
+    assert "Nội dung phần một nói về cấu hình chung của hệ thống." in blocks
+
+
+def test_docx_heading_level_ignores_normal_paragraph(styled_docx: Path):
+    """Paragraph thường trả None; paragraph Heading trả đúng cấp."""
+    from docx import Document as DocxDocument
+
+    from app.services.parser_service import _docx_heading_level
+
+    doc = DocxDocument(str(styled_docx))
+    levels = [_docx_heading_level(p) for p in doc.paragraphs if p.text.strip()]
+
+    assert levels == [1, None, 2, None]
+
+
+def test_pdf_outline_headings_used_when_present(monkeypatch, sample_pdf: Path):
+    """PDF có bookmark, pymupdf4llm không dùng được → tiêu đề lấy từ outline
+    (Tầng 0), gắn vào đúng trang.
+
+    pymupdf4llm bị vô hiệu hoá ở đây để cô lập nhánh fallback outline —
+    hành vi khi pymupdf4llm hoạt động bình thường được kiểm tra riêng ở
+    ``test_parse_pdf_pymupdf4llm_detects_headings_by_font_size``.
+    """
+    fake_pages = [
+        SimpleNamespace(extract_text=lambda: "Noi dung trang mot day du chu nghia."),
+        SimpleNamespace(extract_text=lambda: "Noi dung trang hai day du chu nghia."),
+    ]
+    fake_reader = SimpleNamespace(
+        pages=fake_pages,
+        outline=[
+            SimpleNamespace(title="Zebra Configuration Notes"),
+            [SimpleNamespace(title="Widget Calibration")],
+        ],
+        get_destination_page_number=lambda dest: (
+            0 if dest.title == "Zebra Configuration Notes" else 1
+        ),
+    )
+    monkeypatch.setattr(parser_service, "PdfReader", lambda p: fake_reader)
+    monkeypatch.setattr(parser_service, "settings", SimpleNamespace(ocr_enabled=False))
+    monkeypatch.setattr(
+        parser_service, "_pymupdf4llm_pages", lambda p, expected_pages: None
+    )
+
+    blocks = parse_pdf(sample_pdf)
+
+    assert blocks[0].startswith("# Zebra Configuration Notes\n\n")
+    assert blocks[1].startswith("## Widget Calibration\n\n")
+
+
+def test_pdf_without_outline_unchanged(monkeypatch, sample_pdf: Path):
+    """PDF không có bookmark, pymupdf4llm không dùng được → giữ nguyên hành vi
+    pypdf gốc, không thêm '#'."""
+    fake_pages = [
+        SimpleNamespace(extract_text=lambda: "Noi dung trang mot day du chu nghia.")
+    ]
+    fake_reader = SimpleNamespace(
+        pages=fake_pages,
+        outline=[],
+        get_destination_page_number=lambda dest: 0,
+    )
+    monkeypatch.setattr(parser_service, "PdfReader", lambda p: fake_reader)
+    monkeypatch.setattr(parser_service, "settings", SimpleNamespace(ocr_enabled=False))
+    monkeypatch.setattr(
+        parser_service, "_pymupdf4llm_pages", lambda p, expected_pages: None
+    )
+
+    blocks = parse_pdf(sample_pdf)
+
+    assert blocks == ["Noi dung trang mot day du chu nghia."]
+
+
+def test_parse_pdf_pymupdf4llm_detects_headings_by_font_size(tmp_path: Path):
+    """Tầng 1: PDF thật (không mock) có 1 dòng cỡ chữ lớn → pymupdf4llm tự nhận
+    diện đó là tiêu đề và gắn '#', dùng cỡ chữ chứ không phải danh sách từ khóa.
+
+    Tiêu đề cố tình không khớp bất kỳ pattern nào trong header_keywords.json
+    (không phải "Chương/Điều/Phần...", không đánh số) để chứng minh việc nhận
+    diện không dựa vào từ khóa.
+    """
+    import fitz
+
+    path = tmp_path / "font_heading.pdf"
+    doc = fitz.open()
+    page = doc.new_page()
+    page.insert_text((72, 72), "Zebra Configuration Notes", fontsize=20)
+    page.insert_text(
+        (72, 110),
+        "Day la doan van ban binh thuong mo ta chi tiet cac buoc cau hinh he thong.",
+        fontsize=10,
+    )
+    doc.save(str(path))
+    doc.close()
+
+    blocks = parse_pdf(path)
+
+    assert any(b.startswith("# Zebra Configuration Notes") for b in blocks)

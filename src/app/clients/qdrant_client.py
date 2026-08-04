@@ -16,6 +16,7 @@ from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
 from app.core.config import settings
+from app.services.corpus_version import bump_corpus_version
 
 logger = logging.getLogger(__name__)
 
@@ -51,10 +52,21 @@ def make_doc_id(source: str) -> str:
 class QdrantClient:
     """Client đơn giản để ensure collection và upsert points."""
 
-    def __init__(self) -> None:
+    def __init__(self, collection: str | None = None) -> None:
         self.base_url = settings.qdrant_url
-        self.collection = settings.collection_name
+        # ``collection`` cho phép trỏ sang collection phụ (vd semantic cache);
+        # mặc định là collection tài liệu chính.
+        self.collection = collection or settings.collection_name
         self.vector_size = settings.vector_size
+
+    def _bump_corpus_version_if_primary(self) -> None:
+        """Bump corpus_version CHỈ khi thao tác trên collection tài liệu chính.
+
+        Collection phụ (semantic cache) ghi vào liên tục; nếu cũng bump thì mỗi
+        lần lưu 1 câu trả lời sẽ tự làm mất hiệu lực toàn bộ cache vừa lưu.
+        """
+        if self.collection == settings.collection_name:
+            bump_corpus_version()
 
     def _request(self, method: str, path: str, body: dict | None = None) -> dict:
         url = f"{self.base_url}{path}"
@@ -115,6 +127,35 @@ class QdrantClient:
                         f"Qdrant failed to create index {field_name}: {index_exc}"
                     ) from index_exc
 
+    def ensure_dense_collection(self) -> None:
+        """Tạo collection CHỈ có dense vector (không sparse BM25, không payload
+        index), idempotent. Dùng cho collection phụ như semantic cache — nơi chỉ
+        cần tìm theo độ tương đồng cosine, không cần hybrid search."""
+        try:
+            self._request("GET", f"/collections/{self.collection}")
+            return
+        except HTTPError as exc:
+            if exc.code != 404:
+                raise RuntimeError(f"Qdrant get collection failed: {exc}") from exc
+        except URLError as exc:
+            raise RuntimeError(f"Qdrant unreachable: {exc.reason}") from exc
+
+        try:
+            self._request(
+                "PUT",
+                f"/collections/{self.collection}",
+                {
+                    "vectors": {
+                        DENSE_VECTOR_NAME: {
+                            "size": self.vector_size,
+                            "distance": "Cosine",
+                        }
+                    }
+                },
+            )
+        except (HTTPError, URLError) as exc:
+            raise RuntimeError(f"Qdrant create collection failed: {exc}") from exc
+
     def count_points(self) -> int:
         """Đếm tổng số điểm vector (dùng cho /metrics/basic)."""
         try:
@@ -144,6 +185,8 @@ class QdrantClient:
                 )
         except (HTTPError, URLError) as exc:
             raise RuntimeError(f"Qdrant upsert failed: {exc}") from exc
+        # Nội dung corpus vừa đổi -> vô hiệu hoá Semantic Response Cache.
+        self._bump_corpus_version_if_primary()
 
     @staticmethod
     def _point_to_dict(p: QdrantPoint) -> dict:
@@ -276,6 +319,8 @@ class QdrantClient:
             raise RuntimeError(f"Qdrant delete failed: {exc}") from exc
         except URLError as exc:
             raise RuntimeError(f"Qdrant unreachable: {exc.reason}") from exc
+        # Nội dung corpus vừa đổi -> vô hiệu hoá Semantic Response Cache.
+        self._bump_corpus_version_if_primary()
 
     def _set_payload_by_filter(self, filter_body: dict, payload: dict) -> None:
         try:
@@ -370,6 +415,8 @@ class QdrantClient:
             logger.debug("Qdrant delete_by_doc_id ignore HTTP error: %s", exc)
         except URLError as exc:
             raise RuntimeError(f"Qdrant unreachable: {exc.reason}") from exc
+        # Nội dung corpus có thể vừa đổi -> vô hiệu hoá Semantic Response Cache.
+        self._bump_corpus_version_if_primary()
 
     def get_all_sources(self, prefix: str = "") -> set[str]:
         """Lấy tất cả các unique source_file (kể cả alias) hiện có trong Qdrant
@@ -459,16 +506,26 @@ class QdrantClient:
 
         return resp.get("result", {}).get("points", [])
 
-    def search_dense(self, vector: list[float], top_k: int) -> list[dict]:
-        """Tìm top-k theo dense vector (cosine). Mỗi điểm: id/score/payload."""
-        return self._query(
-            {
-                "query": vector,
-                "using": DENSE_VECTOR_NAME,
-                "limit": top_k,
-                "with_payload": True,
-            }
-        )
+    def search_dense(
+        self,
+        vector: list[float],
+        top_k: int,
+        query_filter: dict | None = None,
+    ) -> list[dict]:
+        """Tìm top-k theo dense vector (cosine). Mỗi điểm: id/score/payload.
+
+        ``query_filter``: filter Qdrant tuỳ chọn (vd semantic cache lọc theo
+        ``corpus_version`` và ``created_at`` để bỏ entry đã cũ/hết hạn).
+        """
+        body: dict[str, Any] = {
+            "query": vector,
+            "using": DENSE_VECTOR_NAME,
+            "limit": top_k,
+            "with_payload": True,
+        }
+        if query_filter:
+            body["filter"] = query_filter
+        return self._query(body)
 
     def search_sparse(self, sparse: dict[str, list], top_k: int) -> list[dict]:
         """Tìm top-k theo sparse vector BM25 (IDF áp dụng phía server).

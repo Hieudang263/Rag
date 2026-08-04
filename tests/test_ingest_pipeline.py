@@ -286,3 +286,118 @@ def test_empty_content_after_chunking_is_skipped():
     assert result["action"] == "skipped_empty"
     assert result["chunks_count"] == 0
     assert embedder.calls == 0
+
+
+# ---------------------------------------------------------------------------
+# on_step — báo tiến độ thật cho dashboard (Chunker → Embedder → Qdrant)
+# ---------------------------------------------------------------------------
+
+
+def test_on_step_emits_chunking_embedding_indexing_in_order():
+    """File mới, không dry-run → đúng 3 event, ĐÚNG THỨ TỰ, chunks_count khớp."""
+    embedder = FakeEmbedder()
+    qdrant = FakeQdrantClient(existing=None)
+    content = "Nội dung đủ dài để tạo ít nhất một chunk cho bài test." * 3
+    events: list[tuple[str, int]] = []
+
+    result = process_document_file(
+        source="a.txt",
+        content=content,
+        identity=IDENTITY_V1,
+        embedder=embedder,
+        qdrant_client=qdrant,
+        on_step=lambda step, message, chunks_count: events.append((step, chunks_count)),
+        **COMMON_KWARGS,
+    )
+
+    steps = [s for s, _ in events]
+    assert steps == ["chunking", "embedding", "indexing"]
+    # chunking/embedding báo trước số chunk SẼ xử lý; indexing báo số điểm THẬT
+    # đã ghi — cả hai phải khớp result["chunks_count"] vì không skip/dedup nào.
+    assert all(c == result["chunks_count"] for _, c in events)
+
+
+def test_on_step_not_called_on_dry_run():
+    """dry_run=True không ghi Qdrant thật → không được báo bước 'indexing' giả."""
+    embedder = FakeEmbedder()
+    qdrant = FakeQdrantClient(existing=None)
+    content = "Nội dung đủ dài để tạo ít nhất một chunk cho bài test." * 3
+    events: list[str] = []
+
+    process_document_file(
+        source="a.txt",
+        content=content,
+        identity=IDENTITY_V1,
+        embedder=embedder,
+        qdrant_client=qdrant,
+        dry_run=True,
+        on_step=lambda step, message, chunks_count: events.append(step),
+        **COMMON_KWARGS,
+    )
+
+    # chunking/embedding vẫn xảy ra thật (dry-run vẫn embed để estimate), nhưng
+    # 'indexing' — bước ghi Qdrant — không được phát vì không hề ghi.
+    assert events == ["chunking", "embedding"]
+
+
+def test_on_step_not_called_when_skipped_duplicate():
+    """File trùng hệt (skipped_duplicate) → return sớm trước cả chunking, không
+    event nào được phát."""
+    embedder = FakeEmbedder()
+    qdrant = FakeQdrantClient(existing={"content_hash": "hash-v1", "doc_id": "d1"})
+    events: list[str] = []
+
+    result = process_document_file(
+        source="a.txt",
+        content="bất kỳ",
+        identity=IDENTITY_V1,
+        embedder=embedder,
+        qdrant_client=qdrant,
+        on_step=lambda step, message, chunks_count: events.append(step),
+        **COMMON_KWARGS,
+    )
+
+    assert result["action"] == "skipped_duplicate"
+    assert events == []
+
+
+def test_on_step_none_is_default_and_safe():
+    """Không truyền on_step (mặc định None, dùng cho preview API) → không lỗi."""
+    embedder = FakeEmbedder()
+    qdrant = FakeQdrantClient(existing=None)
+    content = "Nội dung đủ dài để tạo ít nhất một chunk cho bài test." * 3
+
+    result = process_document_file(
+        source="a.txt",
+        content=content,
+        identity=IDENTITY_V1,
+        embedder=embedder,
+        qdrant_client=qdrant,
+        **COMMON_KWARGS,
+    )
+
+    assert result["status"] == "ok"
+
+
+def test_on_step_exception_does_not_break_ingest():
+    """Callback báo tiến độ tự lỗi (vd Redis publish sập) KHÔNG được làm hỏng
+    luồng ingest chính — best-effort."""
+    embedder = FakeEmbedder()
+    qdrant = FakeQdrantClient(existing=None)
+    content = "Nội dung đủ dài để tạo ít nhất một chunk cho bài test." * 3
+
+    def _boom(step: str, message: str, chunks_count: int) -> None:
+        raise RuntimeError("Redis sập")
+
+    result = process_document_file(
+        source="a.txt",
+        content=content,
+        identity=IDENTITY_V1,
+        embedder=embedder,
+        qdrant_client=qdrant,
+        on_step=_boom,
+        **COMMON_KWARGS,
+    )
+
+    assert result["status"] == "ok"
+    assert len(qdrant.upserted_points) == result["chunks_count"]

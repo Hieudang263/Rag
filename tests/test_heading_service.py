@@ -1,10 +1,11 @@
 import json
 from pathlib import Path
+
 from app.services.heading_service import (
     HeadingService,
+    get_heading_config,
     normalize_markdown_headers,
     reload_heading_config,
-    get_heading_config,
 )
 
 

@@ -94,7 +94,10 @@ def test_smart_header_splitting():
     )
     docs4 = chunker.split(text4, source="chapter.txt")
     assert docs4[0].metadata.get("section_title") == "Chương 1:"
-    assert "Tổng quan tài liệu Tài liệu này trình bày các định nghĩa" in docs4[0].page_content
+    assert (
+        "Tổng quan tài liệu Tài liệu này trình bày các định nghĩa"
+        in docs4[0].page_content
+    )
 
     # 5. Long story paragraph with glued numbered title (Tam Quốc Diễn Nghĩa thời @ format)
     text5 = (
@@ -106,3 +109,36 @@ def test_smart_header_splitting():
     assert docs5[0].metadata.get("section_title") == "3. Anh ta là th ợ đóng đai thùng"
     assert "Kh ổng Dung xuất thân từ giảng vi ên đại học" in docs5[0].page_content
 
+
+def test_chunking_skips_regex_when_markdown_heading_already_present():
+    """Khi parser đã gắn '#' thật (style DOCX / bookmark PDF), chunker dùng thẳng
+    tiêu đề đó thay vì chạy lại normalize_markdown_headers() bằng regex từ khóa.
+
+    Tiêu đề dưới đây cố tình KHÔNG khớp bất kỳ pattern nào trong
+    header_keywords.json (không phải "Chương/Điều/Phần...", không đánh số) —
+    nếu chunker vẫn nhận ra section_title đúng nghĩa là nó tin vào dấu '#' có sẵn,
+    không phải đoán qua regex.
+    """
+    chunker = LangChainMultiChunker(chunk_size=500, chunk_overlap=50)
+
+    text = (
+        "# Zebra Configuration Notes\n\n"
+        "Nội dung phần một nói về cấu hình chung của hệ thống giám sát.\n\n"
+        "## Widget Calibration\n\n"
+        "Nội dung phần hai mô tả cách hiệu chỉnh thiết bị đo lường."
+    )
+    docs = chunker.split(text, source="styled.txt")
+
+    section_titles = {d.metadata.get("section_title") for d in docs}
+    assert "Zebra Configuration Notes" in section_titles
+    assert "Zebra Configuration Notes > Widget Calibration" in section_titles
+
+
+def test_chunking_still_uses_regex_when_no_markdown_heading():
+    """Văn bản thuần (không có '#' sẵn, vd nhánh OCR) vẫn thoái lui về regex cũ."""
+    chunker = LangChainMultiChunker(chunk_size=500, chunk_overlap=50)
+
+    text = "2.1. Cấu trúc hệ thống Hệ thống bao gồm 3 thành phần chính."
+    docs = chunker.split(text, source="ocr.txt")
+
+    assert docs[0].metadata.get("section_title") == "2.1. Cấu trúc hệ thống"

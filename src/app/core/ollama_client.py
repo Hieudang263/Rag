@@ -32,10 +32,16 @@ class OllamaClient:
         endpoint: str,
         payload: dict[str, Any],
         max_retries: int = 5,
+        timeout: float | None = None,
     ) -> dict[str, Any]:
         """
         Gọi REST API của Ollama (vd: /api/generate, /api/embeddings).
         Có sẵn Exponential Backoff nếu gặp lỗi mạng hoặc 5xx.
+
+        ``timeout``: ghi đè timeout cho riêng lượt gọi này (giây). ``None`` =
+        dùng timeout mặc định của client dùng chung. Caller làm việc TUỲ CHỌN
+        (vd tra semantic cache) nên truyền giá trị nhỏ để không kéo dài độ trễ
+        của mọi request khi Ollama không phản hồi.
 
         Returns
         -------
@@ -49,7 +55,10 @@ class OllamaClient:
 
         for attempt in range(max_retries + 1):
             try:
-                resp = _http_client.post(url, json=payload)
+                if timeout is None:
+                    resp = _http_client.post(url, json=payload)
+                else:
+                    resp = _http_client.post(url, json=payload, timeout=timeout)
                 resp.raise_for_status()
                 return resp.json()
             except httpx.HTTPError as exc:

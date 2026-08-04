@@ -4,6 +4,16 @@ Heading Service
 Module chuyên biệt xử lý nhận diện và chuẩn hóa tiêu đề (heading) trong văn bản
 theo cấu hình từ khóa động từ file JSON (header_keywords.json), giúp dễ dàng
 thêm / xóa / tùy chỉnh quy tắc tiêu đề mà không cần can thiệp vào code chunking.
+
+VAI TRÒ — FALLBACK, không phải nguồn tiêu đề chính:
+  Khi tài liệu ghi sẵn cấu trúc thật, ``parser_service`` đã gắn ``#`` trực tiếp
+  trước khi văn bản tới đây:
+    - DOCX: đọc style Word (``Heading 1``..``Heading 6``, ``Title``).
+    - PDF: đọc cây bookmark, hoặc quét cỡ chữ toàn tài liệu qua ``pymupdf4llm``.
+  ``chunking_service.split()`` chỉ gọi ``normalize_markdown_headers()`` ở đây khi
+  văn bản đầu vào KHÔNG có sẵn dấu ``#`` nào — tức nhánh OCR (ảnh/PDF scan), CSV,
+  hoặc text nhập tay không có cấu trúc. Regex từ khóa tiếng Việt là lựa chọn hợp
+  lý duy nhất cho các nhánh đó vì không còn metadata cấu trúc nào để đọc lại.
 """
 
 from __future__ import annotations
@@ -18,7 +28,9 @@ from typing import Any
 
 logger = logging.getLogger(__name__)
 
-UPPER_VN_PATTERN = r"[A-ZÀÁÂÃÈÉÊÌÍÒÓÔÕÙÚÝĂĐĨŨƠƯẠẢẤẦẨẪẬẮẰẲẴẶẸẺẼẾỀỂỄỆỈỊỌỎỐỒỔỖỘỚỜỞỠỢỤỦỨỪỬỮỰỲỴỶỸ]"
+UPPER_VN_PATTERN = (
+    r"[A-ZÀÁÂÃÈÉÊÌÍÒÓÔÕÙÚÝĂĐĨŨƠƯẠẢẤẦẨẪẬẮẰẲẴẶẸẺẼẾỀỂỄỆỈỊỌỎỐỒỔỖỘỚỜỞỠỢỤỦỨỪỬỮỰỲỴỶỸ]"
+)
 
 # Cấu hình mặc định phòng trường hợp không tìm thấy hoặc lỗi file header_keywords.json
 DEFAULT_HEADING_CONFIG: dict[str, Any] = {
@@ -168,7 +180,7 @@ class HeadingService:
             try:
                 mtime = path.stat().st_mtime
                 if force or self._config_file != path or mtime != self._last_mtime:
-                    with open(path, "r", encoding="utf-8") as f:
+                    with open(path, encoding="utf-8") as f:
                         loaded = json.load(f)
                     # Gộp cấu hình từ JSON với cấu hình mặc định (đảm bảo đầy đủ khoá)
                     new_config = dict(DEFAULT_HEADING_CONFIG)
@@ -250,12 +262,20 @@ class HeadingService:
                         continue
 
             # 1. Từ khóa cấu trúc lớn -> Cấp 1 (#)
-            if self._level1_regex and self._level1_regex.match(stripped) and len(stripped) <= max_len_header:
+            if (
+                self._level1_regex
+                and self._level1_regex.match(stripped)
+                and len(stripped) <= max_len_header
+            ):
                 out_lines.append(f"# {stripped}")
                 continue
 
             # 2. Số La Mã: "I. ", "II. ", ... -> Cấp 1 (#)
-            if enable_roman and self._roman_regex.match(stripped) and len(stripped) <= max_len_header:
+            if (
+                enable_roman
+                and self._roman_regex.match(stripped)
+                and len(stripped) <= max_len_header
+            ):
                 out_lines.append(f"# {stripped}")
                 continue
 
@@ -270,7 +290,11 @@ class HeadingService:
                     continue
 
             # 4. Tiêu đề dạng chữ cái "a) ", "b) ", "c) " hoặc "a. ", "b. " -> Cấp 2 (##)
-            if enable_letter and self._letter_regex.match(stripped) and len(stripped) <= max_len_header:
+            if (
+                enable_letter
+                and self._letter_regex.match(stripped)
+                and len(stripped) <= max_len_header
+            ):
                 out_lines.append(f"## {stripped}")
                 continue
 

@@ -8,13 +8,21 @@ from app.services.rag_service import RagService
 
 @pytest.fixture
 def rag_service():
+    # PHẢI dùng `yield` chứ không `return`: `return` bên trong `with` thoát
+    # context manager ngay khi fixture trả về, khiến patch settings hết hiệu lực
+    # trước cả khi test chạy — test sẽ đọc settings THẬT và gọi mạng thật.
     with patch("app.services.rag_service.settings") as mock_settings:
         mock_settings.ollama_url = "http://localhost:11434"
         mock_settings.model_name = "llama3"
         mock_settings.top_k = 5
         mock_settings.rag_min_score = 0.5
-        service = RagService()
-        return service
+        # Cần thiết vì _min_score_threshold() đọc 2 field này tại call-time;
+        # thiếu thì MagicMock lọt vào phép so sánh số và ném TypeError.
+        mock_settings.reranker_type = "none"
+        mock_settings.rag_min_rerank_score = 0.5
+        # Unit test này nhắm đường sinh câu trả lời, không phải Semantic Cache.
+        mock_settings.semantic_cache_enabled = False
+        yield RagService()
 
 
 def test_estimate_token_count(rag_service):

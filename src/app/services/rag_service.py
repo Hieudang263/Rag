@@ -9,9 +9,11 @@ from app.clients.qdrant_client import QdrantClient
 from app.core.config import settings
 from app.core.http_client import HttpClientManager
 from app.core.ollama_client import OllamaClient
+from app.services.embedding_service import OllamaEmbedder
 from app.services.evaluation_service import record_interaction
 from app.services.multi_query_service import MultiQueryService
 from app.services.reranker import apply_rerank
+from app.services.semantic_cache_service import SemanticCacheService
 
 logger = logging.getLogger(__name__)
 
@@ -82,6 +84,32 @@ class RagService:
 
         return await asyncio.to_thread(_sync_search)
 
+    async def _embed_question(self, question: str) -> list[float]:
+        """Embed câu hỏi để tra Semantic Response Cache (chạy trong threadpool).
+
+        Đây là lượt gọi model EMBEDDING (rẻ), không phải lượt sinh text. Trả
+        ``[]`` nếu lỗi — caller coi như cache miss và chạy pipeline bình thường.
+
+        Tra cache là việc TUỲ CHỌN nên chạy với ngân sách chặt: 1 lượt gọi duy
+        nhất (``max_retries=0``) và timeout ngắn. Nếu không thì khi Ollama sập,
+        backoff mặc định (5 lần) cộng hàng chục giây vào MỌI câu hỏi — biến một
+        tối ưu tốc độ thành nguyên nhân gây chậm.
+        """
+
+        def _sync_embed() -> list[float]:
+            return OllamaEmbedder().embed(
+                question,
+                is_query=True,
+                max_retries=0,
+                timeout=settings.semantic_cache_embed_timeout,
+            )
+
+        try:
+            return await asyncio.to_thread(_sync_embed)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("Không embed được câu hỏi cho semantic cache: %s", exc)
+            return []
+
     def _estimate_token_count(self, text: str) -> int:
         if not text:
             return 0
@@ -91,7 +119,7 @@ class RagService:
         self,
         history: list[dict] | None,
         max_tokens: int = MAX_CONTEXT_TOKENS,
-        reserve_ratio: float = 0.6,
+        reserve_ratio: float = 0.8,
     ) -> list[dict] | None:
         """Cắt history theo TOKEN (giữ lượt mới nhất), chừa >=60% budget cho chunk RAG.
         Cap theo SỐ MESSAGE (chat_window_size) là không đủ — 1 message đơn lẻ có thể
@@ -268,6 +296,7 @@ class RagService:
         confidence: str,
         guardrail_blocked: bool = False,
         multi_query_used: bool = True,
+        cache_hit: bool = False,
     ) -> None:
         try:
             import json
@@ -296,6 +325,9 @@ class RagService:
                 ),
                 "hybrid_enabled": settings.hybrid_enabled,
                 "multi_query_used": multi_query_used,
+                # True = trả lời lấy từ Semantic Response Cache, KHÔNG chạy
+                # retrieval/rerank/sinh text. Dashboard Tab 2 hiển thị cờ này.
+                "cache_hit": cache_hit,
             }
             payload = json.dumps(trace_data, ensure_ascii=False)
             job_store.redis.publish("pipeline_updates", payload)
@@ -356,6 +388,51 @@ class RagService:
                 0.0,
                 [],
             )
+
+        # --- Semantic Response Cache ---
+        # Đặt SAU guard "chưa có dữ liệu": không có tài liệu nào thì không cần
+        # tốn một lượt embed để tra cache.
+        # Chỉ áp dụng cho câu hỏi ĐỨNG MỘT MÌNH: khi có history, cùng một câu chữ
+        # mang nghĩa khác nhau tuỳ ngữ cảnh hội thoại nên không được dùng chung.
+        cacheable = settings.semantic_cache_enabled and not history
+        cache = SemanticCacheService() if cacheable else None
+        question_embedding: list[float] = []
+        if cache is not None:
+            question_embedding = await self._embed_question(question)
+            cached = (
+                cache.lookup(question_embedding, include_footer=include_footer)
+                if question_embedding
+                else None
+            )
+            if cached:
+                latency_ms = (time.perf_counter() - guardrail_start_time) * 1000.0
+                answer = cached.get("answer", "")
+                sources = cached.get("sources", []) or []
+                confidence = cached.get("confidence", "medium")
+                cached_top_score = cached.get("top_score", 0.0)
+                self._publish_rag_trace(
+                    question=question,
+                    sub_queries=[],
+                    top_score=cached_top_score,
+                    sources=sources,
+                    answer=answer,
+                    latency_ms=latency_ms,
+                    confidence=confidence,
+                    guardrail_blocked=False,
+                    multi_query_used=False,
+                    cache_hit=True,
+                )
+                return (
+                    answer,
+                    sources,
+                    latency_ms,
+                    self.model_name,
+                    # Cache hit không tiêu tốn token sinh text nào.
+                    {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0},
+                    confidence,
+                    cached_top_score,
+                    [],
+                )
 
         retrieve_k = (
             settings.rerank_top_n if settings.reranker_type != "none" else top_k
@@ -469,7 +546,22 @@ class RagService:
             confidence=confidence,
             guardrail_blocked=False,
             multi_query_used=use_multi_query,
+            cache_hit=False,
         )
+
+        # Lưu cache cho lượt sau. Chỉ tới được đây khi đã qua guardrail (câu trả
+        # lời đủ tin cậy) — các nhánh "không có dữ liệu" / "điểm quá thấp" đều đã
+        # return sớm ở trên, nên không bao giờ đóng băng một câu trả lời tồi.
+        if cache is not None and question_embedding:
+            cache.store(
+                question=question,
+                embedding=question_embedding,
+                answer=answer,
+                sources=sources,
+                confidence=confidence,
+                top_score=top_score,
+                include_footer=include_footer,
+            )
 
         return (
             answer,

@@ -13,12 +13,11 @@ interface PipelineFlowProps {
 type NodeId = "inbox" | "parser" | "chunker" | "embedder" | "qdrant";
 
 /**
- * Backend chỉ phát 3 giá trị `step`: `read_and_parse` (đang đọc), `indexing`
- * (đã nạp xong Qdrant) và `completed` (đã xóa vector). Không có event riêng cho
- * chunking/embedding — chúng nằm gọn bên trong bước `indexing`. Vì vậy:
- *   - đang ở `read_and_parse` → in-flight tại Parser;
- *   - đã `indexing`/`completed` → đã ĐI QUA cả 5 node (cumulative).
- * Nhờ tách in-flight khỏi cumulative, luồng không tắt ngóm khi ingest xong.
+ * Backend phát step THẬT theo tiến độ pipeline: `queued` → `read_and_parse` →
+ * `chunking` → `embedding` → `indexing` → `completed` (xóa vector). Mỗi step
+ * in-flight sáng đúng node tương ứng — không còn giả lập "nhảy cóc" từ Parser
+ * thẳng lên Qdrant. Tách in-flight khỏi cumulative để luồng không tắt ngóm khi
+ * ingest xong (done vẫn giữ lịch sử đã đi qua).
  */
 function useFlowCounts(documents: PipelineEvent[]) {
   return useMemo(() => {
@@ -39,7 +38,10 @@ function useFlowCounts(documents: PipelineEvent[]) {
 
       if (isRunning) {
         if (doc.step === "queued") inFlight.inbox++;
-        else inFlight.parser++;
+        else if (doc.step === "chunking") inFlight.chunker++;
+        else if (doc.step === "embedding") inFlight.embedder++;
+        else if (doc.step === "indexing") inFlight.qdrant++;
+        else inFlight.parser++; // read_and_parse (mặc định lúc mới bắt đầu)
         return;
       }
 

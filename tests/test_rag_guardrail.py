@@ -16,6 +16,8 @@ def rag_service(mocker):
     mock_settings.ollama_url = "http://localhost:11434"
     mock_settings.ollama_llm_model = "llama3"
     mock_settings.top_k = 5
+    # Unit test này nhắm đường sinh câu trả lời, không phải Semantic Cache.
+    mock_settings.semantic_cache_enabled = False
     return RagService()
 
 

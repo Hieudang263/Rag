@@ -43,6 +43,17 @@ _EXPORT_FORMATS = "pdf,docx,xlsx,csv"
 # vòng poll bỏ qua → giữ ngắn.
 _IN_FLIGHT_TTL_SECONDS = 600
 
+# --- Chống self-heal phát lại nhầm (nguyên nhân log lặp Processing→Skipped) ---
+# ``indexed_sources`` được chụp MỘT LẦN ở đầu compute_changes, trước khi rclone
+# lsjson chạy xong. Nếu worker upsert xong ngay trong khoảng đó, snapshot còn cũ
+# → file bị tưởng là "vắng trong Qdrant" → phát lại dù không hề đổi (TOCTOU).
+# Hai lớp chặn:
+#   1. Grace period: vừa emit xong thì KHÔNG xét self-heal (snapshot chưa tin được).
+#   2. Đếm vắng liên tiếp: phải vắng đủ nhiều vòng poll mới coi là mất thật.
+_SELFHEAL_GRACE_SECONDS = 120
+_SELFHEAL_MIN_MISSES = 2
+_SELFHEAL_MISS_TTL_SECONDS = 3600
+
 
 class _Change(NamedTuple):
     rel_path: str  # đường dẫn tương đối trong folder Drive, vd "sub/a.pdf"
@@ -58,6 +69,24 @@ class GDriveChangeDetector:
         self.redis = get_redis_client()
         self.seen_key = "gdrive:seen"
         self.qdrant = QdrantClient()
+
+    # ── Chống self-heal phát lại nhầm ────────────────────────────────────────
+    def _mark_emitted(self, rel_path: str) -> None:
+        """Đánh dấu vừa phát event cho file này (dùng làm grace period self-heal)."""
+        self.redis.setex(f"gdrive:last_emit:{rel_path}", _SELFHEAL_GRACE_SECONDS, "1")
+
+    def _recently_emitted(self, rel_path: str) -> bool:
+        return bool(self.redis.exists(f"gdrive:last_emit:{rel_path}"))
+
+    def _bump_selfheal_miss(self, rel_path: str) -> int:
+        """Tăng số vòng poll liên tiếp thấy file vắng trong Qdrant."""
+        key = f"gdrive:selfheal_miss:{rel_path}"
+        count = self.redis.incr(key)
+        self.redis.expire(key, _SELFHEAL_MISS_TTL_SECONDS)
+        return int(count)
+
+    def _clear_selfheal_miss(self, rel_path: str) -> None:
+        self.redis.delete(f"gdrive:selfheal_miss:{rel_path}")
 
     # ── Detection (blocking; gọi qua asyncio.to_thread từ scheduler) ──────────────
     def _list_remote(self) -> dict[str, str]:
@@ -133,12 +162,37 @@ class GDriveChangeDetector:
 
             if seen.get(rel) != key:
                 # File mới hoặc đổi MD5 hash -> luôn thêm vào changed
+                self._clear_selfheal_miss(rel)
                 changed.append(_Change(rel, key))
-            elif not has_running and qdrant_ok and source_path not in indexed_sources:
-                # Self-healing: không kích hoạt khi có job chạy.
-                # Kích hoạt khi qdrant_ok=True và file vắng
-                # trong Qdrant (kể cả khi indexed_sources rỗng).
-                changed.append(_Change(rel, key))
+                continue
+
+            # Từ đây: file KHÔNG đổi. Chỉ còn self-healing mới được phát lại.
+            if has_running or not qdrant_ok:
+                continue
+
+            if source_path in indexed_sources:
+                # Có mặt trong Qdrant → khoẻ mạnh, xoá bộ đếm vắng.
+                self._clear_selfheal_miss(rel)
+                continue
+
+            # Vắng trong Qdrant. Trước khi tin, loại trừ TOCTOU:
+            if self._recently_emitted(rel):
+                # Vừa phát event cho file này → snapshot indexed_sources rất có
+                # thể chụp trước lúc worker upsert xong. Bỏ qua vòng này.
+                continue
+
+            misses = self._bump_selfheal_miss(rel)
+            if misses < _SELFHEAL_MIN_MISSES:
+                # Chưa đủ số vòng liên tiếp → chờ xác nhận thêm, chưa phát.
+                continue
+
+            logger.info(
+                "Detector tự chữa lành '%s' (vắng trong Qdrant %d vòng poll liên tiếp).",
+                source_path,
+                misses,
+            )
+            self._clear_selfheal_miss(rel)
+            changed.append(_Change(rel, key))
 
         # File bị xóa trên Drive HOẶC vector mồ côi trong Qdrant
         removed_set = {rel for rel in seen if rel not in current}
@@ -155,16 +209,21 @@ class GDriveChangeDetector:
         return changed, list(removed_set)
 
     def reset_seen_state(self) -> int:
-        """Xóa toàn bộ state tracking trong Redis (gdrive:seen & gdrive:in_flight:*).
-        Dùng khi reindex hoặc buộc sync lại từ đầu."""
+        """Xóa toàn bộ state tracking trong Redis (gdrive:seen, in_flight, và state
+        chống self-heal nhầm). Dùng khi reindex hoặc buộc sync lại từ đầu."""
         deleted = 0
         try:
             if self.redis.exists(self.seen_key):
                 self.redis.delete(self.seen_key)
                 deleted += 1
-            for key in self.redis.scan_iter("gdrive:in_flight:*"):
-                self.redis.delete(key)
-                deleted += 1
+            for pattern in (
+                "gdrive:in_flight:*",
+                "gdrive:last_emit:*",
+                "gdrive:selfheal_miss:*",
+            ):
+                for key in self.redis.scan_iter(pattern):
+                    self.redis.delete(key)
+                    deleted += 1
             logger.info("Đã xóa Redis state tracking của GDrive (count=%d).", deleted)
         except Exception as exc:  # noqa: BLE001
             logger.warning("Lỗi khi reset Redis state GDrive: %s", exc)
@@ -196,8 +255,13 @@ class GDriveChangeDetector:
         # trước khi kịp gỡ cờ — trong khoảng đó mọi thay đổi của file bị vòng poll
         # bỏ qua, nên giữ ngắn (10 phút, thừa cho file lớn nhất) thay vì 1 giờ.
         self.redis.setex(
-            f"gdrive:in_flight:{change.rel_path}", _IN_FLIGHT_TTL_SECONDS, str(time.time())
+            f"gdrive:in_flight:{change.rel_path}",
+            _IN_FLIGHT_TTL_SECONDS,
+            str(time.time()),
         )
+        # Grace period: chặn self-heal phát lại file này trong lúc snapshot
+        # indexed_sources của các vòng poll kế tiếp chưa kịp phản ánh upsert.
+        self._mark_emitted(change.rel_path)
         if job_id:
             job_store.set_file_status(job_id, source, "queued")
         logger.info("Detector phát CREATED %s [set in_flight]", source)

@@ -86,7 +86,35 @@ const SOURCES = [
   { id: 's3', name: 'S3 Bucket', desc: 'LocalStack / AWS SQS', icon: '🪣', color: 'from-amber-500 to-orange-500' },
   { id: 'email', name: 'Email IMAP', desc: 'IMAP IDLE Auto Ingest', icon: '✉️', color: 'from-purple-500 to-indigo-500' },
   { id: 'telegram', name: 'Telegram Bot', desc: '@BotFather Webhook', icon: '✈️', color: 'from-pink-500 to-rose-500' },
+  // Không phải nguồn thu thập — log RIÊNG cho thao tác ghi/xoá vector Qdrant
+  // (upsert lúc ingest, delete lúc xoá file). Sự kiện của hàng này mang
+  // `event_type: 'qdrant_log'`, KHÔNG lọt vào `documents` (tránh đếm trùng ở
+  // stats/PipelineFlow) — xem nhánh xử lý riêng trong socket.onmessage.
+  { id: 'qdrant', name: 'Qdrant DB', desc: 'Vector Upsert & Delete', icon: '🗄️', color: 'from-violet-500 to-fuchsia-500' },
 ];
+
+// Trạng thái ĐÃ KẾT THÚC — chỉ những trạng thái này mới đáng lưu qua các phiên.
+const TERMINAL_STATUSES = new Set(['success', 'ok', 'skipped', 'failed']);
+
+/**
+ * Lọc bỏ document còn dở dang (`processing` / `queued`) khỏi state được lưu
+ * localStorage.
+ *
+ * `documents` là map theo file_path giữ EVENT CUỐI CÙNG. Nếu tab bị đóng giữa
+ * chừng, WebSocket rớt, hoặc backend restart ngay sau event "Processing", entry
+ * đó kẹt vĩnh viễn ở trạng thái dở dang: bộ đếm "Processing" không bao giờ về 0
+ * và node Inbox trong sơ đồ luồng sáng mãi. Trạng thái đang chạy là thông tin
+ * tức thời — phải đến từ WebSocket/backfill, không phải từ cache phiên trước.
+ */
+function keepTerminalDocuments(
+  docs: Record<string, PipelineEvent>,
+): Record<string, PipelineEvent> {
+  const kept: Record<string, PipelineEvent> = {};
+  for (const [filePath, doc] of Object.entries(docs || {})) {
+    if (doc && TERMINAL_STATUSES.has(doc.status)) kept[filePath] = doc;
+  }
+  return kept;
+}
 
 export default function Dashboard() {
   const [activeTab, setActiveTab] = useState<'ingestion' | 'rag' | 'files'>('ingestion');
@@ -97,6 +125,7 @@ export default function Dashboard() {
     s3: [],
     email: [],
     telegram: [],
+    qdrant: [],
   });
   const [activeSource, setActiveSource] = useState<string | null>(null);
   const [ragTraces, setRagTraces] = useState<RagTraceEvent[]>([]);
@@ -192,9 +221,16 @@ export default function Dashboard() {
         jobs.forEach((job, idx) => {
           const files: JobFile[] = perJobFiles[idx]?.files ?? [];
           const ts = new Date(job.created_at).getTime() / 1000;
+          // Job đã kết thúc thì KHÔNG thể còn file đang chạy thật. Nếu job chết
+          // giữa chừng, file của nó kẹt ở 'queued'/'processing' trong job_store
+          // vĩnh viễn — backfill nguyên trạng sẽ làm bộ đếm "Processing" không
+          // bao giờ về 0. Chỉ tin trạng thái dở dang khi job vẫn đang chạy.
+          const jobRunning = job.status === 'running' || job.status === 'queued';
           files.forEach((f) => {
             if (backfilled[f.filename]) return; // đã có bản mới hơn từ job trước đó
             const st = mapStatus(f.status);
+            const inFlight = st === 'processing' || st === 'queued';
+            if (inFlight && !jobRunning) return; // tàn dư của job đã kết thúc
             backfilled[f.filename] = {
               file_path: f.filename,
               filename: f.filename.split('/').pop() || f.filename,
@@ -272,7 +308,9 @@ export default function Dashboard() {
         if (savedDocuments) {
           const parsed = JSON.parse(savedDocuments);
           if (parsed && typeof parsed === 'object') {
-            setDocuments((prev) => ({ ...parsed, ...prev }));
+            // Lọc lại lúc NẠP nữa (không chỉ lúc lưu) để cache cũ — ghi trước khi
+            // có bộ lọc này — không làm kẹt bộ đếm ngay sau khi cập nhật.
+            setDocuments((prev) => ({ ...keepTerminalDocuments(parsed), ...prev }));
           }
         }
         const savedRagTraces = localStorage.getItem('hoibantron_rag_traces');
@@ -295,8 +333,10 @@ export default function Dashboard() {
 
   useEffect(() => {
     try {
-      if (Object.keys(documents).length > 0) {
-        localStorage.setItem('hoibantron_documents', JSON.stringify(documents));
+      // Chỉ lưu document đã kết thúc — xem keepTerminalDocuments().
+      const persistable = keepTerminalDocuments(documents);
+      if (Object.keys(persistable).length > 0) {
+        localStorage.setItem('hoibantron_documents', JSON.stringify(persistable));
       }
     } catch {}
   }, [documents]);
@@ -325,6 +365,7 @@ export default function Dashboard() {
           s3: [],
           email: [],
           telegram: [],
+          qdrant: [],
         });
         setDocuments({});
       },
@@ -387,6 +428,29 @@ export default function Dashboard() {
         // Check if event is RAG trace
         if (data && data.event_type === 'rag_trace') {
           setRagTraces(prev => [data, ...prev.slice(0, 19)]);
+          return;
+        }
+
+        // Log riêng cho thao tác Qdrant (upsert/delete vector) — CHỈ ghi vào
+        // sourceLogs['qdrant'], KHÔNG đụng `documents`. Sự kiện file ingestion
+        // thật (step=indexing) đã cập nhật `documents` rồi; nếu event này cũng
+        // ghi vào đó sẽ đếm trùng document ở stats/PipelineFlow.
+        if (data && data.event_type === 'qdrant_log') {
+          const timeStr = new Date((data.timestamp || Date.now() / 1000) * 1000).toLocaleTimeString();
+          const logItem: SourceLogEntry = {
+            time: timeStr,
+            filename: data.filename || (data.file_path ? data.file_path.split('/').pop() : 'Qdrant'),
+            stage: data.stage || 'Qdrant',
+            message: data.message || '',
+            status: data.status || 'ok',
+            filePath: data.file_path || '',
+          };
+          setSourceLogs(prev => ({
+            ...prev,
+            qdrant: [logItem, ...(prev.qdrant || []).slice(0, 29)]
+          }));
+          setActiveSource('qdrant');
+          setTimeout(() => setActiveSource(null), 2500);
           return;
         }
 

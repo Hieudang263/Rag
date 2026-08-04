@@ -124,9 +124,9 @@ class Scheduler:
 
         watch = GDriveWatchService()
         renew_seconds = settings.gdrive_channel_renew_hours * 3600
-        # Retry nhanh hơn nếu đăng ký lần đầu thất bại (vd tunnel chưa kịp lên),
-        # thay vì phải chờ hết cả chu kỳ gia hạn dài.
-        retry_seconds = 300
+        # Retry nhanh hơn (10s) nếu đăng ký thất bại (vd cloudflared tunnel vừa khởi tạo),
+        # thay vì phải chờ 300s.
+        retry_seconds = 10
         renew_lock = asyncio.Lock()
 
         async def _renew(reason: str) -> bool:

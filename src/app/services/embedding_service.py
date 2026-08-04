@@ -21,13 +21,24 @@ class OllamaEmbedder:
     def __init__(self) -> None:
         self.model = settings.ollama_embed_model
 
-    def embed(self, text: str, is_query: bool = False) -> list[float]:
+    def embed(
+        self,
+        text: str,
+        is_query: bool = False,
+        max_retries: int = 5,
+        timeout: float | None = None,
+    ) -> list[float]:
         """
         Gửi text đến Ollama và trả về vector embedding.
 
         Sử dụng Nomic Embed task prefixes:
         - Query: "search_query: "
         - Document: "search_document: "
+
+        ``max_retries`` / ``timeout``: mặc định giữ nguyên hành vi cũ (5 lần
+        retry, timeout chung của client). Caller làm việc TUỲ CHỌN (vd tra
+        semantic cache) nên truyền giá trị nhỏ để fail nhanh, tránh cộng thêm
+        hàng chục giây độ trễ vào mọi request khi Ollama không phản hồi.
 
         Raises
         ------
@@ -43,7 +54,12 @@ class OllamaEmbedder:
 
         payload = {"model": self.model, "prompt": prompt}
         try:
-            data = OllamaClient.call_with_retry("/api/embeddings", payload)
+            data = OllamaClient.call_with_retry(
+                "/api/embeddings",
+                payload,
+                max_retries=max_retries,
+                timeout=timeout,
+            )
             embedding: list[float] = data["embedding"]
             return embedding
         except (KeyError, RuntimeError) as exc:

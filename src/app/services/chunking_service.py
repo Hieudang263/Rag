@@ -7,6 +7,7 @@ hỗ trợ thay đổi chiến lược qua config.
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass, field
 
 from langchain_core.documents import Document
@@ -19,6 +20,9 @@ from langchain_text_splitters import (
 
 from app.services.heading_service import normalize_markdown_headers
 from app.services.text_processor import clean_extracted_text
+
+# Tiêu đề Markdown thật do parser cung cấp: đầu dòng, 1-6 dấu '#', rồi khoảng trắng.
+_HAS_MARKDOWN_HEADING_RE = re.compile(r"(?m)^\s*#{1,6}\s+\S")
 
 
 class LangChainMultiChunker:
@@ -94,14 +98,20 @@ class LangChainMultiChunker:
 
     def split(self, text: str, source: str = "") -> list[Document]:
         """
-        Chia văn bản thành danh sách Document, tự động nhận diện tiêu đề Markdown / số mục
-        và gắn tiêu đề (Contextual Prepend) vào từng chunk trên RAM.
+        Chia văn bản thành danh sách Document, tự động nhận diện tiêu đề Markdown
+        / số mục và gắn tiêu đề (Contextual Prepend) vào từng chunk trên RAM.
         """
         if not text or not text.strip():
             return []
 
-        # 1) Chuẩn hóa tiêu đề về dạng Markdown '# ' trên RAM
-        norm_text = normalize_markdown_headers(text.strip())
+        stripped = text.strip()
+        # 1) Nếu parser đã cung cấp tiêu đề thật (style Word / bookmark PDF / Markdown
+        # từ pymupdf4llm) thì dùng luôn. Chỉ đoán bằng regex từ khóa khi văn bản không
+        # mang cấu trúc nào — thực tế là nhánh OCR / text thuần.
+        if _HAS_MARKDOWN_HEADING_RE.search(stripped):
+            norm_text = stripped
+        else:
+            norm_text = normalize_markdown_headers(stripped)
 
         # 2) Kiểm tra có tiêu đề Markdown không
         if "# " in norm_text or "## " in norm_text:
@@ -125,9 +135,7 @@ class LangChainMultiChunker:
                     if k in doc.metadata and doc.metadata[k]
                 ]
                 header_prefix = (
-                    f"[Tiêu đề: {' > '.join(header_parts)}]\n\n"
-                    if header_parts
-                    else ""
+                    f"[Tiêu đề: {' > '.join(header_parts)}]\n\n" if header_parts else ""
                 )
                 sub_chunks = self._enforce_max_size(
                     self.splitter.split_text(doc.page_content)
@@ -142,9 +150,7 @@ class LangChainMultiChunker:
                     meta["source"] = source
                     if header_parts:
                         meta["section_title"] = " > ".join(header_parts)
-                    documents.append(
-                        Document(page_content=full_text, metadata=meta)
-                    )
+                    documents.append(Document(page_content=full_text, metadata=meta))
             if documents:
                 return documents
 

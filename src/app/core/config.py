@@ -25,7 +25,9 @@ class Settings:
     chunk_size: int = int(os.getenv("CHUNK_SIZE", "1000"))
     chunk_overlap: int = int(os.getenv("CHUNK_OVERLAP", "150"))
     chunk_strategy: str = os.getenv("CHUNK_STRATEGY", "recursive")
-    header_keywords_path: str = os.getenv("HEADER_KEYWORDS_PATH", "header_keywords.json")
+    header_keywords_path: str = os.getenv(
+        "HEADER_KEYWORDS_PATH", "header_keywords.json"
+    )
 
     # --- Vector ---
     vector_size: int = int(os.getenv("VECTOR_SIZE", "768"))
@@ -55,6 +57,40 @@ class Settings:
     cohere_api_key: str = os.getenv("COHERE_API_KEY", "")
     cohere_reranker_model: str = os.getenv(
         "COHERE_RERANKER_MODEL", "rerank-multilingual-v3.0"
+    )
+
+    # --- Semantic Response Cache (cache câu trả lời theo độ tương đồng câu hỏi,
+    # không phải khớp chuỗi y hệt — cache hit bỏ qua toàn bộ multi-query +
+    # retrieval + rerank + lượt sinh câu trả lời, giảm tải Ollama) ---
+    semantic_cache_enabled: bool = (
+        os.getenv("SEMANTIC_CACHE_ENABLED", "true").lower() == "true"
+    )
+    # Ngưỡng cosine để tính là "cùng câu hỏi".
+    #
+    # ĐỪNG HẠ XUỐNG nếu chưa đo lại. Số đo thực tế trên nomic-embed-text (tiếng
+    # Việt, prefix "search_query:"):
+    #   Gần y hệt (khác dấu câu/hoa thường) : 0.89 - 1.00  <- muốn HIT
+    #   Diễn đạt lại cùng ý                 : 0.70 - 0.84
+    #   LIÊN QUAN NHƯNG KHÁC NGHĨA          : 0.75 - 0.92  <- BẮT BUỘC MISS
+    #   Khác chủ đề hoàn toàn               : 0.46 - 0.58
+    # Ví dụ nguy hiểm: "Cách cài Docker trên WSL?" vs "Cách gỡ Docker trên WSL?"
+    # đạt 0.9191 — nghĩa ngược nhau nhưng rất giống về vector. Vùng "diễn đạt
+    # lại" (0.70-0.84) CHỒNG LÊN vùng "khác nghĩa", nên không có ngưỡng nào bắt
+    # được mọi câu diễn đạt lại mà vẫn an toàn. 0.95 nằm trên toàn bộ vùng nguy
+    # hiểm: chấp nhận bỏ lỡ paraphrase để không bao giờ trả lời sai câu hỏi.
+    semantic_cache_threshold: float = float(
+        os.getenv("SEMANTIC_CACHE_THRESHOLD", "0.95")
+    )
+    # TTL (giây) cho 1 entry cache, mặc định 24h. Lớp bảo vệ thứ 2 bên cạnh
+    # corpus_version — phòng trường hợp quên/lỡ tăng version ở đâu đó.
+    semantic_cache_ttl_seconds: int = int(
+        os.getenv("SEMANTIC_CACHE_TTL_SECONDS", str(24 * 3600))
+    )
+    # Trần thời gian cho lượt embed phục vụ tra cache. Tra cache là việc TUỲ
+    # CHỌN — khi Ollama chậm/không phản hồi, phải bỏ qua nhanh thay vì cộng
+    # hàng chục giây vào MỌI câu hỏi. Quá hạn = cache miss, không phải lỗi.
+    semantic_cache_embed_timeout: float = float(
+        os.getenv("SEMANTIC_CACHE_EMBED_TIMEOUT", "5")
     )
 
     # --- RAG Triad Evaluation (LLM-judge chấm điểm ngầm định kỳ) ---

@@ -69,7 +69,10 @@ class TunnelRegistrar:
             current = await _fetch_quicktunnel_url()
             if current:
                 previous = await asyncio.to_thread(self._current_stored_url)
-                if current != previous:
+                channel_exists = await asyncio.to_thread(
+                    self.redis.hexists, "gdrive:watch:channel", "id"
+                )
+                if current != previous or not channel_exists:
                     await asyncio.to_thread(self.redis.set, BASE_URL_KEY, current)
                     await asyncio.to_thread(self.redis.publish, NOTIFY_CHANNEL, current)
                     logger.info(

@@ -8,20 +8,21 @@ from fastapi import APIRouter, Query, status
 
 from app.controllers.search_controller import search_documents
 from app.core.config import settings
-from app.schemas.search import SearchResultItem
+from app.schemas.search import SearchResponse
 
 router = APIRouter(tags=["search"])
 
 
 @router.get(
     "/search",
-    response_model=list[SearchResultItem],
+    response_model=SearchResponse,
     status_code=status.HTTP_200_OK,
     summary="Tìm kiếm chunk liên quan (dense retrieval)",
     description=(
         "Embed câu truy vấn qua Ollama, tìm top-k chunk gần nhất trong Qdrant. "
-        "Kết quả sắp xếp theo score giảm dần; trả về mảng rỗng nếu chưa có "
-        "dữ liệu nào được index."
+        "Kết quả sắp xếp theo score giảm dần. Luôn trả HTTP 200; ``status`` phân "
+        "biệt rõ 'empty_corpus' (chưa index tài liệu nào) với 'no_match' (có dữ "
+        "liệu nhưng không khớp truy vấn) thay vì trả mảng rỗng im lặng như nhau."
     ),
 )
 def search(
@@ -32,6 +33,6 @@ def search(
         le=20,
         description="Số kết quả tối đa (mặc định TOP_K, tối đa 20).",
     ),
-) -> list[SearchResultItem]:
+) -> SearchResponse:
     effective_top_k = top_k if top_k is not None else settings.top_k
     return search_documents(query=q, top_k=effective_top_k)
