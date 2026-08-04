@@ -38,6 +38,11 @@ logger = logging.getLogger(__name__)
 # hiện ra dưới dạng file nhị phân tải được. File nhị phân thường (pdf...) bỏ qua cờ này.
 _EXPORT_FORMATS = "pdf,docx,xlsx,csv"
 
+# Lưới an toàn cho cờ in_flight khi worker chết trước lúc gỡ cờ (bình thường
+# ingest_worker gỡ trong finally). Trong khoảng TTL này mọi thay đổi của file bị
+# vòng poll bỏ qua → giữ ngắn.
+_IN_FLIGHT_TTL_SECONDS = 600
+
 
 class _Change(NamedTuple):
     rel_path: str  # đường dẫn tương đối trong folder Drive, vd "sub/a.pdf"
@@ -178,6 +183,7 @@ class GDriveChangeDetector:
             change_type=ChangeType.CREATED,
             remote_ref=f"{self.remote}:{change.rel_path}",
             job_id=job_id,
+            connector="gdrive",
         )
         await kafka_producer.send_event(
             topic=settings.kafka_topic_file_events,
@@ -186,8 +192,12 @@ class GDriveChangeDetector:
         )
         # Chỉ ghi state SAU KHI event đã ack bền (emit-then-mark).
         self.redis.hset(self.seen_key, change.rel_path, change.change_key)
-        # Đánh dấu cờ in-flight (TTL 1 giờ phòng crash mồ côi)
-        self.redis.setex(f"gdrive:in_flight:{change.rel_path}", 3600, str(time.time()))
+        # Đánh dấu cờ in-flight. TTL là lưới an toàn cho trường hợp worker chết
+        # trước khi kịp gỡ cờ — trong khoảng đó mọi thay đổi của file bị vòng poll
+        # bỏ qua, nên giữ ngắn (10 phút, thừa cho file lớn nhất) thay vì 1 giờ.
+        self.redis.setex(
+            f"gdrive:in_flight:{change.rel_path}", _IN_FLIGHT_TTL_SECONDS, str(time.time())
+        )
         if job_id:
             job_store.set_file_status(job_id, change.rel_path, "queued")
         logger.info("Detector phát CREATED %s [set in_flight]", source)
@@ -199,6 +209,7 @@ class GDriveChangeDetector:
             source_path=source,
             change_type=ChangeType.REMOVED,
             job_id=job_id,
+            connector="gdrive",
         )
         await kafka_producer.send_event(
             topic=settings.kafka_topic_file_events,

@@ -1,5 +1,6 @@
 import asyncio
 import logging
+import re
 import time
 from typing import Any
 
@@ -16,21 +17,39 @@ logger = logging.getLogger(__name__)
 MAX_CONTEXT_CHARS = 3000
 EMPTY_INDEX_MESSAGE = "Chưa có tài liệu, vui lòng POST /ingest/run trước"
 
+# OpenWebUI đặt tên file upload là "<uuid>_<tên gốc>.pdf". Cắt tiền tố đó đi khi
+# HIỂN THỊ citation cho user (source_file trong Qdrant vẫn giữ nguyên để khớp key).
+_UUID_PREFIX_RE = re.compile(
+    r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}_", re.IGNORECASE
+)
+
+
+def display_name(source_file: str) -> str:
+    """Tên tài liệu dễ đọc cho citation: bỏ thư mục cha và tiền tố uuid của OpenWebUI.
+
+    ``openwebui/8f3a1c2d-...-9b7e_bao-cao.pdf`` → ``bao-cao.pdf``
+    """
+    if not source_file:
+        return "unknown"
+    base = source_file.rsplit("/", 1)[-1]
+    return _UUID_PREFIX_RE.sub("", base) or base
+
 
 class RagService:
     def __init__(self):
         self.ollama_url = settings.ollama_url
         self.model_name = settings.ollama_llm_model
         self.top_k = settings.top_k
-        self.timeout = 60.0
+        self.timeout = settings.ollama_generate_timeout
         self.multi_query = MultiQueryService()
 
         self.system_prompt = (
-            "Bạn là một trợ lý ảo chuyên gia. Hãy trả lời câu hỏi của người dùng "
-            "CHỈ DỰA VÀO các ngữ cảnh (context) được cung cấp bên dưới. "
-            "Nếu ngữ cảnh không chứa thông tin để trả lời, "
-            "hãy nói rõ là bạn không biết, "
-            "tuyệt đối KHÔNG ĐƯỢC bịa đặt thông tin (no hallucination)."
+            "Bạn là một trợ lý ảo chuyên gia RAG. Hãy trả lời câu hỏi của người dùng "
+            "CHỈ DỰA VÀO các ngữ cảnh (context) được cung cấp bên dưới.\n"
+            "QUY TẮC BẮT BUỘC:\n"
+            "1. Trong từng ý trả lời, hãy trích dẫn tên tài liệu chứa thông tin đó (ví dụ: [Nguồn: filename.md]).\n"
+            "2. Tuyệt đối KHÔNG ĐƯỢC tự bịa đặt thông tin nằm ngoài ngữ cảnh (no hallucination).\n"
+            "3. Nếu ngữ cảnh không chứa thông tin để trả lời, hãy nói rõ là bạn không tìm thấy trong tài liệu."
         )
 
     def _results_to_chunks(self, results: list) -> list[dict[str, Any]]:
@@ -138,6 +157,31 @@ class RagService:
         return prompt
 
     @staticmethod
+    def _append_citations_footer(answer: str, chunks: list[dict[str, Any]]) -> str:
+        if not chunks:
+            return answer
+
+        if "📌 Trích dẫn" in answer or "Nguồn trích dẫn" in answer:
+            return answer
+
+        lines = ["\n\n---\n**📌 Trích dẫn đoạn văn bản từ tài liệu (Context Chunks):**"]
+        for i, c in enumerate(chunks, 1):
+            file_name = display_name(c.get("source_file", ""))
+            score = round(c.get("score", 0.0) * 100, 1)
+            # 8 ký tự đầu của chunk_id là đủ để đối chiếu với dashboard Tab 2 /
+            # Qdrant mà không làm rối dòng trích dẫn.
+            chunk_ref = str(c.get("chunk_id", ""))[:8]
+            text_snippet = c.get("text", "").strip().replace("\n", " ")
+            if len(text_snippet) > 220:
+                text_snippet = text_snippet[:220] + "..."
+            meta = f"Độ khớp: `{score}%`"
+            if chunk_ref:
+                meta += f" · chunk `{chunk_ref}`"
+            lines.append(f"{i}. **[{file_name}]** ({meta})\n   > *\"{text_snippet}\"*")
+
+        return answer + "\n" + "\n".join(lines)
+
+    @staticmethod
     def _build_sources(chunks: list[dict[str, Any]]) -> list[dict[str, Any]]:
         """3.2.1: mỗi source đủ 5 trường, excerpt là text GỐC của chunk (≤200),
         KHÔNG do LLM sinh. 3.2.2: sắp xếp giảm dần theo score."""
@@ -154,28 +198,80 @@ class RagService:
         sources.sort(key=lambda s: s["score"], reverse=True)
         return sources
 
+    @staticmethod
+    def _publish_rag_trace(
+        question: str,
+        sub_queries: list[str],
+        top_score: float,
+        sources: list[dict[str, Any]],
+        answer: str,
+        latency_ms: float,
+        confidence: str,
+        guardrail_blocked: bool = False,
+    ) -> None:
+        try:
+            import json
+            from app.core.job_store import job_store
+
+            trace_data = {
+                "event_type": "rag_trace",
+                "timestamp": time.time(),
+                "user_prompt": question,
+                "sub_queries": sub_queries,
+                "top_score": round(top_score, 4),
+                "guardrail_blocked": guardrail_blocked,
+                "sources": sources,
+                "answer": answer,
+                "latency_ms": round(latency_ms, 2),
+                "confidence": confidence,
+            }
+            job_store.redis.publish(
+                "pipeline_updates", json.dumps(trace_data, ensure_ascii=False)
+            )
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("Lỗi phát RAG trace vào Redis: %s", exc)
+
     async def ask(
-        self, question: str, history: list[dict] | None = None, top_k: int = 5
+        self,
+        question: str,
+        history: list[dict] | None = None,
+        top_k: int = 5,
+        include_footer: bool = True,
     ) -> tuple[
         str, list[dict[str, Any]], float, str, dict[str, int], str, float, list[str]
     ]:
+        """Trả lời câu hỏi bằng hybrid RAG.
+
+        ``include_footer``: chèn khối markdown "📌 Trích dẫn" vào cuối ``answer``.
+        Đặt ``False`` khi caller tự render citation từ ``sources`` trả về (vd
+        OpenWebUI hiển thị badge nguồn native) để tránh hiện trích dẫn hai lần.
+        """
         guardrail_start_time = time.perf_counter()
 
-        # Task 3.4.1: Graceful empty-index handling — nếu chưa có tài liệu
-        # nào được ingest, trả lời ngay bằng message hướng dẫn, không gọi Ollama.
         if QdrantClient().count_points() == 0:
             latency_ms = (time.perf_counter() - guardrail_start_time) * 1000.0
+            answer = EMPTY_INDEX_MESSAGE
+            self._publish_rag_trace(
+                question=question,
+                sub_queries=[],
+                top_score=0.0,
+                sources=[],
+                answer=answer,
+                latency_ms=latency_ms,
+                confidence="no_data",
+                guardrail_blocked=True,
+            )
             return (
-                EMPTY_INDEX_MESSAGE,
+                answer,
                 [],
                 latency_ms,
                 self.model_name,
                 {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0},
                 "no_data",
                 0.0,
+                [],
             )
 
-        # Lấy nhiều ứng viên hơn khi bật rerank để cross-encoder chọn lọc.
         retrieve_k = (
             settings.rerank_top_n if settings.reranker_type != "none" else top_k
         )
@@ -183,20 +279,30 @@ class RagService:
             question, retrieve_k
         )
 
-        # Rerank (cross-encoder) → cắt còn top_k, TRƯỚC guardrail & prompt.
         chunks = apply_rerank(question, chunks, top_k)
 
-        # Hybrid xếp theo RRF nên chunks[0] chưa chắc có cosine cao nhất → dùng max
-        # cosine làm tín hiệu guardrail (giữ nguyên ý nghĩa chống hallucination).
         top_score = max((c["score"] for c in chunks), default=0.0)
         if top_score < settings.rag_min_score:
             logger.info(
                 f"Guardrail triggered: top_score={top_score} < {settings.rag_min_score}"
             )
             latency_ms = (time.perf_counter() - guardrail_start_time) * 1000.0
-            return (
+            answer = (
                 "Không tìm thấy thông tin đủ tin cậy trong tài liệu "
-                "để trả lời câu hỏi của bạn.",
+                "để trả lời câu hỏi của bạn."
+            )
+            self._publish_rag_trace(
+                question=question,
+                sub_queries=sub_queries,
+                top_score=top_score,
+                sources=[],
+                answer=answer,
+                latency_ms=latency_ms,
+                confidence="low",
+                guardrail_blocked=True,
+            )
+            return (
+                answer,
                 [],
                 latency_ms,
                 self.model_name,
@@ -211,7 +317,6 @@ class RagService:
         )
 
         sources = self._build_sources(truncated_chunks)
-
         prompt = self.build_prompt(truncated_chunks, question, history)
 
         answer = ""
@@ -228,7 +333,12 @@ class RagService:
             api_end_time = time.perf_counter()
 
             data = response.json()
-            answer = data.get("response", "")
+            raw_answer = data.get("response", "")
+            answer = (
+                self._append_citations_footer(raw_answer, truncated_chunks)
+                if include_footer
+                else raw_answer
+            )
 
             prompt_eval_count = data.get("prompt_eval_count", 0)
             eval_count = data.get("eval_count", 0)
@@ -254,8 +364,18 @@ class RagService:
         )
         confidence = "high" if top_score >= 0.8 else "medium"
 
-        # Ghi ngầm lượt RAG vào buffer để RAG Triad chấm điểm định kỳ (best-effort).
         record_interaction(question, [c["text"] for c in truncated_chunks], answer)
+
+        self._publish_rag_trace(
+            question=question,
+            sub_queries=sub_queries,
+            top_score=top_score,
+            sources=sources,
+            answer=answer,
+            latency_ms=latency_ms,
+            confidence=confidence,
+            guardrail_blocked=False,
+        )
 
         return (
             answer,
@@ -336,6 +456,15 @@ class RagService:
                 full_answer.append(response_text)
 
                 if chunk_data.get("done", False):
+                    citations_footer = self._append_citations_footer("", truncated_chunks)
+                    if citations_footer:
+                        full_answer.append(citations_footer)
+                        footer_payload = {
+                            "content": citations_footer,
+                            "is_final": False,
+                        }
+                        yield f"data: {json.dumps(footer_payload, ensure_ascii=False)}\n\n"
+
                     prompt_tokens = chunk_data.get("prompt_eval_count", 0)
                     completion_tokens = chunk_data.get("eval_count", 0)
                     token_usage = {

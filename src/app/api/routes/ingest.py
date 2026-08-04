@@ -232,10 +232,15 @@ async def ingest_upload(
     for f in files:
         if not f.filename:
             continue
-        dest_path = inbox_dir / f.filename
+        # Chỉ giữ phần tên file: tên do client cung cấp có thể chứa "../" để ghi
+        # đè file ngoài thư mục inbox.
+        safe_name = Path(f.filename).name
+        if not safe_name:
+            continue
+        dest_path = inbox_dir / safe_name
         content = await f.read()
         dest_path.write_bytes(content)
-        saved_files.append(f"manual/{f.filename}")
+        saved_files.append(f"manual/{safe_name}")
 
     if not saved_files:
         raise HTTPException(

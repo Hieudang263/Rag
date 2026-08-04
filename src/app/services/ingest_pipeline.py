@@ -37,8 +37,8 @@ def process_document_file(
     -------
     dict với các khoá:
         file (str), status ("ok"|"skipped"), action
-        ("created"|"updated"|"skipped_duplicate"|"skipped_empty"),
-        chunks_count (int), old_vector_count (int).
+        ("created"|"updated"|"skipped_duplicate"|"skipped_duplicate_content"|
+        "skipped_empty"), chunks_count (int), old_vector_count (int).
     """
     existing = qdrant_client.find_by_source(source)
 
@@ -50,6 +50,22 @@ def process_document_file(
             "chunks_count": 0,
             "old_vector_count": 0,
         }
+
+    if not existing:
+        # Nguồn này CHƯA từng ingest — kiểm tra nội dung đã tồn tại ở nguồn
+        # KHÁC chưa (vd cùng file up qua cả Telegram lẫn Drive). Nếu có, gắn
+        # nguồn này làm alias thay vì embed + lưu thêm 1 bản trùng.
+        content_match = qdrant_client.find_by_content_hash(identity["content_hash"])
+        if content_match and content_match.get("source_file") != source:
+            if not dry_run:
+                qdrant_client.add_source_alias(identity["content_hash"], source)
+            return {
+                "file": source,
+                "status": "skipped",
+                "action": "skipped_duplicate_content",
+                "chunks_count": 0,
+                "old_vector_count": 0,
+            }
 
     chunker = Chunker(
         chunk_size=chunk_size, chunk_overlap=chunk_overlap, strategy=chunk_strategy

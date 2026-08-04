@@ -59,6 +59,12 @@ class GoogleDriveSyncService:
                 "downloaded": 0,
             }
 
+        # Mirror mode: đích PHẢI nằm TRONG watch folder, vì ở chế độ này rclone sync
+        # chính là bên "tạo file mới" cho FileWatcher (inotify trên INGEST_FOLDER)
+        # bắt → phát Kafka event → dashboard. Nếu ghi ra thư mục sibling
+        # (GDRIVE_ARCHIVE_DIR) thì không ai theo dõi và cả nhánh gdrive im lặng.
+        # GDRIVE_ARCHIVE_DIR vẫn giữ nguyên vai trò archive của stream mode, nơi
+        # worker tự copy bản vĩnh viễn sau khi tải-tạm (xem _handle_remote).
         destination_path = Path(target_dir or settings.ingest_folder) / "gdrive"
         if str(destination_path).startswith("/app") and not Path("/app").exists():
             project_root = Path(__file__).parent.parent.parent.parent
