@@ -176,7 +176,7 @@ class MultiQueryService:
         Gọi Ollama bằng OllamaClient dùng chung.
         """
         payload = {
-            "model": settings.ollama_llm_model,
+            "model": settings.model_name,
             "prompt": prompt,
             "stream": False,
         }
