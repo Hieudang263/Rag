@@ -18,11 +18,39 @@ from __future__ import annotations
 import asyncio
 import logging
 import signal
+import time
 
 from app.core.config import settings
 from app.services import connector_status
 
 logger = logging.getLogger(__name__)
+
+# Margin an toàn khi tính chu kỳ gia hạn kênh GDrive push notification theo
+# `expiration` THẬT Google trả về (không hardcode GDRIVE_CHANNEL_RENEW_HOURS
+# làm chu kỳ cứng — xem _renew_delay_seconds()).
+_GDRIVE_RENEW_SAFETY_RATIO = 0.8
+_GDRIVE_RENEW_MIN_SECONDS = 60.0
+
+
+def _renew_delay_seconds(expiration_ms: int | None, ceiling_seconds: float) -> float:
+    """Số giây nên chờ tới lần gia hạn kênh GDrive kế tiếp.
+
+    - ``expiration_ms=None`` (chưa từng đăng ký kênh / đọc lỗi) → dùng
+      ``ceiling_seconds`` nguyên vẹn — fallback về đúng hành vi cũ, không hồi quy.
+    - Có giá trị → gia hạn ở 80% thời lượng còn lại tới lúc hết hạn (margin an
+      toàn, tránh sát nút bị Google cắt trước khi kịp gia hạn), kẹp trong
+      [``_GDRIVE_RENEW_MIN_SECONDS``, ``ceiling_seconds``] — không renew quá dày
+      (sàn) và không vượt trần cấu hình ``GDRIVE_CHANNEL_RENEW_HOURS``.
+    """
+    if expiration_ms is None:
+        return ceiling_seconds
+    remaining = expiration_ms / 1000 - time.time()
+    if remaining <= 0:
+        return _GDRIVE_RENEW_MIN_SECONDS
+    return max(
+        _GDRIVE_RENEW_MIN_SECONDS,
+        min(remaining * _GDRIVE_RENEW_SAFETY_RATIO, ceiling_seconds),
+    )
 
 
 class Scheduler:
@@ -121,43 +149,62 @@ class Scheduler:
                 logger.error("Scheduler: eval lỗi: %s", exc)
 
     async def _gdrive_watch_loop(self) -> None:
-        """Đăng ký kênh Drive Push Notification (real-time), gia hạn định kỳ trước
-        khi Google hết hạn kênh. Poll (``_gdrive_sync_loop``) vẫn chạy song song làm
-        lưới an toàn chậm hơn — không tắt để phòng webhook bị lỡ (mạng/tunnel rớt)."""
+        """Đăng ký kênh Drive Push Notification (real-time), gia hạn TRƯỚC khi
+        Google hết hạn kênh — chu kỳ tính ĐỘNG theo `expiration` THẬT Google trả
+        về (``_renew_delay_seconds``), KHÔNG hardcode ``GDRIVE_CHANNEL_RENEW_HOURS``
+        làm chu kỳ cứng nữa (giá trị đó giờ chỉ là trần trên). Trước đây kênh Google
+        mặc định chỉ cấp ~1h nhưng code chờ đủ 12h mới gia hạn → có tới ~11h/chu kỳ
+        webhook coi như chết mà không ai biết, mọi sync rơi hết vào poll
+        (``_gdrive_sync_loop``, vẫn chạy song song làm lưới an toàn chậm hơn)."""
         from app.services.gdrive_watch_service import GDriveWatchService
 
         watch = GDriveWatchService()
-        renew_seconds = settings.gdrive_channel_renew_hours * 3600
-        # Retry nhanh hơn (10s) nếu đăng ký thất bại (vd cloudflared tunnel vừa khởi tạo),
-        # thay vì phải chờ 300s.
+        renew_ceiling_seconds = settings.gdrive_channel_renew_hours * 3600
+        # Retry nhanh hơn (10s) nếu đăng ký thất bại (vd tunnel vừa khởi tạo),
+        # thay vì phải chờ tới trần.
         retry_seconds = 10
         renew_lock = asyncio.Lock()
 
-        async def _renew(reason: str) -> bool:
+        async def _renew(reason: str) -> int | None:
+            """Trả `expiration_ms` nếu gia hạn thành công, `None` nếu thất bại.
+
+            Gộp `renew_channel()` (stop+register) VÀ đọc lại expiration trong
+            CÙNG 1 `asyncio.to_thread`, dưới CÙNG 1 lock — tránh trường hợp 1 lần
+            renew khác (từ `_on_tunnel_url_changed`) chen vào đúng lúc đọc, thấy
+            Redis vừa bị `stop_channel()` xoá nhưng `register_channel()` chưa kịp
+            ghi lại (đọc `None` giả, lại rơi về trần y hệt bug cũ)."""
             async with renew_lock:
-                # renew_channel() = stop (no-op nếu chưa có kênh) + register → an
-                # toàn gọi ngay từ lần đầu, không cần tách nhánh riêng.
-                ok = await asyncio.to_thread(watch.renew_channel)
-                if ok:
-                    logger.info(
-                        "Scheduler: kênh GDrive push sẵn sàng (%s), gia hạn sau %sh.",
-                        reason,
-                        settings.gdrive_channel_renew_hours,
-                    )
+
+                def _do_renew() -> int | None:
+                    ok = watch.renew_channel()
+                    return watch.get_channel_expiration_ms() if ok else None
+
+                expiration_ms = await asyncio.to_thread(_do_renew)
+                if expiration_ms is not None:
+                    logger.info("Scheduler: kênh GDrive push sẵn sàng (%s).", reason)
                 else:
                     logger.warning(
                         "Scheduler: đăng ký kênh GDrive push thất bại (%s).", reason
                     )
-                return ok
+                return expiration_ms
 
         async def _periodic() -> None:
             while self._running:
-                ok = await _renew("định kỳ")
-                await asyncio.sleep(renew_seconds if ok else retry_seconds)
+                expiration_ms = await _renew("định kỳ")
+                # Thất bại → thử lại nhanh, KHÔNG đoán delay từ expiration cũ/None.
+                sleep_time = (
+                    _renew_delay_seconds(expiration_ms, renew_ceiling_seconds)
+                    if expiration_ms is not None
+                    else retry_seconds
+                )
+                logger.info(
+                    "Scheduler: gia hạn kênh GDrive lần kế trong %.0fs.", sleep_time
+                )
+                await asyncio.sleep(sleep_time)
 
         async def _on_tunnel_url_changed() -> None:
             """tunnel_registrar tự dò URL cloudflared đổi (mỗi lần restart) →
-            đăng ký lại kênh NGAY, không cần dán tay .env / chờ chu kỳ 12h."""
+            đăng ký lại kênh NGAY, không cần dán tay .env / chờ chu kỳ gia hạn."""
             pubsub = watch.redis.pubsub()
             await asyncio.to_thread(pubsub.subscribe, "gdrive:webhook_url_changed")
             try:

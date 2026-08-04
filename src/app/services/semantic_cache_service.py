@@ -47,6 +47,58 @@ def cache_collection_name() -> str:
     return f"{settings.collection_name}_semantic_cache"
 
 
+# ── Thống kê hit/miss (cho dashboard) ────────────────────────────────────────
+# Counter Redis đơn giản, cùng kiểu best-effort với `corpus_version.py`: lazy
+# import `job_store` bên trong hàm (module này KHÔNG import job_store ở
+# top-level), lỗi Redis chỉ log warning chứ không được làm hỏng luồng RAG
+# chính. `SemanticCacheService` bị khởi tạo mới mỗi request (xem
+# `rag_service.py`) nên không thể đếm bằng attribute in-memory — phải đếm ở
+# Redis, tách khỏi instance.
+_HITS_KEY = "hoibantron:semcache:hits"
+_MISSES_KEY = "hoibantron:semcache:misses"
+
+
+def bump_semcache_hit() -> None:
+    try:
+        from app.core.job_store import job_store
+
+        job_store.redis.incr(_HITS_KEY)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("Không tăng được semcache hit counter: %s", exc)
+
+
+def bump_semcache_miss() -> None:
+    try:
+        from app.core.job_store import job_store
+
+        job_store.redis.incr(_MISSES_KEY)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("Không tăng được semcache miss counter: %s", exc)
+
+
+def get_stats() -> dict[str, Any]:
+    """Số liệu hit-rate cho `GET /metrics/semantic-cache`. 0 nếu Redis lỗi/
+    chưa có key (chưa lượt nào chạy qua)."""
+    try:
+        from app.core.job_store import job_store
+
+        hits = int(job_store.redis.get(_HITS_KEY) or 0)
+        misses = int(job_store.redis.get(_MISSES_KEY) or 0)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("Không đọc được semcache stats (coi như 0): %s", exc)
+        hits = misses = 0
+
+    total = hits + misses
+    return {
+        "enabled": settings.semantic_cache_enabled,
+        "threshold": settings.semantic_cache_threshold,
+        "ttl_seconds": settings.semantic_cache_ttl_seconds,
+        "hits": hits,
+        "misses": misses,
+        "hit_rate": round(hits / total, 4) if total else 0.0,
+    }
+
+
 class SemanticCacheService:
     """Tra cứu / lưu câu trả lời RAG theo độ tương đồng câu hỏi."""
 
@@ -104,6 +156,9 @@ class SemanticCacheService:
         đều được nuốt và coi như cache miss — cache hỏng không được làm hỏng
         luồng trả lời chính.
         """
+        # Cache tắt hoặc không có embedding để tra: KHÔNG tính là 1 lượt tra
+        # cứu thật (không bump hit/miss) — tránh hit-rate hiển thị sai lệch
+        # khi cache đơn giản là đang tắt.
         if not self.enabled or not embedding:
             return None
         try:
@@ -114,13 +169,16 @@ class SemanticCacheService:
             )
         except Exception as exc:  # noqa: BLE001
             logger.warning("Semantic cache lookup lỗi (coi như miss): %s", exc)
+            bump_semcache_miss()
             return None
 
         if not hits:
+            bump_semcache_miss()
             return None
         best = hits[0]
         score = best.get("score", 0.0)
         if score < self.threshold:
+            bump_semcache_miss()
             return None
 
         payload = best.get("payload", {}) or {}
@@ -130,6 +188,7 @@ class SemanticCacheService:
             self.threshold,
             str(payload.get("question", ""))[:80],
         )
+        bump_semcache_hit()
         return {**payload, "cache_score": score}
 
     def store(

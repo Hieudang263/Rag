@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import json
 import logging
+import time
 import uuid
 from pathlib import Path
 
@@ -210,12 +211,21 @@ class GDriveWatchService:
             channel_id = str(uuid.uuid4())
             token = settings.gdrive_webhook_token or str(uuid.uuid4())
             address = f"{base_url.rstrip('/')}/webhooks/gdrive"
+            # Xin Google 1 mốc hết hạn dài hơn mặc định (không set field này thì
+            # Google tự áp ~1h) — best-effort, Google có thể vẫn tự cap thấp hơn.
+            # Chỗ dựa CHÍNH của việc không bị "kênh chết mà không ai biết" là
+            # scheduler đọc lại `expiration` THẬT (xem get_channel_expiration_ms())
+            # để tính lại chu kỳ gia hạn, không phải giá trị xin ở đây.
+            requested_expiration_ms = int(time.time() * 1000) + 24 * 3600 * 1000
 
             body = {
                 "id": channel_id,
                 "type": "web_hook",
                 "address": address,
                 "token": token,
+                # Drive API strict-type field int64 → PHẢI là string chứa số
+                # nguyên, không phải int thô (dễ bị API từ chối/âm thầm bỏ qua).
+                "expiration": str(requested_expiration_ms),
             }
             resp = (
                 self.service.changes()
@@ -277,6 +287,24 @@ class GDriveWatchService:
         """Hủy kênh cũ (nếu có) rồi đăng ký kênh mới. Gọi định kỳ trước khi hết hạn."""
         self.stop_channel()
         return self.register_channel()
+
+    def get_channel_expiration_ms(self) -> int | None:
+        """Đọc lại `expiration` (epoch ms) Google THẬT SỰ cấp cho kênh hiện tại
+        (đã lưu vào Redis lúc `register_channel()` thành công, dòng ~236-247).
+
+        Dùng để scheduler tự tính lại chu kỳ gia hạn theo giá trị THẬT thay vì
+        đoán/hardcode — Google có thể cấp ngắn hơn nhiều so với mốc đã xin
+        (mặc định ~1h nếu không xin, và dù có xin vẫn có thể bị cap). Trả
+        `None` nếu chưa từng đăng ký kênh hoặc giá trị lưu bị hỏng/rỗng —
+        KHÔNG raise, để caller tự fallback an toàn."""
+        raw = self.redis.hget(_CHANNEL_KEY, "expiration")
+        if raw is None:
+            return None
+        raw = raw.decode() if isinstance(raw, bytes) else raw
+        try:
+            return int(raw)
+        except (TypeError, ValueError):
+            return None
 
     def verify_token(self, token: str) -> bool:
         """Kiểm tra token trong header ``X-Goog-Channel-Token`` khớp kênh đã đăng ký."""
