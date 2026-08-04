@@ -101,7 +101,7 @@ class QdrantClient:
         collection_info = resp.get("result", {})
         payload_schema = collection_info.get("payload_schema", {})
 
-        fields_to_index = ["source_file", "content_hash", "doc_id", "source_aliases"]
+        fields_to_index = ["source_file", "content_hash", "doc_id"]
         for field_name in fields_to_index:
             if field_name not in payload_schema:
                 try:
@@ -182,65 +182,6 @@ class QdrantClient:
         points = resp.get("result", {}).get("points", [])
         return points[0]["payload"] if points else None
 
-    def find_by_content_hash(self, content_hash: str) -> dict | None:
-        """Trả về payload của 1 điểm đại diện có ``content_hash`` này (bất kỳ
-        ``source_file`` nào) — dùng để phát hiện trùng nội dung XUYÊN NGUỒN
-        (vd cùng file up qua cả Telegram lẫn Drive). ``content_hash`` đã được
-        index (``ensure_collection``) nên filter này rẻ, không phải full scan.
-        """
-        body = {
-            "filter": {
-                "must": [{"key": "content_hash", "match": {"value": content_hash}}]
-            },
-            "limit": 1,
-            "with_payload": True,
-            "with_vector": False,
-        }
-        try:
-            resp = self._request(
-                "POST", f"/collections/{self.collection}/points/scroll", body
-            )
-        except HTTPError as exc:
-            if exc.code == 404:
-                return None
-            raise RuntimeError(f"Qdrant scroll failed: {exc}") from exc
-        except URLError as exc:
-            raise RuntimeError(f"Qdrant unreachable: {exc.reason}") from exc
-
-        points = resp.get("result", {}).get("points", [])
-        return points[0]["payload"] if points else None
-
-    def add_source_alias(self, content_hash: str, new_source: str) -> None:
-        """Gắn ``new_source`` làm thêm 1 chủ sở hữu (alias) của tài liệu đã có
-        ``content_hash`` này — dùng khi 1 nguồn khác up file TRÙNG NỘI DUNG với
-        tài liệu đã index, để KHÔNG phải lưu thêm 1 bản vector nữa mà vẫn track
-        đúng mọi nguồn đang tham chiếu tới nó (phục vụ ``get_all_sources`` theo
-        prefix và xóa đúng ngữ nghĩa multi-owner ở ``delete_by_source``)."""
-        existing = self.find_by_content_hash(content_hash)
-        if existing is None:
-            return
-        if new_source == existing.get("source_file"):
-            return
-        aliases = list(existing.get("source_aliases") or [])
-        if new_source in aliases:
-            return
-        aliases.append(new_source)
-        try:
-            self._request(
-                "POST",
-                f"/collections/{self.collection}/points/payload?wait=true",
-                {
-                    "payload": {"source_aliases": aliases},
-                    "filter": {
-                        "must": [
-                            {"key": "content_hash", "match": {"value": content_hash}}
-                        ]
-                    },
-                },
-            )
-        except (HTTPError, URLError) as exc:
-            raise RuntimeError(f"Qdrant add_source_alias failed: {exc}") from exc
-
     def count_by_source(self, source_file: str) -> int:
         """Đếm số điểm vector hiện có của ``source_file`` (dùng để ước tính
         ``vectors_to_delete`` khi file bị thay đổi nội dung)."""
@@ -263,12 +204,20 @@ class QdrantClient:
 
         return resp.get("result", {}).get("count", 0)
 
-    def _delete_by_filter(self, filter_body: dict) -> None:
+    def delete_by_source(self, source_file: str) -> None:
+        """Xoá toàn bộ điểm vector của ``source_file`` (dùng trước khi re-index
+        một file đã thay đổi nội dung, tránh vector cũ mồ côi). Dùng ``wait=true``
+        để đảm bảo Qdrant xoá xong trước khi upsert bản mới."""
+        body = {
+            "filter": {
+                "must": [{"key": "source_file", "match": {"value": source_file}}]
+            }
+        }
         try:
             self._request(
                 "POST",
                 f"/collections/{self.collection}/points/delete?wait=true",
-                {"filter": filter_body},
+                body,
             )
         except HTTPError as exc:
             if exc.code == 404:
@@ -276,78 +225,6 @@ class QdrantClient:
             raise RuntimeError(f"Qdrant delete failed: {exc}") from exc
         except URLError as exc:
             raise RuntimeError(f"Qdrant unreachable: {exc.reason}") from exc
-
-    def _set_payload_by_filter(self, filter_body: dict, payload: dict) -> None:
-        try:
-            self._request(
-                "POST",
-                f"/collections/{self.collection}/points/payload?wait=true",
-                {"payload": payload, "filter": filter_body},
-            )
-        except (HTTPError, URLError) as exc:
-            raise RuntimeError(f"Qdrant set payload failed: {exc}") from exc
-
-    def delete_by_source(self, source_file: str) -> None:
-        """Xoá 1 nguồn theo đúng ngữ nghĩa MULTI-OWNER (``source_aliases`` —
-        xem ``add_source_alias``): 1 tài liệu (cùng content_hash) có thể có
-        nhiều nguồn cùng tham chiếu, xoá 1 nguồn không được làm mất nội dung
-        nếu nguồn khác vẫn còn dùng nó. 3 trường hợp:
-
-          1. ``source_file`` là PRIMARY, còn alias khác -> PROMOTE alias đầu
-             tiên lên làm primary mới, KHÔNG xoá vector (nội dung còn chủ khác).
-          2. ``source_file`` là PRIMARY, không alias nào -> xoá vector thật
-             (hành vi cũ, dùng khi re-index file đã đổi nội dung hoặc xoá hẳn).
-          3. ``source_file`` chỉ là 1 ALIAS (không phải primary) -> gỡ tên
-             khỏi danh sách alias của tài liệu đó, KHÔNG đụng vector.
-        """
-        primary_match = self.find_by_source(source_file)
-        if primary_match is not None:
-            aliases = list(primary_match.get("source_aliases") or [])
-            if aliases:
-                new_primary, *remaining = aliases
-                self._set_payload_by_filter(
-                    {"must": [{"key": "source_file", "match": {"value": source_file}}]},
-                    {"source_file": new_primary, "source_aliases": remaining},
-                )
-                logger.info(
-                    "delete_by_source: '%s' còn chủ khác -> promote '%s' làm "
-                    "primary mới, giữ nguyên vector.",
-                    source_file,
-                    new_primary,
-                )
-                return
-            self._delete_by_filter(
-                {"must": [{"key": "source_file", "match": {"value": source_file}}]}
-            )
-            return
-
-        # Không phải primary — kiểm tra có phải alias của tài liệu khác không.
-        alias_filter = {
-            "must": [{"key": "source_aliases", "match": {"value": source_file}}]
-        }
-        body = {
-            "filter": alias_filter,
-            "limit": 1,
-            "with_payload": True,
-            "with_vector": False,
-        }
-        try:
-            resp = self._request(
-                "POST", f"/collections/{self.collection}/points/scroll", body
-            )
-        except (HTTPError, URLError):
-            return  # best-effort — không tìm thấy gì để xoá thì coi như xong
-        points = resp.get("result", {}).get("points", [])
-        if not points:
-            return  # source này chưa từng được index — no-op (idempotent)
-
-        current_aliases = list(points[0]["payload"].get("source_aliases") or [])
-        new_aliases = [a for a in current_aliases if a != source_file]
-        self._set_payload_by_filter(alias_filter, {"source_aliases": new_aliases})
-        logger.info(
-            "delete_by_source: '%s' là alias -> gỡ khỏi danh sách, giữ vector.",
-            source_file,
-        )
 
     def delete_by_doc_id(self, doc_id: str) -> None:
         """Xoá toàn bộ điểm vector có doc_id hoặc point_id tương ứng."""
@@ -372,18 +249,13 @@ class QdrantClient:
             raise RuntimeError(f"Qdrant unreachable: {exc.reason}") from exc
 
     def get_all_sources(self, prefix: str = "") -> set[str]:
-        """Lấy tất cả các unique source_file (kể cả alias) hiện có trong Qdrant
-        collection. PHẢI xét cả ``source_aliases`` — không chỉ ``source_file``
-        — vì 1 nguồn trùng nội dung với tài liệu đã index được track như alias,
-        không có payload ``source_file`` riêng của nó. Bỏ sót phần này sẽ khiến
-        self-healing (vd GDrive) tưởng file "thiếu" và phát hiện lại vô hạn dù
-        nội dung đã có (dưới alias)."""
+        """Lấy tất cả các unique source_file hiện có trong Qdrant collection."""
         sources = set()
         next_offset = None
         while True:
             body: dict[str, Any] = {
                 "limit": 100,
-                "with_payload": ["source_file", "source_aliases"],
+                "with_payload": ["source_file"],
                 "with_vector": False,
             }
             if next_offset:
@@ -397,13 +269,9 @@ class QdrantClient:
             result = resp.get("result", {})
             points = result.get("points", [])
             for p in points:
-                payload = p.get("payload", {})
-                src = payload.get("source_file")
+                src = p.get("payload", {}).get("source_file")
                 if src and (not prefix or src.startswith(prefix)):
                     sources.add(src)
-                for alias in payload.get("source_aliases") or []:
-                    if not prefix or alias.startswith(prefix):
-                        sources.add(alias)
             next_offset = result.get("next_page_offset")
             if not next_offset or not points:
                 break

@@ -24,16 +24,13 @@ import logging
 import shutil
 import signal
 import subprocess
-import urllib.parse
 from pathlib import Path
 from typing import Any
 
 from aiokafka import AIOKafkaConsumer
 
-from app.clients import telegram_client
 from app.clients.kafka_client import kafka_producer
 from app.clients.qdrant_client import QdrantClient
-from app.clients.s3_client import get_s3_client
 from app.core.config import settings
 from app.core.job_store import job_store
 from app.schemas.streaming import ChangeType, FileIngestEvent
@@ -72,7 +69,7 @@ class IngestWorker:
 
     def _sweep_temp_dir(self) -> None:
         """Xóa mọi temp mồ côi từ lần crash trước (đảm bảo đĩa sạch khi khởi động)."""
-        temp_root = Path(settings.ingest_temp_dir)
+        temp_root = Path(settings.gdrive_temp_dir)
         if temp_root.exists():
             shutil.rmtree(temp_root, ignore_errors=True)
         temp_root.mkdir(parents=True, exist_ok=True)
@@ -112,27 +109,10 @@ class IngestWorker:
     def _handle_created_modified(self, event: FileIngestEvent) -> dict:
         """Đọc 1 file + nạp Qdrant. Trả dict có 'action'. Raise nếu lỗi.
 
-        Năm đường dữ liệu, dispatch theo ``event.connector`` (tường minh, không suy
-        luận qua tiền tố ``source_path``):
-          - ``connector="s3"``: boto3 tải-tạm từ S3 → xử lý → xóa temp.
-          - ``connector="telegram"``: Bot API tải file đính kèm → xử lý → phản hồi
-            hoàn tất vào đúng chat (file lưu vĩnh viễn ở TELEGRAM_ARCHIVE_DIR).
-          - ``connector="email"``: file đã được ``EmailWatchService`` ghi sẵn vào
-            EMAIL_ARCHIVE_DIR (container ``scheduler``) → đọc trực tiếp (KHÔNG
-            qua INGEST_FOLDER, vì đây là folder sibling riêng).
-          - ``connector="gdrive"`` (có ``remote_ref``, stream mode): ``rclone copyto``
-            tải-tạm từ Drive → xử lý → xóa temp.
+        Hai đường dữ liệu:
+          - ``remote_ref`` (stream mode): tải-tạm từ Drive → xử lý → xóa temp.
           - còn lại: file đã nằm sẵn trên đĩa local (watcher / mirror) → đọc trực tiếp.
         """
-        if event.connector == "s3":
-            return self._handle_s3(event)
-
-        if event.connector == "telegram":
-            return self._handle_telegram(event)
-
-        if event.connector == "email":
-            return self._handle_email(event)
-
         if event.remote_ref:
             return self._handle_remote(event)
 
@@ -149,188 +129,27 @@ class IngestWorker:
         return self._process_doc(doc.source, doc.content, doc.identity)
 
     def _handle_remote(self, event: FileIngestEvent) -> dict:
-        """Stream mode (Drive): ``rclone copyto`` file về temp riêng → đọc → nạp Qdrant
-        → lưu bản sao vĩnh viễn vào GDRIVE_ARCHIVE_DIR (ngoài data/inbox)."""
-        tmp_dir = Path(settings.ingest_temp_dir) / event.doc_id
-        filename = Path(event.source_path).name
-        tmp = tmp_dir / filename
+        """Stream mode: ``rclone copyto`` file về temp riêng (keyed theo doc_id để không
+        đụng nhau khi song song) → đọc → nạp Qdrant → LUÔN xóa temp (kể cả lỗi)."""
+        tmp_dir = Path(settings.gdrive_temp_dir) / event.doc_id
+        tmp = tmp_dir / Path(event.source_path).name
         tmp_dir.mkdir(parents=True, exist_ok=True)
         try:
+            # remote_ref (vd "gdrive:sub/a.pdf") là đường TƯƠNG ĐỐI so với folder gốc →
+            # phải truyền --drive-root-folder-id như detector lsjson, nếu không rclone
+            # tìm ở gốc My Drive (SA không thấy) → exit 3.
             cmd = ["rclone", "copyto", event.remote_ref, str(tmp)]
             if settings.gdrive_folder_id:
                 cmd += ["--drive-root-folder-id", settings.gdrive_folder_id]
             cmd += ["--drive-export-formats", "pdf,docx,xlsx,csv"]
             subprocess.run(cmd, capture_output=True, text=True, check=True)
-
-            # Lưu bản sao vĩnh viễn vào data/gdrive (ngoài data/inbox)
-            if tmp.exists():
-                archive_dir = Path(settings.gdrive_archive_dir)
-                archive_dir.mkdir(parents=True, exist_ok=True)
-                shutil.copy2(tmp, archive_dir / filename)
-
+            # source = khóa logic ổn định (event.source_path), KHÔNG phải path temp.
             doc = FolderReader(str(tmp_dir)).read_one(tmp)
             if doc is None:
                 return {"action": "skipped_empty"}
             return self._process_doc(event.source_path, doc.content, doc.identity)
         finally:
-            shutil.rmtree(tmp_dir, ignore_errors=True)
-
-    def _handle_s3(self, event: FileIngestEvent) -> dict:
-        """Connector S3: boto3 ``download_file`` về temp riêng → đọc → nạp Qdrant
-        → lưu bản sao vĩnh viễn vào S3_ARCHIVE_DIR (ngoài data/inbox)."""
-        parsed = urllib.parse.urlparse(event.remote_ref)
-        bucket, key = parsed.netloc, parsed.path.lstrip("/")
-        filename = Path(key).name
-        tmp_dir = Path(settings.ingest_temp_dir) / event.doc_id
-        tmp = tmp_dir / filename
-        tmp_dir.mkdir(parents=True, exist_ok=True)
-        try:
-            get_s3_client().download_file(bucket, key, str(tmp))
-
-            # Lưu bản sao vĩnh viễn vào data/s3 (ngoài data/inbox)
-            if tmp.exists():
-                archive_dir = Path(settings.s3_archive_dir)
-                archive_dir.mkdir(parents=True, exist_ok=True)
-                shutil.copy2(tmp, archive_dir / filename)
-
-            doc = FolderReader(str(tmp_dir)).read_one(tmp)
-            if doc is None:
-                return {"action": "skipped_empty"}
-            return self._process_doc(event.source_path, doc.content, doc.identity)
-        finally:
-            shutil.rmtree(tmp_dir, ignore_errors=True)
-
-    def _handle_telegram(self, event: FileIngestEvent) -> dict:
-        """Connector Telegram: Bot API tải file đính kèm (getFile + download)
-        THẲNG vào ``TELEGRAM_ARCHIVE_DIR/<chat_id>/<filename>`` — lưu VĨNH VIỄN
-        (không phải temp, không xóa), vì folder này nằm NGOÀI vùng
-        ``file_watcher`` watch (chỉ watch ``INGEST_FOLDER``) nên không bị bắt
-        lại/redundant. Sau khi xử lý xong, phản hồi trạng thái vào đúng chat
-        (best-effort). ``remote_ref`` dạng ``"telegram:<file_id>"`` do
-        ``TelegramWatchService`` phát ra."""
-        file_id = event.remote_ref.split(":", 1)[1]
-        filename = Path(event.source_path).name
-        chat_id_part = event.source_path.split("/")[1]
-        dest_dir = Path(settings.telegram_archive_dir) / chat_id_part
-        dest_dir.mkdir(parents=True, exist_ok=True)
-        dest = dest_dir / filename
-
-        telegram_client.download_file(settings.telegram_bot_token, file_id, dest)
-        doc = FolderReader(str(dest_dir)).read_one(dest)
-        if doc is None:
-            result = {"action": "skipped_empty"}
-        else:
-            result = self._process_doc(event.source_path, doc.content, doc.identity)
-        self._notify_telegram_done(event.source_path, filename, result)
-        return result
-
-    def _handle_email(self, event: FileIngestEvent) -> dict:
-        """Connector Email: file đính kèm ĐÃ được ``EmailWatchService`` ghi sẵn
-        vào ``EMAIL_ARCHIVE_DIR/<uid>/<filename>`` (chạy trong container
-        ``scheduler``) — ở đây chỉ đọc lại (KHÔNG tự tải), vì
-        ``EMAIL_ARCHIVE_DIR`` là volume dùng CHUNG giữa ``scheduler`` (ghi) và
-        ``ingest-worker`` (đọc). ``source_path`` dạng ``"email/<uid>/<filename>"``."""
-        parts = event.source_path.split("/", 2)
-        uid, filename = parts[1], parts[2]
-        abs_path = Path(settings.email_archive_dir) / uid / filename
-        if not abs_path.exists():
-            return {"action": "skipped_empty"}
-
-        doc = FolderReader(str(abs_path.parent)).read_one(abs_path)
-        if doc is None:
-            return {"action": "skipped_empty"}
-        return self._process_doc(event.source_path, doc.content, doc.identity)
-
-    @staticmethod
-    def _telegram_chat_id(source_path: str) -> int | None:
-        """Parse chat_id từ ``source_path`` dạng ``"telegram/<chat_id>/<filename>"``.
-        Trả None nếu không đúng dạng (không phải nguồn Telegram / thiếu phần)."""
-        parts = source_path.split("/", 2)
-        if len(parts) < 2:
-            return None
-        try:
-            return int(parts[1])
-        except ValueError:
-            return None
-
-    @classmethod
-    def _notify_telegram_done(
-        cls, source_path: str, filename: str, result: dict
-    ) -> None:
-        """Phản hồi hoàn tất vào đúng chat Telegram. Best-effort (không raise) —
-        1 tin nhắn UX phụ không được làm hỏng job."""
-        chat_id = cls._telegram_chat_id(source_path)
-        if chat_id is None:
-            return
-
-        action = result.get("action", "")
-        if action == "skipped_duplicate":
-            text = f"'{filename}' đã có sẵn, không cần nạp lại."
-        elif action == "skipped_duplicate_content":
-            text = (
-                f"'{filename}' đã có nội dung giống hệt (nạp từ nguồn khác "
-                "trước đó), dùng lại luôn, không nạp lại."
-            )
-        elif action == "skipped_empty":
-            text = f"'{filename}' rỗng hoặc không đọc được nội dung."
-        else:
-            text = f"Đã nạp xong '{filename}', có thể hỏi ngay!"
-        telegram_client.send_message(settings.telegram_bot_token, chat_id, text)
-
-    @classmethod
-    def _notify_telegram_deleted(cls, source_path: str) -> None:
-        """Xác nhận đã xóa vào đúng chat Telegram — gọi SAU KHI xóa thật (vector
-        + file đĩa) để tin nhắn phản ánh đúng sự thật. Best-effort."""
-        chat_id = cls._telegram_chat_id(source_path)
-        if chat_id is None:
-            return
-        filename = Path(source_path).name
-        telegram_client.send_message(
-            settings.telegram_bot_token,
-            chat_id,
-            f"Đã xóa '{filename}' khỏi hệ thống.",
-        )
-
-    @staticmethod
-    def _delete_archived_file(event: FileIngestEvent) -> None:
-        """Xóa file gốc đã lưu trong thư mục archive của connector (nếu có).
-
-        CHỈ áp dụng cho connector có archive dir riêng (telegram/email). Các
-        connector khác KHÔNG đụng tới:
-          - gdrive mirror do ``rclone sync`` tự quản (xóa tay sẽ đá nhau với nó),
-          - s3/gdrive stream mode vốn ephemeral (đã tự xóa temp sau khi nạp).
-        Best-effort: lỗi chỉ log, KHÔNG raise — vector đã xóa xong rồi, không
-        được để việc dọn file làm hỏng cả job."""
-        archive_roots = {
-            "telegram": settings.telegram_archive_dir,
-            "email": settings.email_archive_dir,
-            "gdrive": settings.gdrive_archive_dir,
-            "s3": settings.s3_archive_dir,
-            "local": settings.ingest_folder,
-        }
-        root = archive_roots.get(event.connector or "local")
-        if not root:
-            return
-
-        prefix = f"{event.connector}/" if event.connector else ""
-        if event.source_path.startswith(prefix):
-            rel_path = event.source_path[len(prefix) :]
-        else:
-            rel_path = Path(event.source_path).name
-
-        target = Path(root) / rel_path
-        if not target.exists():
-            # Thử tìm trực tiếp theo filename trong root nếu rel_path chưa khớp
-            target = Path(root) / Path(event.source_path).name
-
-        try:
-            target.unlink(missing_ok=True)
-            parent = target.parent
-            if parent != Path(root) and parent.is_dir() and not any(parent.iterdir()):
-                parent.rmdir()
-            logger.info("Đã xóa file gốc trên đĩa local: '%s'.", target)
-        except OSError as exc:
-            logger.warning("Không xóa được file gốc '%s': %s", target, exc)
+            shutil.rmtree(tmp_dir, ignore_errors=True)  # (A) dọn temp sau khi xong/lỗi
 
     def _process_doc(self, source: str, content: str, identity: dict) -> dict:
         return process_document_file(
@@ -377,84 +196,14 @@ class IngestWorker:
 
     @staticmethod
     def _clear_in_flight(source_path: str) -> None:
-        """Xóa cờ in_flight trong Redis sau khi xử lý xong (hoặc đẩy DLQ).
-
-        CHỈ có ý nghĩa với connector "gdrive": cờ này tồn tại để né race của vòng
-        poll lsjson-diff (``GDriveChangeDetector``) — không có tương đương ở
-        connector khác (S3 không tự re-scan để phát hiện đổi, SQS notification tự
-        nó đã là diff). Gọi hàm này CHỈ khi ``event.connector == "gdrive"``.
-
-        PHẢI được gọi trong ``finally``: nếu bỏ sót (worker crash / lỗi ngoài dự
-        kiến), cờ sống hết TTL và vòng poll bỏ qua MỌI thay đổi tiếp theo của file
-        đó một cách âm thầm."""
-        rel_path = source_path[len("gdrive/") :]
-        try:
-            job_store.redis.delete(f"gdrive:in_flight:{rel_path}")
-            logger.debug("Đã xóa cờ in_flight cho '%s'", rel_path)
-        except Exception as exc:  # noqa: BLE001
-            logger.warning("Lỗi xóa cờ in_flight '%s': %s", rel_path, exc)
-
-    @staticmethod
-    def _mark_gdrive_dirty(source_path: str) -> None:
-        """Xóa entry ``gdrive:seen`` để vòng poll sau phát hiện lại file này.
-
-        Detector dùng "emit-then-mark": nó ghi md5 mới vào ``gdrive:seen`` NGAY SAU
-        khi phát event, tức TRƯỚC khi biết worker nạp thành công hay không. Nếu file
-        rơi vào DLQ, ``seen`` đã mang md5 mới còn Qdrant vẫn giữ vector cũ → nhánh
-        self-healing (dò file vắng trong Qdrant) cũng không kích hoạt vì source vẫn
-        tồn tại → **thay đổi mất vĩnh viễn**. Gỡ entry để lần poll kế tiếp coi đây
-        là thay đổi mới và thử lại."""
-        rel_path = source_path[len("gdrive/") :]
-        try:
-            job_store.redis.hdel("gdrive:seen", rel_path)
-            logger.info("Đã gỡ 'gdrive:seen[%s]' để poll sau retry lại.", rel_path)
-        except Exception as exc:  # noqa: BLE001
-            logger.warning("Lỗi gỡ gdrive:seen '%s': %s", rel_path, exc)
-
-    @staticmethod
-    def _publish_pipeline_update(
-        file_path: str,
-        status: str = "processing",
-        connector: str | None = None,
-        step: str = "read_and_parse",
-        stage: str = "Processing",
-        message: str = "",
-        chunks_count: int = 0,
-    ) -> None:
-        try:
-            import time
-
-            source = "inbox"
-            c = (connector or "").lower()
-            if "gdrive" in c or file_path.startswith("gdrive/"):
-                source = "gdrive"
-            elif "s3" in c or file_path.startswith("s3/"):
-                source = "s3"
-            elif "email" in c or file_path.startswith("email/"):
-                source = "email"
-            elif "telegram" in c or file_path.startswith("telegram/"):
-                source = "telegram"
-
-            filename = Path(file_path).name if file_path else "unknown"
-
-            update_data = {
-                "file_path": file_path,
-                "filename": filename,
-                "status": status,
-                "step": step,
-                "source": source,
-                "stage": stage,
-                "message": message,
-                # Dashboard đọc thẳng field này (thay vì regex trên 'message') để
-                # hiện số chunk trên node Chunker của luồng document.
-                "chunks_count": chunks_count,
-                "timestamp": time.time(),
-            }
-            job_store.redis.publish(
-                "pipeline_updates", json.dumps(update_data, ensure_ascii=False)
-            )
-        except Exception as exc:  # noqa: BLE001
-            logger.warning("Lỗi phát update pipeline vào Redis: %s", exc)
+        """Xóa cờ in_flight trong Redis sau khi xử lý xong (hoặc đẩy DLQ)."""
+        if source_path and source_path.startswith("gdrive/"):
+            rel_path = source_path[len("gdrive/") :]
+            try:
+                job_store.redis.delete(f"gdrive:in_flight:{rel_path}")
+                logger.debug("Đã xóa cờ in_flight cho '%s'", rel_path)
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("Lỗi xóa cờ in_flight '%s': %s", rel_path, exc)
 
     async def _process_one(self, msg: Any) -> bool:
         """Xử lý 1 message, KHÔNG commit. Trả ``True`` nếu AN TOÀN để commit (đã nạp
@@ -483,20 +232,11 @@ class IngestWorker:
 
         filename = (
             event.source_path[len("gdrive/") :]
-            if event.connector == "gdrive"
+            if event.source_path.startswith("gdrive/")
             else event.source_path
         )
         if event.job_id:
             job_store.set_file_status(event.job_id, filename, "processing")
-
-        self._publish_pipeline_update(
-            file_path=event.source_path,
-            status="processing",
-            connector=event.connector,
-            step="read_and_parse",
-            stage="Processing",
-            message=f"Đang xử lý nạp {event.source_path}",
-        )
 
         result_label = "failed"
         try:
@@ -504,20 +244,7 @@ class IngestWorker:
             if event.change_type == ChangeType.REMOVED:
                 await asyncio.to_thread(self.qdrant.delete_by_source, event.source_path)
                 logger.info("Đã xóa vector của '%s' (removed).", event.source_path)
-                await asyncio.to_thread(self._delete_archived_file, event)
-                if event.connector == "telegram":
-                    await asyncio.to_thread(
-                        self._notify_telegram_deleted, event.source_path
-                    )
                 result_label = "processed"
-                self._publish_pipeline_update(
-                    file_path=event.source_path,
-                    status="success",
-                    connector=event.connector,
-                    step="completed",
-                    stage="Removed",
-                    message=f"Đã xóa vector {event.source_path}",
-                )
             else:
                 try:
                     result = await self._process_with_retry(event)
@@ -529,31 +256,10 @@ class IngestWorker:
                         result.get("chunks_count", 0),
                         msg.offset,
                     )
-                    self._publish_pipeline_update(
-                        file_path=event.source_path,
-                        status="success",
-                        connector=event.connector,
-                        step="indexing",
-                        stage="Indexed",
-                        message=f"Nạp xong {result.get('chunks_count', 0)} chunks vào Qdrant",
-                        chunks_count=int(result.get("chunks_count", 0) or 0),
-                    )
                 except Exception as exc:  # noqa: BLE001 - hết retry hoặc non-retryable
                     logger.error("Đẩy '%s' sang DLQ: %s", event.source_path, exc)
                     await self._send_to_dlq(json.dumps(value), str(exc))
                     result_label = "failed"
-                    # Gỡ state 'seen' để vòng poll sau phát hiện lại — nếu không,
-                    # thay đổi này mất vĩnh viễn (xem _mark_gdrive_dirty).
-                    if event.connector == "gdrive":
-                        self._mark_gdrive_dirty(event.source_path)
-                    self._publish_pipeline_update(
-                        file_path=event.source_path,
-                        status="failed",
-                        connector=event.connector,
-                        step="read_and_parse",
-                        stage="Failed",
-                        message=f"Lỗi: {exc}",
-                    )
 
             # 3. Cộng dồn counter job (chỉ khi event thuộc 1 batch job)
             if event.job_id:
@@ -564,6 +270,8 @@ class IngestWorker:
                     result_label,
                     settings.ingest_folder,
                 )
+            # 4. Xóa cờ in_flight khi đã xử lý xong hoặc đẩy sang DLQ
+            self._clear_in_flight(event.source_path)
             return True
 
         except Exception as exc:  # noqa: BLE001 - lỗi ngoài dự kiến (vd Kafka/DLQ hỏng)
@@ -574,12 +282,6 @@ class IngestWorker:
                 exc,
             )
             return False  # KHÔNG commit → Kafka redeliver
-
-        finally:
-            # Luôn gỡ cờ, kể cả khi rơi vào nhánh lỗi ngoài dự kiến ở trên. Bỏ sót
-            # ở đây = file bị vòng poll làm ngơ suốt TTL của cờ.
-            if event.connector == "gdrive":
-                self._clear_in_flight(event.source_path)
 
     async def _guarded(self, msg: Any) -> bool:
         """Bọc _process_one bằng semaphore để giới hạn số file song song."""

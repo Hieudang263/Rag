@@ -40,24 +40,3 @@ WBS_Hội Bàn Tròn.xlsx
 git_diff_*.txt
 output.json
 docs/Hieu code/
-
-# Data archives and sample files
-data/email/
-!data/email/.gitkeep
-data/gdrive/
-!data/gdrive/.gitkeep
-data/telegram/
-!data/telegram/.gitkeep
-data/s3/
-!data/s3/.gitkeep
-data/inbox/
-!data/inbox/.gitkeep
-!data/inbox/manual/.gitkeep
-# Lưu ý: các thư mục trên dùng dạng "data/X/" (loại trừ cả thư mục), nên git
-# KHÔNG descend vào trong và các dòng "!" ở trên không re-include được gì. Các
-# thư mục bind-mount vì thế được tạo bởi `make dirs` (chạy tự động trong
-# `make up`) thay vì dựa vào .gitkeep — gồm cả data/inbox/openwebui, đích
-# bind-mount thư mục uploads của OpenWebUI.
-
-# Frontend
-src/app/static

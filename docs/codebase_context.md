@@ -3,35 +3,31 @@
 This document provides a highly detailed, technical overview of the Document Ingestion Pipeline. It goes beyond the high-level architecture to explain *how* the system is implemented, highlighting crucial design patterns, code snippets, and edge cases to give Large Language Models (like Claude) a complete understanding of the codebase without needing to read every file.
 
 ## 1. High-Level Architecture
-- **API (FastAPI):** Exposes REST endpoints (`/ingest/run`, `/ingest/event`, `/ingest/preview`, `/jobs/{job_id}`, `/search`, `/rag/chat`, `/rag/stream`, `/eval`, `/metrics/basic`).
-- **⚠️ Celery đã bị GỠ BỎ HOÀN TOÀN (xem §R).** Không còn service `worker`/`beat`, không còn `tasks/ingest.py`/`tasks/gdrive_task.py`/`services/kafka_consumer.py` (đã xóa khỏi repo). Toàn bộ ingestion giờ chạy qua 3 tiến trình asyncio nhẹ, Kafka-native: `file-watcher`, `ingest-worker`, `scheduler`.
-- **Redis:** Message broker cho Kafka producer retry state + distributed lock/job-state manager (`job_store`) + buffer RAG Triad eval + state tracking GDrive (`gdrive:seen`, `gdrive:in_flight:*`).
-- **Kafka (KRaft mode):** Event bus per-file, topic chính `document-file-events` (1 event = 1 file, key = `doc_id` để giữ thứ tự created→modified→removed cho cùng file).
-- **Ollama:** Local LLM Server (GPU-accelerated, `OLLAMA_NUM_PARALLEL=4`) cung cấp `nomic-embed-text` (embedding) và LLM sinh câu trả lời (mặc định `qwen2.5:3b-instruct`).
-- **Qdrant:** Vector database, named vectors (`dense` 768 chiều + `bm25` sparse) cho Hybrid Search.
+- **API (FastAPI):** Exposes REST endpoints (`/ingest/run`, `/ingest/preview`, `/jobs/{job_id}`, `/search`, `/rag/chat`).
+- **Worker (Celery):** Handles heavy tasks (Parsing, OCR, Chunking, Embedding).
+- **Redis:** Serves as the message broker for Celery AND a distributed state/lock manager.
+- **Ollama:** Local LLM Server (GPU-accelerated) providing the `nomic-embed-text` embedding model and `llama3.2` for generation.
+- **Qdrant:** Vector database storing `768`-dimensional vectors.
 
 ## 2. Crucial Design Patterns & Mechanisms
 
-### A. Kafka-Native Per-File Streaming Ingestion (THAY THẾ Celery chord — đã xóa)
-**Files:** `src/app/services/ingestion_dispatch.py`, `src/app/workers/ingest_worker.py`, `src/app/schemas/streaming.py`, `src/app/api/routes/ingest.py`
+### A. Celery Fan-Out / Fan-In (Chord Pattern)
+To handle a folder with multiple documents efficiently, the system uses Celery's `chord` primitive.
+**File:** `src/app/tasks/ingest.py`
+1. **Master Task (`ingest_task`):** Scans the `data/inbox/` folder using `FolderReader`. For each file, it spawns a subtask.
+2. **Subtasks (`ingest_file_subtask`):** Each subtask takes one file, chunks it, embeds it, and upserts it to Qdrant.
+3. **Callback (`finalize_ingest_job`):** Once ALL subtasks finish, Celery triggers this callback to aggregate the results and update the final job status in Redis.
 
-Kiến trúc cũ (Celery `chord`: `ingest_task` scan folder → fan-out `ingest_file_subtask` → fan-in `finalize_ingest_job`) đã bị **xóa hoàn toàn** khỏi repo (`tasks/ingest.py` không còn tồn tại). Thay bằng streaming per-file thuần Kafka:
-
-1. **Dispatch (`ingestion_dispatch.start_batch_ingestion`):** `POST /ingest/run` enumerate `INGEST_FOLDER` (`FolderReader.list_sources()` — chỉ liệt kê path, KHÔNG đọc nội dung), tạo `job_id`, `set_docs_total`, rồi phát **1 `FileIngestEvent`/1 file** vào topic `document-file-events` (key = `doc_id` → cùng file luôn về cùng partition, giữ thứ tự).
-2. **Consume (`IngestWorker.run_forever`):** `getmany()` kéo tối đa `INGEST_MAX_CONCURRENCY` message, xử lý **song song** qua `asyncio.Semaphore` + `gather`, gọi thẳng `process_document_file()` cho **RIÊNG 1 file** — RAM bounded, không nạp cả folder cùng lúc như bản Celery cũ.
-3. **Fan-in thay `finalize_ingest_job`:** Không còn callback tập trung — mỗi worker tự `job_store.increment_and_maybe_finalize()` sau khi xử lý xong 1 file; job tự chuyển `succeeded` khi đủ `docs_total` (đếm phân tán, không cần đợi barrier).
-4. **At-Least-Once + Commit-theo-batch:** Chỉ commit offset Kafka SAU KHI mọi file trong batch đã an toàn (upsert Qdrant xong hoặc đã đẩy DLQ). Nếu 1 file lỗi hạ tầng ngoài dự kiến → **không commit cả batch** → Kafka redeliver, idempotency (deterministic `point_id`) lo phần đã xong.
-5. **Retry + DLQ:** Lỗi hạ tầng (Ollama/Qdrant) retry tại chỗ `INGEST_MAX_RETRIES` lần (backoff `2^attempt`); lỗi file hỏng (`ParserError`, `OSError`) **không retry**, đẩy thẳng `document-file-dlq`.
-6. **Nguồn bất kỳ qua `POST /ingest/event`:** Endpoint generic nhận thẳng 1 `FileIngestEvent` (dùng cho S3/webhook/external hook sau này) — không cần biết trước nguồn là gì, chỉ cần tuân theo schema `FileIngestEvent`.
-
-*Crucial Snippet (per-file dispatch, thay chord):*
+*Crucial Snippet (Master Task Dispatch):*
 ```python
-async def emit_file_events(sources: list[str], job_id: str) -> None:
-    for source in sources:
-        event = FileIngestEvent(doc_id=make_doc_id(source), source_path=source,
-                                 change_type=ChangeType.CREATED, job_id=job_id)
-        await kafka_producer.send_event(topic=settings.kafka_topic_file_events,
-                                         value=event.to_kafka_value(), key=event.doc_id)
+subtasks = []
+for doc_file in files:
+    file_dict = {"source": doc_file.source, "content": doc_file.content}
+    subtasks.append(ingest_file_subtask.s(file_dict, job_id))
+
+# Celery chord: Fan-out to subtasks, then Fan-in to callback
+callback = finalize_ingest_job.s(job_id)
+chord(subtasks)(callback)
 ```
 
 ### B. Distributed Locking & Double-Dispatch Prevention
@@ -166,81 +162,31 @@ In a highly concurrent Celery worker environment, debugging specific jobs is dif
 - Provides an enterprise-grade `Makefile` with targets (`make up`, `make check`, `make models`, `make ingest`, `make wait-health`, `make test`, `make clean`).
 - `run_project.sh` provides a single-command wrapper executing `make up` for users unfamiliar with `make`.
 - Automatically checks environment (WSL2, Docker daemon, memory), launches the stack (`docker compose up -d`), waits for `/ready`, verifies and pulls required Ollama models (`llama3.2` & `nomic-embed-text`), and triggers initial document ingestion.
-### R. Local Real-time Watcher (inotify) — "đồng hồ" chung cho MỌI nguồn ghi vào đĩa
-**File:** `src/app/workers/file_watcher.py`
+### R. Event-Driven Ingestion Pipeline with Apache Kafka
+**Files:** `src/app/clients/kafka_client.py`, `src/app/services/kafka_consumer.py`, `docker-compose.yml`, `docs/ingestion_pipeline.md`
+- Implements an asynchronous Event-Driven Architecture (EDA) decoupling metadata event streams from heavy file ingestion workloads.
+- **Kafka Service:** Integrated via Docker Compose in KRaft mode listening on `document-ingestion-events` topic.
+- **Consumer Service:** `kafka_consumer.py` uses `aiokafka` to process metadata events asynchronously with At-Least-Once commit guarantees and Dead Letter Queue (`document-ingestion-dlq`) for unparseable payloads.
 
-Container riêng (`file-watcher`), dùng thư viện `watchdog` (inotify trên đĩa thật — KHÔNG dùng FUSE vì FUSE không đáng tin cho inotify). Cơ chế:
-1. **Theo dõi `WATCH_FOLDER`** (mặc định = `INGEST_FOLDER`), bắt `on_closed`/`on_moved`/`on_deleted` — `on_closed` (`IN_CLOSE_WRITE`) là tín hiệu "file ghi xong" đáng tin nhất, tránh đọc file đang ghi dở.
-2. **Debounce (`WATCH_DEBOUNCE_SECONDS`, mặc định 2s):** gom nhiều event của cùng 1 path (rclone hay ghi partial/rename nhiều lần) rồi mới phát 1 `FileIngestEvent` duy nhất.
-3. **Quét bù lúc khởi động (`_startup_rescan`):** emit `CREATED` cho mọi file có sẵn khi watcher vừa start — không bỏ sót file xuất hiện lúc watcher chưa kịp chạy. Idempotency (content_hash dedup) ở `process_document_file` lo phần không đổi.
-4. **Ý nghĩa kiến trúc quan trọng:** watcher này **không quan tâm file tới từ đâu** — local upload, `rclone sync` (Drive), hay bất kỳ tool nào ghi file vào `data/inbox` đều được bắt **near-real-time** (độ trễ ≈ debounce, vài giây) qua CÙNG 1 đường. Đây là lý do local upload thấy log gần như tức thì: người dùng ghi file → inotify bắt trong ~2s → Kafka event → `ingest-worker` xử lý ngay.
-
-### R2. Scheduler (thay Celery Beat) — "đồng hồ" đẩy nguồn cloud vào watcher ở trên
-**File:** `src/app/workers/scheduler.py`
-
-Vòng lặp `asyncio` nhẹ, KHÔNG phụ thuộc Celery broker, gánh 2 việc định kỳ Beat từng làm — xem chi tiết cơ chế GDrive ở §S.
-
-### S. Google Drive Sync — 2 chế độ, chọn qua `GDRIVE_STREAM_MODE`
-**Files:** `src/app/services/gdrive_service.py` (mirror mode), `src/app/services/gdrive_change_detector.py` (stream mode), `src/app/workers/scheduler.py`, `config/rclone.conf`
-
-Đã bỏ Google API client Python (`google-api-python-client`) trong đường sync chính, chuyển sang **rclone** (binary CLI, remote `gdrive` khai báo trong `config/rclone.conf` bằng Service Account JSON, scope `drive.readonly`). Có **2 chế độ**, đánh đổi khác nhau:
-
-**Chế độ mặc định — Mirror (`GDRIVE_STREAM_MODE=false`):**
-- `GoogleDriveSyncService.sync_folder()` chạy `rclone sync` — **tải toàn bộ nội dung** file mới/đổi về `data/inbox/gdrive/`, rồi `_reconcile_deletions()` xóa file local + purge vector Qdrant cho file đã mất trên Drive.
-- Chu kỳ: `GDRIVE_SYNC_INTERVAL_SECONDS` (ưu tiên, near-real-time nếu set thấp) hoặc `GDRIVE_SYNC_INTERVAL_MINUTES` (fallback, mặc định 30 phút — **đây chính là độ trễ "rclone thấy lâu"** nếu để mặc định).
-- File hạ cánh vào `data/inbox/gdrive/` → **`file-watcher` (§R) tự bắt được** trong ~2s (debounce) vì nó theo dõi đúng thư mục này → Kafka event → ingest ngay. Vậy độ trễ tổng = `GDRIVE_SYNC_INTERVAL_*` (chờ tới lượt rclone sync) + ~2s debounce, KHÔNG phải "không có watcher cho cloud" — mà là "rclone sync đóng vai trò watcher gián tiếp, chu kỳ dài hơn watcher local".
-- Nhược điểm: `rclone sync` **mirror toàn bộ folder** — corpus lớn thì tải lại thừa (dù không đổi nội dung, vẫn phải liệt kê+so sánh cả cây), tốn băng thông + I/O đĩa.
-
-**Chế độ Stream (`GDRIVE_STREAM_MODE=true`) — "đồng bộ thông minh" bạn hỏi:**
-**File:** `src/app/services/gdrive_change_detector.py`
-- **KHÔNG mirror, KHÔNG tải nội dung lúc detect.** Mỗi chu kỳ chỉ chạy `rclone lsjson -R --hash` — lấy **metadata thôi** (path, size, modtime, md5Checksum do chính Google Drive trả sẵn, không phải rclone tự tính) → cực nhẹ, nhanh hơn mirror-sync nhiều lần vì không đụng nội dung file.
-- **Diff bằng Redis state (`gdrive:seen` hash):** so `{rel_path: md5_hoặc_modtime+size}` hiện tại với lần trước → ra chính xác file nào CREATED/MODIFIED (hash đổi), file nào REMOVED (biến mất khỏi listing).
-- **Self-healing:** còn đối chiếu chéo với Qdrant (`get_all_sources(prefix="gdrive/")`) — nếu 1 file có trên Drive, hash KHÔNG đổi, nhưng lại **thiếu vector trong Qdrant** (vd lần trước ingest lỗi) → vẫn coi là "changed", tự sửa mà không cần người can thiệp.
-- **Emit-then-mark (an toàn khi crash):** phát Kafka event **TRƯỚC** (`send_and_wait` = chờ ack bền), rồi MỚI ghi state vào Redis. Crash giữa chừng → state chưa cập nhật → vòng poll sau tự phát lại → không mất file, chỉ trùng lặp vô hại (idempotency lo).
-- **Cờ `in_flight` (Redis, TTL 1h):** đánh dấu file đang được worker xử lý, tránh detector phát trùng event khi 1 file đang dở dang giữa 2 vòng poll.
-- **`ingest-worker` là bên tải bytes thật sự** (`_handle_remote()`): nhận event có `remote_ref` (vd `"gdrive:sub/a.pdf"`) → `rclone copyto` tải **1 file duy nhất** về thư mục tạm `GDRIVE_TEMP_DIR/<doc_id>/` → đọc → chunk/embed/upsert → **luôn xóa temp** (kể cả khi lỗi, `finally: shutil.rmtree`). Đĩa đỉnh ≈ (số file xử lý song song × file lớn nhất), không phụ thuộc tổng dung lượng corpus trên Drive.
-- **Vì sao nhanh hơn rclone sync mirror:** vì mỗi chu kỳ chỉ liệt kê metadata (rẻ) thay vì tải+so nội dung, nên `GDRIVE_SYNC_INTERVAL_SECONDS` có thể để rất thấp (vd 10-20s) mà không tốn băng thông — đây là câu trả lời cho "rclone thì lâu": **lâu là do dùng mirror-sync, không phải do bản chất rclone chậm.** Stream mode dùng rclone chỉ để lsjson (rẻ) + copyto từng file khi thật sự cần (chỉ file thay đổi).
-
-### T. Google Drive Push Notifications — real-time thật (thay poll khi bật)
-**Files:** `src/app/services/gdrive_watch_service.py`, `src/app/api/routes/webhooks.py`, `src/app/workers/scheduler.py` (`_gdrive_watch_loop`), docker-compose `cloudflared`
-
-Cả 2 chế độ ở §S đều là **poll** (chủ động hỏi lại định kỳ) — độ trễ tối thiểu = 1 chu kỳ poll. Đây là cơ chế **push thật**: Google tự gọi vào server của ta ngay khi có thay đổi, dùng Drive API `changes.watch()` (KHÔNG phải rclone — rclone không hỗ trợ webhook, phần này gọi thẳng `googleapiclient.discovery.build("drive","v3",...)`).
-
-1. **Đăng ký kênh (`GDriveWatchService.register_channel`):** lấy `startPageToken` (điểm mốc bắt đầu theo dõi thay đổi), gọi `changes().watch(body={"id","type":"web_hook","address","token"})` — `address` là URL public (qua Cloudflare Tunnel) trỏ tới `POST /webhooks/gdrive`, `token` là secret tự sinh để verify request thật từ Google. Lưu channel info + `startPageToken` vào Redis.
-2. **Nhận thông báo (`POST /webhooks/gdrive`):** Google gửi request **chỉ có header, không có body** (`X-Goog-Channel-Token`, `X-Goog-Resource-State`). Verify token khớp kênh đã đăng ký; `state="sync"` (ping xác nhận lúc vừa đăng ký) → chỉ ACK 200, không xử lý gì; các state khác → `BackgroundTasks.add_task()` xử lý NGẦM rồi trả 200 ngay (Google cần ACK nhanh, trả chậm/lỗi lặp lại sẽ bị backoff/hủy kênh).
-3. **Lấy diff thật (`process_notification`):** gọi `changes().list(pageToken=...)` — trả đúng những gì đổi kể từ lần trước (không phải liệt kê lại toàn bộ như lsjson). Lọc theo phạm vi folder bằng `folder_index` (map folder_id → rel_path, dựng 1 lần lúc đăng ký kênh bằng duyệt đệ quy folder con, refresh mỗi lần gia hạn).
-4. **Tái dùng state machine an toàn của §S:** mỗi thay đổi được giao lại cho `GDriveChangeDetector.emit_changed`/`emit_removed` — CÙNG 1 Redis state `gdrive:seen`/`in_flight` với đường poll, nên push và poll không bao giờ xử lý trùng/đá nhau.
-5. **Poll cũ vẫn chạy song song làm lưới an toàn** (chu kỳ chậm hơn, theo `GDRIVE_SYNC_INTERVAL_*` hiện có) — phòng khi webhook bị lỡ (tunnel rớt, mạng gián đoạn).
-6. **Gia hạn kênh:** Google giới hạn thời gian sống của kênh, `scheduler._gdrive_watch_loop` tự `renew_channel()` (hủy kênh cũ + đăng ký mới) mỗi `GDRIVE_CHANNEL_RENEW_HOURS` (mặc định 12h).
-7. **Bề mặt public bị GIỚI HẠN CHỦ Ý:** Cloudflare Tunnel KHÔNG trỏ vào `api` (đầy đủ `/rag/chat`, `/ingest/run`, `/search`...) mà trỏ vào **`webhook_receiver.py`** — 1 ASGI app riêng, tối giản, chỉ có `POST /webhooks/gdrive` (đã verify token) + `GET /healthz`, tắt hẳn `/docs`/`/openapi.json`. Tunnel forward TOÀN BỘ path tới container đích nên nếu trỏ vào `api` thì mọi route không-xác-thực sẽ lộ ra Internet — tách app là cách chặn đúng gốc, đã verify sống: `curl <tunnel-url>/docs` → 404.
-8. **URL tunnel tự động hoàn toàn — KHÔNG cần dán tay:** `tunnel_registrar.py` (worker riêng) poll endpoint metrics nội bộ của cloudflared (`GET http://cloudflared:20241/quicktunnel` → `{"hostname": "..."}`, đã verify sống bằng cloudflared thật) mỗi `TUNNEL_REGISTRAR_POLL_SECONDS` (mặc định 10s). Khi URL đổi (mỗi lần `cloudflared` restart) → ghi Redis `gdrive:watch:base_url` + `PUBLISH gdrive:webhook_url_changed`. `scheduler._gdrive_watch_loop` chạy song song 1 pubsub listener, nhận tin là `renew_channel()` NGAY — không chờ hết chu kỳ gia hạn 12h. `GDriveWatchService._resolve_base_url()` ưu tiên đọc URL này từ Redis, fallback `.env` (`GDRIVE_WEBHOOK_BASE_URL`) nếu dùng named tunnel/domain cố định (không cần registrar). Lệnh: `make gdrive-tunnel-up` (bật cả cụm) / `make gdrive-tunnel-url` (xem URL hiện tại, chỉ để debug — không cần dán vào đâu).
-9. **Phạm vi cố ý KHÔNG làm:** xóa file local KHÔNG đồng bộ ngược lên Drive thật (quyết định giữ Service Account ở quyền `drive.readonly`, tránh rủi ro xóa nhầm dữ liệu chung trên Drive của mentor). Vẫn 1 chiều Drive → Local như §S.
-10. **BẪY CẤU HÌNH (đã gặp thật, ghi lại để không lặp):** `docker-compose env_file` **KHÔNG** strip inline comment khi vế phải **RỖNG** — dòng `GDRIVE_WEBHOOK_TOKEN=   # ghi chú` làm giá trị biến trở thành đúng chuỗi `"# ghi chú"`. Đã gây: token webhook = dòng comment (verify vẫn "khớp" vì cả 2 phía cùng giá trị rác nên bug ẩn rất lâu), và `COHERE_API_KEY` = comment — chính là lý do `reranker.py` có workaround `key.startswith("#")`. Nguy hiểm nhất là `GDRIVE_WEBHOOK_BASE_URL` (nếu Redis trống sẽ fallback về chuỗi rác làm address webhook). **Quy tắc: biến có giá trị RỖNG thì viết comment ở dòng riêng phía trên.** Dòng có giá trị (`TOP_K=5  # ghi chú`) thì strip đúng, không sao.
-11. **BẪY LOGGING:** `uvicorn` không cấu hình logger của app → thiếu `logging.basicConfig()` thì Python dùng "last resort handler" chỉ in **WARNING trở lên**, **nuốt sạch log INFO** — mất đúng dòng `"nhận notification"` cần nhất khi theo dõi real-time (triệu chứng: thấy `POST /webhooks/gdrive 200 OK` của uvicorn nhưng không có dòng log nghiệp vụ nào). `webhook_receiver.py` đã gọi `basicConfig(level=INFO)`.
-12. **credentials Drive dùng RIÊNG, không qua rclone:** `changes.watch()`/`changes.list()` là REST API thật, rclone không hỗ trợ webhook nên không tái dùng được đường credentials của `gdrive_service.py` (đã refactor thuần rclone subprocess, không còn `service_account` Python nữa) — `GDriveWatchService._load_credentials()` tự nạp file JSON độc lập, có phân biệt rõ lỗi "path là thư mục" (dấu hiệu Docker tự tạo do bind-mount file chưa tồn tại — đã gặp thật trên máy dev) với lỗi khác.
+### S. Google Drive Automated Sync & Vector Reconciliation (Auto-Purge)
+**Files:** `src/app/services/gdrive_service.py`, `src/app/tasks/gdrive_task.py`, `scripts/sync_gdrive.py`
+- Implements automated synchronization with Google Drive via Service Account / OAuth credentials.
+- **Reconciliation Engine:** Periodically checks local inbox against remote Google Drive file listings.
+- **Automated Vector Purge:** When a document is deleted from Google Drive, the reconciliation task automatically deletes the local downloaded file AND purges all corresponding document vector points from Qdrant Vector DB, maintaining 100% data consistency.
 
 ## 3. Directory Layout Deep-Dive
-- `src/app/api/`: FastAPI routes (`/ingest/run` phát per-file Kafka event; `/ingest/event` nhận event trực tiếp từ nguồn ngoài; `/ingest/preview` chạy `parser_service` đồng bộ; `/rag/stream` SSE chat; `/eval` RAG Triad; `/metrics/basic`).
-- `src/app/workers/`: **3 tiến trình đứng độc lập (KHÔNG phải Celery)** — mỗi cái là 1 container riêng, entrypoint `python -m app.workers.<tên>`:
-  - `file_watcher.py`: inotify local, near-real-time cho MỌI file hạ cánh vào `data/inbox` (xem §R).
-  - `ingest_worker.py`: consumer Kafka `document-file-events`, xử lý per-file (xem §A).
-  - `scheduler.py`: vòng lặp định kỳ — rclone sync/detect GDrive (§S) + đăng ký/gia hạn kênh push (§T) + RAG Triad eval sampled.
-  - `webhook_receiver.py`: ASGI app tối giản CHỈ có `/webhooks/gdrive` — bề mặt duy nhất lộ ra Internet qua tunnel (§T).
-  - `tunnel_registrar.py`: tự dò URL Cloudflare Quick Tunnel → Redis + pubsub, bỏ hẳn thao tác dán tay (§T).
-- `src/app/core/`: Singletons (`job_store`, `OllamaClient`, `HttpClientManager`, `KafkaProducerClient`, config). **`celery_app.py` không còn tồn tại.**
-- `src/app/services/`: Business logic thuần Python (Chunking, Parsing, Hybrid Retrieval, Rank Fusion, Sparse Encoding, Reranking, Memory, Evaluation, `gdrive_service.py` mirror mode, `gdrive_change_detector.py` stream mode, `gdrive_watch_service.py` push notification real-time, `ingestion_dispatch.py`).
-- `src/app/api/routes/webhooks.py`: `POST /webhooks/gdrive` — nhận push notification từ Google (xem §T).
-- `src/app/schemas/streaming.py`: `FileIngestEvent`/`ChangeType` — schema chung cho MỌI nguồn (local/GDrive/tương lai S3), không phân biệt nguồn ở tầng schema.
-- `src/app/tasks/`: **CHỈ còn `evaluation.py`** (RAG Triad, gọi từ scheduler qua `run_evaluation_cycle` trực tiếp, không qua Celery). `ingest.py`/`gdrive_task.py` đã bị xóa.
-- `tests/`: pytest suite (227+ test) — `test_gdrive_service.py` (mirror mode), `test_gdrive_change_detector.py` (stream mode, lsjson-diff + self-healing), `test_gdrive_watch_service.py` (push notification, channel lifecycle, folder scope filter), `test_webhooks_gdrive.py` (route xác thực token + ACK), `test_kafka.py` (`kafka_client.py`).
-- `scripts/`: E2E polling tests, streaming test.
+- `src/app/api/`: FastAPI routes (`/ingest/run` triggers Celery; `/ingest/preview` runs `parser_service` synchronously; `/rag/stream` for SSE chat; `/eval` for RAG Triad).
+- `src/app/core/`: Initializes Singletons (`job_store`, `celery_app`, `OllamaClient`, `HttpClientManager`, `KafkaClient`, config).
+- `src/app/services/`: Pure Python business logic (Chunking, Parsing, Hybrid Retrieval, Rank Fusion, Sparse Encoding, Reranking, Memory, Evaluation, GDrive Sync, Kafka Consumer).
+- `src/app/tasks/`: Celery task definitions (Ingest, Evaluation, GDrive Sync).
+- `tests/`: Extensive pytest suite (178+ test cases covering async RAG, hybrid search, RRF, streaming, Kafka events, GDrive sync, and rerankers).
+- `scripts/`: E2E async polling tests, streaming test (`test_streaming.py`), GDrive sync script (`sync_gdrive.py`), and environment bootstrapping.
 
 ## 4. Operational Summary
 If you (Claude) need to debug or extend this system:
-1. **Adding a new Reranker strategy:** Inherit from `BaseReranker` in `src/app/services/reranker.py` và đăng ký trong `RerankerFactory`.
-2. **Switching Reranker at runtime:** Đổi `RERANKER_TYPE` trong `.env` (`onnx` | `cohere` | `none`).
-3. **Debug luồng ingest per-file:** Xem log `docker compose logs file-watcher ingest-worker scheduler`; kiểm tra DLQ topic `document-file-dlq`; `GET /jobs/{job_id}` xem per-file status qua `job_store.get_job_files()`.
-4. **GDrive sync chậm/không thấy file mới:** Kiểm tra `GDRIVE_STREAM_MODE` (`true` = nhanh, chỉ lsjson-diff; `false` = mirror, chậm hơn theo `GDRIVE_SYNC_INTERVAL_MINUTES`). Xem log `scheduler` container. Reset state cưỡng bức: `GDriveChangeDetector().reset_seen_state()`.
-5. **Thêm 1 nguồn mới (S3, webhook...):** KHÔNG cần sửa `ingest_worker.py`/schema — chỉ cần 1 producer mới (giống `GDriveChangeDetector`) tự phát `FileIngestEvent` vào `document-file-events` (trực tiếp hoặc qua `POST /ingest/event`). Nếu nguồn cần tải-tạm (không mirror), set `remote_ref` và thêm nhánh tải trong `IngestWorker._handle_remote()`.
-6. **Changing LLM/Vector size:** Update `.env` (`OLLAMA_EMBED_MODEL`/`OLLAMA_LLM_MODEL` và `VECTOR_SIZE`). Qdrant collection phải tạo lại nếu đổi vector size.
-7. **Debug ingestion bị treo:** Redis (`job_store` keys), log `ingest-worker` — không còn Celery worker để soi nữa, mọi lỗi giờ nằm trong 3 worker container ở trên.
+1. **Adding a new Reranker strategy:** Inherit from `BaseReranker` in `src/app/services/reranker.py` and register it in `RerankerFactory`.
+2. **Switching Reranker at runtime:** Update `RERANKER_TYPE` in `.env` (`onnx` | `cohere` | `none`).
+3. **Debugging Kafka Event Flow:** Inspect Kafka container logs (`docker compose logs kafka`) or check DLQ topic `document-ingestion-dlq`.
+4. **Google Drive Sync Issues:** Check `gdrive_service.py` credentials, verify Service Account permissions, or run `python scripts/sync_gdrive.py` manually.
+5. **Changing LLM/Vector size:** Update `.env` (`OLLAMA_EMBED_MODEL` and `VECTOR_SIZE`). Qdrant collection must be re-created if vector size changes.
+6. **Debugging ingestion getting stuck:** Look into Redis (`redis-cli get lock:inbox` or `all_jobs`) and the Celery worker logs. The `FolderReader` or a specific file might be causing a silent hang if an exception isn't caught properly in the subtask.
