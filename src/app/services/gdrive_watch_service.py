@@ -344,7 +344,26 @@ class GDriveWatchService:
                 if rel_path is None:
                     continue  # Ngoài phạm vi folder ta theo dõi.
 
+                # Dedup theo CHÍNH state 'gdrive:seen' mà compute_changes() (nhánh
+                # poll) đã dùng — BẮT BUỘC phải có ở đây. Google Changes API phát
+                # NHIỀU change token riêng biệt cho CÙNG 1 file trong lúc xử lý 1
+                # lần upload (thumbnail, virus scan, search index...), dù nội dung
+                # không hề đổi — đã quan sát thực tế 6 webhook trong 25 giây cho 1
+                # file. Không dedupe ở đây → emit_changed() vô điều kiện mỗi lần →
+                # Kafka → worker xử lý lại → log lặp "Processing"/"Skipped" liên
+                # tục, dù VĐ1 (self-heal ở nhánh poll) đã được vá — đây là đường
+                # HOÀN TOÀN khác, self-heal không chạm tới được.
+                seen_raw = self.redis.hget(self.detector.seen_key, rel_path)
+                seen_val = (
+                    seen_raw.decode() if isinstance(seen_raw, bytes) else seen_raw
+                )
+
                 if is_removed:
+                    if seen_val is None:
+                        # Chưa từng track file này (hoặc đã xử lý removal rồi) —
+                        # khớp đúng ngữ nghĩa removed_set của compute_changes(),
+                        # vốn chỉ coi là 'removed' nếu trước đó có trong 'seen'.
+                        continue
                     await self.detector.emit_removed(rel_path)
                     removed_count += 1
                 else:
@@ -352,6 +371,8 @@ class GDriveWatchService:
                     change_key = md5 or (
                         f"{file.get('modifiedTime', '')}|{file.get('size', '')}"
                     )
+                    if seen_val == change_key:
+                        continue  # Nội dung KHÔNG đổi — notification thừa, bỏ qua.
                     await self.detector.emit_changed(_Change(rel_path, change_key))
                     changed_count += 1
 

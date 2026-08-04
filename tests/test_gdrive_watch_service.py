@@ -299,3 +299,137 @@ async def test_process_notification_falls_back_to_modtime_size_key(mocker):
     watch.detector.emit_changed.assert_called_once_with(
         _Change("doc.gdoc", "2026-01-01T00:00:00Z|100")
     )
+
+
+# ── Dedup theo 'gdrive:seen' (chống Google gửi nhiều notification cho 1 file) ──
+#
+# Google Changes API có thể phát NHIỀU change token riêng biệt cho CÙNG 1 file
+# trong lúc xử lý 1 lần upload (thumbnail, virus scan, search index...), dù nội
+# dung không hề đổi — quan sát thực tế: 6 webhook trong 25 giây cho 1 file.
+# process_notification() PHẢI dedupe theo đúng state 'gdrive:seen' mà
+# compute_changes() (nhánh poll) dùng, nếu không sẽ emit_changed() lại vô điều
+# kiện mỗi lần → Kafka → worker xử lý lại → log lặp "Processing"/"Skipped".
+
+
+def _mock_hget(watch, value: str | bytes | None) -> None:
+    """Cấu hình watch.redis.hget(seen_key, rel_path) trả về ``value`` cho mọi rel_path."""
+    watch.detector.seen_key = "gdrive:seen"
+    watch.redis.hget.return_value = value
+
+
+@pytest.mark.asyncio
+async def test_process_notification_skips_changed_when_hash_unchanged(mocker):
+    """Notification thừa (nội dung KHÔNG đổi so với 'gdrive:seen') → KHÔNG emit."""
+    watch = _make_service(mocker)
+    watch.redis.get.return_value = b"start_tok"
+    mocker.patch.object(watch, "_load_folder_index", return_value={"root123": ""})
+    _mock_hget(watch, "abc123")  # đúng bằng md5Checksum bên dưới
+
+    watch.service.changes().list().execute.return_value = {
+        "changes": [
+            {
+                "fileId": "f1",
+                "removed": False,
+                "file": {
+                    "id": "f1",
+                    "name": "new.pdf",
+                    "parents": ["root123"],
+                    "mimeType": "application/pdf",
+                    "md5Checksum": "abc123",
+                },
+            }
+        ],
+        "nextPageToken": None,
+        "newStartPageToken": "new_tok",
+    }
+
+    result = await watch.process_notification()
+
+    assert result == {"changed": 0, "removed": 0}
+    watch.detector.emit_changed.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_process_notification_emits_changed_when_hash_differs(mocker):
+    """Nội dung THẬT SỰ đổi (khác 'gdrive:seen') → vẫn emit bình thường."""
+    watch = _make_service(mocker)
+    watch.redis.get.return_value = b"start_tok"
+    mocker.patch.object(watch, "_load_folder_index", return_value={"root123": ""})
+    _mock_hget(watch, "old_hash")
+
+    watch.service.changes().list().execute.return_value = {
+        "changes": [
+            {
+                "fileId": "f1",
+                "removed": False,
+                "file": {
+                    "id": "f1",
+                    "name": "new.pdf",
+                    "parents": ["root123"],
+                    "mimeType": "application/pdf",
+                    "md5Checksum": "new_hash",
+                },
+            }
+        ],
+        "nextPageToken": None,
+        "newStartPageToken": "new_tok",
+    }
+
+    result = await watch.process_notification()
+
+    assert result == {"changed": 1, "removed": 0}
+    watch.detector.emit_changed.assert_called_once_with(_Change("new.pdf", "new_hash"))
+
+
+@pytest.mark.asyncio
+async def test_process_notification_skips_removed_when_never_seen(mocker):
+    """Removal thừa (file chưa từng có trong 'gdrive:seen') → KHÔNG emit — khớp
+    đúng ngữ nghĩa removed_set của compute_changes() (chỉ coi là removed nếu
+    trước đó CÓ trong seen)."""
+    watch = _make_service(mocker)
+    watch.redis.get.return_value = b"start_tok"
+    mocker.patch.object(watch, "_load_folder_index", return_value={"root123": ""})
+    _mock_hget(watch, None)
+
+    watch.service.changes().list().execute.return_value = {
+        "changes": [
+            {
+                "fileId": "f2",
+                "removed": True,
+                "file": {"id": "f2", "name": "gone.pdf", "parents": ["root123"]},
+            }
+        ],
+        "nextPageToken": None,
+        "newStartPageToken": "new_tok",
+    }
+
+    result = await watch.process_notification()
+
+    assert result == {"changed": 0, "removed": 0}
+    watch.detector.emit_removed.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_process_notification_emits_removed_when_previously_seen(mocker):
+    """File TRƯỚC ĐÓ có trong 'gdrive:seen' và giờ bị xoá → vẫn emit bình thường."""
+    watch = _make_service(mocker)
+    watch.redis.get.return_value = b"start_tok"
+    mocker.patch.object(watch, "_load_folder_index", return_value={"root123": ""})
+    _mock_hget(watch, "abc123")
+
+    watch.service.changes().list().execute.return_value = {
+        "changes": [
+            {
+                "fileId": "f2",
+                "removed": True,
+                "file": {"id": "f2", "name": "gone.pdf", "parents": ["root123"]},
+            }
+        ],
+        "nextPageToken": None,
+        "newStartPageToken": "new_tok",
+    }
+
+    result = await watch.process_notification()
+
+    assert result == {"changed": 0, "removed": 1}
+    watch.detector.emit_removed.assert_called_once_with("gone.pdf")
