@@ -29,6 +29,8 @@ logger = logging.getLogger(__name__)
 # Khoá Redis
 BUFFER_KEY = "rag:eval:buffer"  # list các lượt RAG gần nhất (JSON)
 LATEST_KEY = "rag:eval:latest"  # kết quả chấm điểm tổng hợp gần nhất (JSON)
+HISTORY_KEY = "rag:eval:history"  # list kết quả từng chu kỳ (JSON) cho chart xu hướng
+HISTORY_MAXLEN = 100  # giữ 100 điểm chấm gần nhất (đủ vẽ đường xu hướng)
 
 _MAX_CONTEXT_CHARS = 2000  # cắt ngữ cảnh khi đưa vào prompt judge
 
@@ -165,11 +167,30 @@ def sample_interactions(n: int) -> list[dict]:
 
 
 def store_latest(result: dict) -> None:
-    """Lưu kết quả chấm điểm tổng hợp gần nhất."""
+    """Lưu kết quả chấm điểm gần nhất + nối vào lịch sử (cho chart xu hướng)."""
     try:
-        _get_redis_client().set(LATEST_KEY, json.dumps(result, ensure_ascii=False))
+        client = _get_redis_client()
+        payload = json.dumps(result, ensure_ascii=False)
+        client.set(LATEST_KEY, payload)
+        # Chỉ nối vào lịch sử khi có điểm thật (bỏ qua chu kỳ buffer rỗng) — chart
+        # xu hướng không nên có điểm None làm gãy đường.
+        if result.get("overall") is not None:
+            pipe = client.pipeline()
+            pipe.lpush(HISTORY_KEY, payload)
+            pipe.ltrim(HISTORY_KEY, 0, HISTORY_MAXLEN - 1)
+            pipe.execute()
     except Exception:
         logger.exception("Không lưu được kết quả eval gần nhất.")
+
+
+def get_history(limit: int = HISTORY_MAXLEN) -> list[dict]:
+    """Lịch sử điểm RAG Triad, mới nhất trước (cho chart xu hướng)."""
+    try:
+        raw = _get_redis_client().lrange(HISTORY_KEY, 0, max(0, limit - 1))
+        return [json.loads(r) for r in raw]
+    except Exception:
+        logger.exception("Không đọc được lịch sử eval.")
+        return []
 
 
 def get_latest() -> dict | None:

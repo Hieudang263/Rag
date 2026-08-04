@@ -677,6 +677,21 @@ class IngestWorker:
             logger.info("Đã chuyển message lỗi sang DLQ '%s'.", self.dlq_topic)
         except Exception as exc:  # noqa: BLE001
             logger.error("Không gửi được DLQ: %s", exc)
+        finally:
+            # Ghi bản sao gọn vào Redis cho dashboard (GET /metrics/dlq) — dù gửi
+            # Kafka DLQ có lỗi thì vẫn muốn thấy file này đã "chết hẳn". Suy ra
+            # source_path từ payload để hiện tên file thay vì JSON thô.
+            try:
+                from app.services import dlq_store
+
+                source = raw_payload
+                try:
+                    source = json.loads(raw_payload).get("source_path", raw_payload)
+                except Exception:  # noqa: BLE001
+                    pass
+                dlq_store.record(str(source), error_msg)
+            except Exception as exc:  # noqa: BLE001
+                logger.debug("Ghi dlq_store lỗi: %s", exc)
 
     async def run_forever(self) -> None:
         await self.start()

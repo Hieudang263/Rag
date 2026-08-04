@@ -141,11 +141,22 @@ class FileWatcher:
             self.watch_folder,
             self.debounce,
         )
+        # Local Inbox = watcher đang chạy. Báo ngay cho dashboard (Connector
+        # Health) + heartbeat định kỳ để có mốc "hoạt động gần nhất".
+        from app.services import connector_status
+
+        connector_status.report("inbox", True, f"đang theo dõi {self.watch_folder}")
 
         try:
+            beats = 0
             while self._running:
                 await self._flush_due()
                 await asyncio.sleep(0.5)
+                beats += 1
+                if beats % 60 == 0:  # ~30s: cập nhật timestamp heartbeat
+                    connector_status.report(
+                        "inbox", True, f"đang theo dõi {self.watch_folder}"
+                    )
         except asyncio.CancelledError:
             logger.info("FileWatcher nhận tín hiệu hủy.")
         finally:

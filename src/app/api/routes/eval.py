@@ -15,6 +15,7 @@ from pydantic import BaseModel, Field
 
 from app.services.evaluation_service import (
     evaluate_triad,
+    get_history,
     get_latest,
     run_evaluation_cycle,
 )
@@ -55,6 +56,17 @@ def latest_triad() -> dict:
             "note": "Chưa có kết quả — beat chưa chạy hoặc buffer rỗng.",
         }
     return {"available": True, **result}
+
+
+@router.get(
+    "/rag-triad/history",
+    status_code=status.HTTP_200_OK,
+    summary="Lịch sử điểm RAG Triad (cho chart xu hướng)",
+)
+def triad_history(limit: int = 100) -> dict:
+    # Trả cũ→mới để chart vẽ theo thời gian tăng dần (get_history trả mới nhất trước).
+    items = list(reversed(get_history(limit)))
+    return {"count": len(items), "history": items}
 
 
 @router.post(

@@ -8,6 +8,9 @@ import { RealtimeTable, PipelineEvent } from '@/components/RealtimeTable';
 import { PipelineFlow } from '@/components/PipelineFlow';
 import { SourceLogRow, SourceLogEntry } from '@/components/SourceLogRow';
 import InboxFileManager from '@/components/InboxFileManager';
+import { SystemHealthPanel, InfraService, ConnectorHealth } from '@/components/SystemHealthPanel';
+import { RagTriadChart, TriadPoint } from '@/components/RagTriadChart';
+import { DlqPanel, DlqItem } from '@/components/DlqPanel';
 
 export interface RagTraceEvent {
   event_type: 'rag_trace';
@@ -117,7 +120,7 @@ function keepTerminalDocuments(
 }
 
 export default function Dashboard() {
-  const [activeTab, setActiveTab] = useState<'ingestion' | 'rag' | 'files'>('ingestion');
+  const [activeTab, setActiveTab] = useState<'ingestion' | 'rag' | 'files' | 'health'>('ingestion');
   const [documents, setDocuments] = useState<Record<string, PipelineEvent>>({});
   const [sourceLogs, setSourceLogs] = useState<Record<string, SourceLogEntry[]>>({
     inbox: [],
@@ -131,6 +134,12 @@ export default function Dashboard() {
   const [ragTraces, setRagTraces] = useState<RagTraceEvent[]>([]);
   const [isConnected, setIsConnected] = useState(false);
   const [metrics, setMetrics] = useState<SystemMetrics | null>(null);
+  // ── Monitoring dashboards state ──────────────────────────────────────────────
+  const [infraServices, setInfraServices] = useState<InfraService[]>([]);
+  const [connectors, setConnectors] = useState<ConnectorHealth[]>([]);
+  const [healthUpdate, setHealthUpdate] = useState<number | null>(null);
+  const [dlq, setDlq] = useState<{ total: number; recent: DlqItem[] }>({ total: 0, recent: [] });
+  const [evalHistory, setEvalHistory] = useState<TriadPoint[]>([]);
   const [recentJobs, setRecentJobs] = useState<JobItem[]>([]);
   const [jobsTotal, setJobsTotal] = useState(0);
   const [jobsExpanded, setJobsExpanded] = useState(false);
@@ -154,11 +163,18 @@ export default function Dashboard() {
   // trang lúc hệ thống rảnh sẽ trống trơn (trông như hỏng). Dùng chung cho: lúc
   // mount, poll định kỳ, và ngay sau khi reconnect (lấp dữ liệu mất lúc đứt).
   const hydrate = useCallback(async () => {
-    const [metricsRes, jobsRes, tracesRes] = await Promise.allSettled([
-      fetch(`${API_BASE}/metrics/basic`).then((r) => (r.ok ? r.json() : null)),
-      fetch(`${API_BASE}/jobs?limit=${jobsLimit}`).then((r) => (r.ok ? r.json() : null)),
-      fetch(`${API_BASE}/rag/traces`).then((r) => (r.ok ? r.json() : null)),
-    ]);
+    const [metricsRes, jobsRes, tracesRes, healthRes, connRes, dlqRes, evalRes] =
+      await Promise.allSettled([
+        fetch(`${API_BASE}/metrics/basic`).then((r) => (r.ok ? r.json() : null)),
+        fetch(`${API_BASE}/jobs?limit=${jobsLimit}`).then((r) => (r.ok ? r.json() : null)),
+        fetch(`${API_BASE}/rag/traces`).then((r) => (r.ok ? r.json() : null)),
+        // Snapshot ban đầu cho các dashboard giám sát — WebSocket chỉ mang delta
+        // khi ĐỔI trạng thái, nên không có bước này thì bảng trống tới lần đổi đầu.
+        fetch(`${API_BASE}/health/services`).then((r) => (r.ok ? r.json() : null)),
+        fetch(`${API_BASE}/health/connectors`).then((r) => (r.ok ? r.json() : null)),
+        fetch(`${API_BASE}/metrics/dlq`).then((r) => (r.ok ? r.json() : null)),
+        fetch(`${API_BASE}/eval/rag-triad/history`).then((r) => (r.ok ? r.json() : null)),
+      ]);
     if (metricsRes.status === 'fulfilled' && metricsRes.value) {
       setMetrics(metricsRes.value as SystemMetrics);
     }
@@ -171,6 +187,19 @@ export default function Dashboard() {
       if (traces.length > 0) {
         setRagTraces(traces);
       }
+    }
+    if (healthRes.status === 'fulfilled' && healthRes.value) {
+      setInfraServices(healthRes.value.services ?? []);
+      setHealthUpdate(healthRes.value.timestamp ?? Date.now() / 1000);
+    }
+    if (connRes.status === 'fulfilled' && connRes.value) {
+      setConnectors(connRes.value.connectors ?? []);
+    }
+    if (dlqRes.status === 'fulfilled' && dlqRes.value) {
+      setDlq({ total: dlqRes.value.total ?? 0, recent: dlqRes.value.recent ?? [] });
+    }
+    if (evalRes.status === 'fulfilled' && evalRes.value) {
+      setEvalHistory(evalRes.value.history ?? []);
     }
     // API chưa sẵn sàng → im lặng, lần poll sau tự thử lại.
   }, [jobsLimit]);
@@ -431,6 +460,20 @@ export default function Dashboard() {
           return;
         }
 
+        // Sức khỏe hạ tầng (edge-triggered): chỉ tới khi 1 dịch vụ up↔down.
+        if (data && data.event_type === 'health_status') {
+          setInfraServices(data.services || []);
+          setHealthUpdate(data.timestamp || Date.now() / 1000);
+          return;
+        }
+
+        // Sức khỏe connector (edge-triggered): tới khi 1 nguồn nạp up↔down.
+        if (data && data.event_type === 'connector_status') {
+          setConnectors(data.connectors || []);
+          setHealthUpdate(data.timestamp || Date.now() / 1000);
+          return;
+        }
+
         // Log riêng cho thao tác Qdrant (upsert/delete vector) — CHỈ ghi vào
         // sourceLogs['qdrant'], KHÔNG đụng `documents`. Sự kiện file ingestion
         // thật (step=indexing) đã cập nhật `documents` rồi; nếu event này cũng
@@ -630,6 +673,22 @@ export default function Dashboard() {
             }`}
           >
             <span>🗃️ Tab 3: Quản Lý File Tải Lên & File Tạm</span>
+          </button>
+
+          <button
+            onClick={() => setActiveTab('health')}
+            className={`px-5 py-2.5 text-sm font-bold rounded-xl transition flex items-center gap-2 ${
+              activeTab === 'health'
+                ? 'bg-gradient-to-r from-rose-600 to-red-600 text-white shadow-md'
+                : 'bg-white/70 text-slate-600 hover:bg-white hover:text-slate-900 border border-slate-200'
+            }`}
+          >
+            <span>🩺 Tab 4: System Health & Monitoring</span>
+            {/* Chấm cảnh báo đỏ khi có dịch vụ/connector đang lỗi */}
+            {(infraServices.some((s) => !s.ok) ||
+              connectors.some((c) => c.enabled && !c.ok)) && (
+              <span className="w-2 h-2 rounded-full bg-red-400 animate-pulse" />
+            )}
           </button>
         </div>
 
@@ -836,6 +895,9 @@ export default function Dashboard() {
                 </>
               )}
             </div>
+
+            {/* Dead-Letter Queue — file thất bại vĩnh viễn (reliability signal) */}
+            <DlqPanel total={dlq.total} recent={dlq.recent} />
           </motion.div>
         )}
 
@@ -867,6 +929,9 @@ export default function Dashboard() {
                 Mở OpenWebUI Chat Window ↗
               </a>
             </div>
+
+            {/* RAG Triad — chất lượng trả lời chấm ngầm định kỳ (#4) */}
+            <RagTriadChart history={evalHistory} />
 
             {/* User Data Flow & Step Tracker Timeline */}
             <div className="space-y-4">
@@ -1099,6 +1164,17 @@ export default function Dashboard() {
           >
             <InboxFileManager apiBase={API_BASE} />
           </motion.div>
+        )}
+
+        {/* Tab 4: System Health & Monitoring (#1 hạ tầng + #2 connector + #5 hiệu năng) */}
+        {activeTab === 'health' && (
+          <SystemHealthPanel
+            services={infraServices}
+            connectors={connectors}
+            wsConnected={isConnected}
+            lastUpdate={healthUpdate}
+            traces={ragTraces}
+          />
         )}
 
         {/* Custom Confirmation Modal */}

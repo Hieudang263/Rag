@@ -20,6 +20,7 @@ import logging
 import signal
 
 from app.core.config import settings
+from app.services import connector_status
 
 logger = logging.getLogger(__name__)
 
@@ -66,8 +67,11 @@ class Scheduler:
                         res.get("downloaded"),
                         res.get("deleted"),
                     )
+                # rclone lsjson/sync chạy trót lọt = credentials + kết nối Drive OK.
+                connector_status.report("gdrive", True, "kết nối Drive OK")
             except Exception as exc:  # noqa: BLE001 - best-effort
                 logger.error("Scheduler: gdrive sync lỗi: %s", exc)
+                connector_status.report("gdrive", False, str(exc)[:200])
             await asyncio.sleep(interval)
 
     async def _run_stream_cycle(self, detector) -> None:
@@ -178,8 +182,10 @@ class Scheduler:
                 n = await service.poll_once()
                 if n:
                     logger.info("Scheduler: S3 watch phát %d event.", n)
+                connector_status.report("s3", True, "SQS long-poll OK")
             except Exception as exc:  # noqa: BLE001 - best-effort
                 logger.error("Scheduler: S3 watch lỗi: %s", exc)
+                connector_status.report("s3", False, str(exc)[:200])
                 # Backoff nhỏ chỉ khi LỖI (vd LocalStack/SQS tạm chết) — đường bình
                 # thường KHÔNG sleep, vì receive_message tự long-poll rồi.
                 await asyncio.sleep(5)
@@ -200,10 +206,14 @@ class Scheduler:
             ok = await asyncio.to_thread(watch.register_webhook)
             if ok:
                 logger.info("Scheduler: webhook Telegram sẵn sàng (%s).", reason)
+                connector_status.report("telegram", True, "webhook đã đăng ký")
                 return True
             else:
                 logger.warning(
                     "Scheduler: đăng ký webhook Telegram thất bại (%s).", reason
+                )
+                connector_status.report(
+                    "telegram", False, "đăng ký webhook thất bại (token/tunnel?)"
                 )
                 return False
 
@@ -235,8 +245,10 @@ class Scheduler:
                 n = await service.idle_cycle()
                 if n:
                     logger.info("Scheduler: Email watch phát %d event.", n)
+                connector_status.report("email", True, "IMAP IDLE OK")
             except Exception as exc:  # noqa: BLE001 - best-effort
                 logger.error("Scheduler: Email watch lỗi: %s", exc)
+                connector_status.report("email", False, str(exc)[:200])
                 # Backoff chỉ khi LỖI (vd mất kết nối IMAP) — đường bình thường
                 # KHÔNG sleep, vì idle_check tự block rồi.
                 await asyncio.sleep(30)
@@ -244,6 +256,25 @@ class Scheduler:
     async def run_forever(self) -> None:
         self._running = True
         tasks: list[asyncio.Task] = []
+
+        # Ghi trạng thái ban đầu cho TẤT CẢ connector ngay lúc khởi động → bảng
+        # Connector Health có đủ hàng cố định, không chờ vòng poll đầu tiên. Nguồn
+        # đã tắt (ENABLED=false) hiện rõ "đã tắt" thay vì trống/nhấp nháy.
+        connector_status.report(
+            "gdrive", False, "đang khởi động…", enabled=settings.gdrive_enabled
+        )
+        connector_status.report(
+            "s3", False, "đang khởi động…", enabled=settings.s3_enabled
+        )
+        connector_status.report(
+            "email", False, "đang khởi động…", enabled=settings.email_enabled
+        )
+        connector_status.report(
+            "telegram",
+            False,
+            "đang khởi động…",
+            enabled=settings.telegram_webhook_enabled,
+        )
 
         if settings.gdrive_enabled:
             if settings.gdrive_webhook_enabled:

@@ -22,7 +22,17 @@ logger = logging.getLogger(__name__)
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    # Vòng dò sức khỏe hạ tầng DUY NHẤT phía server (edge-triggered → WebSocket).
+    # Chạy trong tiến trình api vì đây là nơi phục vụ dashboard + giữ WS.
+    from app.services.health_monitor import run_health_monitor
+
+    health_task = asyncio.create_task(run_health_monitor())
     yield
+    health_task.cancel()
+    try:
+        await health_task
+    except (asyncio.CancelledError, Exception):  # noqa: BLE001
+        pass
     await HttpClientManager.close()
     try:
         from app.clients.kafka_client import kafka_producer

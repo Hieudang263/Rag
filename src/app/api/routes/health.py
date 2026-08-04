@@ -5,6 +5,8 @@ from app.controllers.health_controller import (
     get_liveness,
     get_readiness,
 )
+from app.services import connector_status
+from app.services.health_monitor import get_latest_snapshot
 
 router = APIRouter(tags=["system"])
 
@@ -27,3 +29,18 @@ def ready() -> dict[str, object]:
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=payload
         )
     return payload
+
+
+@router.get("/health/services", status_code=status.HTTP_200_OK)
+def health_services() -> dict[str, object]:
+    """Snapshot sức khỏe hạ tầng (Qdrant/Ollama/Redis/Kafka) cho dashboard.
+
+    WebSocket đẩy delta khi ĐỔI trạng thái; endpoint này cấp trạng thái hiện tại
+    lúc client mới mở trang / reconnect."""
+    return get_latest_snapshot()
+
+
+@router.get("/health/connectors", status_code=status.HTTP_200_OK)
+def health_connectors() -> dict[str, object]:
+    """Snapshot sức khỏe các nguồn nạp (Inbox/GDrive/S3/Email/Telegram)."""
+    return connector_status.get_snapshot()

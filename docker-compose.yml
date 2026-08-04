@@ -156,6 +156,10 @@ services:
       - .env
     environment:
       KAFKA_BOOTSTRAP_SERVERS: kafka:9092
+      # Cần REDIS_URL để báo cáo heartbeat "Local Inbox" cho dashboard Connector
+      # Health — thiếu thì job_store trỏ localhost (không có redis) và ghi thất bại
+      # âm thầm. redis nằm trên ragnet (network file-watcher đã tham gia).
+      REDIS_URL: redis://redis:6379/0
       TZ: Asia/Ho_Chi_Minh
     command: python -m app.workers.file_watcher
     depends_on:
