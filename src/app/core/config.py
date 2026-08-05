@@ -267,6 +267,13 @@ class Settings:
     ingest_consumer_group: str = os.getenv("INGEST_CONSUMER_GROUP", "file-ingest-group")
     # Số lần retry tại chỗ trước khi đẩy 1 file lỗi sang DLQ.
     ingest_max_retries: int = int(os.getenv("INGEST_MAX_RETRIES", "3"))
+    # Vòng lặp replay dài hạn (scheduler) cho file DLQ vì Qdrant sập — lịch
+    # 3'/6'/12', tối đa 3 lần (xem app.services.dlq_replay). Bật mặc định vì
+    # đây là lưới an toàn thuần túy, không có side-effect nếu không có gì để
+    # replay.
+    dlq_replay_enabled: bool = (
+        os.getenv("DLQ_REPLAY_ENABLED", "true").lower() == "true"
+    )
     # Micro-batch embedding: số chunk gom mỗi lần gọi Ollama /api/embed.
     embed_batch_size: int = int(os.getenv("EMBED_BATCH_SIZE", "64"))
     # Số file xử lý SONG SONG trong 1 worker (Option C). Nên khớp OLLAMA_NUM_PARALLEL

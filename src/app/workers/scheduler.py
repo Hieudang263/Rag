@@ -11,15 +11,21 @@ bằng asyncio loop nhẹ (không phụ thuộc broker):
      — giữ nguyên semantics lấy mẫu 5 lượt/15' như thời Beat (chỉ đổi trigger).
 
 Cả hai là best-effort: 1 vòng lỗi chỉ log, không làm chết loop.
+
+  3. **DLQ replay** (``_dlq_replay_loop``): phát lại vào Kafka các file rơi DLQ
+     vì Qdrant sập (lịch 3'/6'/12', tối đa 3 lần — xem ``app.services.dlq_replay``).
+     Cùng nguyên tắc best-effort: tick lỗi chỉ log, không chết loop.
 """
 
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import signal
 import time
 
+from app.clients.kafka_client import kafka_producer
 from app.core.config import settings
 from app.services import connector_status
 
@@ -30,6 +36,10 @@ logger = logging.getLogger(__name__)
 # làm chu kỳ cứng — xem _renew_delay_seconds()).
 _GDRIVE_RENEW_SAFETY_RATIO = 0.8
 _GDRIVE_RENEW_MIN_SECONDS = 60.0
+
+# Nhịp tick của _dlq_replay_loop — đủ mịn so với đơn vị PHÚT của lịch backoff
+# (3'/6'/12') trong app.services.dlq_replay.
+_DLQ_REPLAY_TICK_SECONDS = 30.0
 
 
 def _renew_delay_seconds(expiration_ms: int | None, ceiling_seconds: float) -> float:
@@ -300,6 +310,42 @@ class Scheduler:
                 # KHÔNG sleep, vì idle_check tự block rồi.
                 await asyncio.sleep(30)
 
+    async def _dlq_replay_loop(self) -> None:
+        """Phát lại các file đã tới hạn retry vào ĐÚNG topic gốc
+        (``document-file-events``) — ``ingest_worker`` xử lý y hệt message
+        thường (idempotent nhờ point-id xác định). Xem ``app.services.dlq_replay``
+        cho toàn bộ logic đếm lần/lịch hẹn giờ; loop này chỉ đọc due() + phát."""
+        from app.services import dlq_replay
+
+        while self._running:
+            try:
+                for doc_id, item in dlq_replay.due():
+                    try:
+                        value = json.loads(item.get("raw_payload", ""))
+                    except Exception:  # noqa: BLE001 - payload hỏng, không cứu được
+                        logger.error(
+                            "dlq_replay: raw_payload hỏng '%s' — bỏ.", doc_id
+                        )
+                        dlq_replay.clear(doc_id)
+                        continue
+                    # Kafka lỗi ở đây -> KHÔNG mark_replayed -> item còn nguyên
+                    # trong ZSET, tick sau tự thử lại (không tiêu lượt retry Qdrant).
+                    await kafka_producer.send_event(
+                        topic=settings.kafka_topic_file_events,
+                        value=value,
+                        key=doc_id,
+                    )
+                    dlq_replay.mark_replayed(doc_id)
+                    logger.info(
+                        "dlq_replay: đã phát lại '%s' (lần %s/%d).",
+                        doc_id,
+                        item.get("retry_count"),
+                        3,
+                    )
+            except Exception as exc:  # noqa: BLE001 - best-effort, không chết loop
+                logger.error("dlq_replay: vòng lặp lỗi: %s", exc)
+            await asyncio.sleep(_DLQ_REPLAY_TICK_SECONDS)
+
     async def run_forever(self) -> None:
         self._running = True
         tasks: list[asyncio.Task] = []
@@ -392,6 +438,17 @@ class Scheduler:
             )
         else:
             logger.info("Scheduler: EMAIL_ENABLED=false → bỏ qua Email watch loop.")
+
+        if settings.dlq_replay_enabled:
+            tasks.append(asyncio.create_task(self._dlq_replay_loop()))
+            logger.info(
+                "Scheduler: bật DLQ replay (3'/6'/12', tối đa 3 lần, chỉ cho lỗi "
+                "Qdrant sập)."
+            )
+        else:
+            logger.info(
+                "Scheduler: DLQ_REPLAY_ENABLED=false → bỏ qua DLQ replay loop."
+            )
 
         if not tasks:
             logger.warning("Scheduler: không có loop nào được bật, đứng chờ.")

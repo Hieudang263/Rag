@@ -26,6 +26,16 @@ copy/forward về lại chính INBOX — cả 2 đều là nguyên nhân NGOÀI 
 của app) bị chặn bằng key Redis theo hash Message-ID trước khi ghi đĩa/emit
 event, tránh lưu trùng file trên đĩa dưới 2 UID khác nhau cho cùng 1 tài liệu.
 
+Dedup dùng **two-phase state** (``HSETNX`` atomic, field ``state`` +
+``uid`` + ``attempts``) thay vì claim boolean 1-lần: nếu Kafka chết giữa
+chừng lúc gửi 1 mail nhiều đính kèm, key giữ ``state=in_progress`` và
+``uid`` = UID của chính mail đó; lần quét sau (CÙNG uid) coi đây là "lần thử
+trước thất bại" và thử lại NGAY, khác với mail thật sự trùng (UID KHÁC) thì
+mới bỏ qua. Cursor KHÔNG được tiến qua UID còn dang dở (``stalled_uids`` trong
+``_process_new_messages``) — nếu không, mail lỗi sẽ không bao giờ được quét
+lại dù dedup key đã cho phép retry. Sau ``_EMAIL_MAX_ATTEMPTS`` lần vẫn lỗi,
+mail bị bỏ hẳn (log ERROR, cursor được vượt) để không kẹt head-of-line mãi.
+
 Mail khớp marker mà tiêu đề còn chứa ``EMAIL_DELETE_KEYWORD`` (vd
 "INGEST DELETE bao_cao.pdf") là lệnh XÓA: tra ngược ``source_path`` qua Qdrant
 theo tên file (không thể dựng lại từ uid — xem ``_find_sources_by_filename``),
@@ -68,6 +78,14 @@ IDLE_TIMEOUT_SECONDS = 29 * 60
 
 # Cursor UID (thay cho phụ thuộc \Seen — xem docstring _process_new_messages).
 _CURSOR_KEY = "email:watch:cursor"
+
+# TTL của trạng thái "in_progress" trong two-phase dedup Message-ID — lưới an
+# toàn CHỈ cho trường hợp tiến trình chết hẳn giữa chừng (không phải đường hồi
+# phục chính — đường chính là cursor giữ lại UID dang dở, retry ngay vòng sau).
+_EMAIL_INFLIGHT_TTL_SECONDS = 600
+
+# Số lần thử tối đa cho 1 mail trước khi bỏ hẳn (coi như mất, log ERROR).
+_EMAIL_MAX_ATTEMPTS = 3
 
 
 class EmailWatchService:
@@ -265,6 +283,10 @@ class EmailWatchService:
             return 0
 
         count = 0
+        # UID mà lệnh xóa/nạp lỗi giữa chừng (vd Kafka chết) — cursor KHÔNG
+        # được vượt qua uid nhỏ nhất trong đây, nếu không mail lỗi sẽ không
+        # bao giờ được quét lại (xem tính safe_uid cuối hàm).
+        stalled_uids: list[int] = []
         response = await asyncio.to_thread(self.client.fetch, uids, ["RFC822"])
         for uid, data in response.items():
             raw = data.get(b"RFC822")
@@ -283,57 +305,109 @@ class EmailWatchService:
                 continue
 
             message_id = msg.get("Message-ID")
+            dedup_key = None
             if message_id:
-                key = hashlib.sha256(message_id.encode()).hexdigest()
-                claimed = self.redis.set(
-                    f"email:msgid:{key}",
-                    "1",
-                    nx=True,
-                    ex=settings.email_dedup_ttl_seconds,
+                dedup_key = (
+                    f"email:msgid:{hashlib.sha256(message_id.encode()).hexdigest()}"
                 )
-                if not claimed:
-                    logger.info(
-                        "EmailWatch: bỏ qua mail trùng Message-ID '%s' (uid=%s) — "
-                        "đã xử lý trước đó (SMTP retry hoặc rule tự copy-về-INBOX).",
-                        message_id,
-                        uid,
-                    )
-                    await asyncio.to_thread(self.client.add_flags, uid, ["\\Seen"])
-                    continue
+                # HSETNX atomic — chỉ 1 bên set được field 'state' khi key CHƯA
+                # tồn tại (khác SET NX boolean cũ: ở đây cần lưu kèm uid/attempts).
+                if self.redis.hsetnx(dedup_key, "state", "in_progress"):
+                    self.redis.hset(dedup_key, mapping={"uid": uid, "attempts": 1})
+                    self.redis.expire(dedup_key, _EMAIL_INFLIGHT_TTL_SECONDS)
+                else:
+                    info = self.redis.hgetall(dedup_key)
+                    state = info.get(b"state", b"")
+                    owner_uid = int(info.get(b"uid", 0) or 0)
+                    attempts = int(info.get(b"attempts", 0) or 0)
 
-            # Lệnh XÓA ("INGEST DELETE <tên file>") — xử lý rồi bỏ qua nhánh nạp
-            # attachment bên dưới (1 mail chỉ làm 1 việc: nạp HOẶC xóa).
-            delete_target = self._parse_delete_target(subject)
-            if delete_target:
-                count += await self._handle_delete_command(delete_target)
+                    if state == b"done" or owner_uid != uid:
+                        # Đã xử lý xong THẬT, hoặc là bản trùng giao từ UID khác
+                        # (SMTP retry / rule copy-về-INBOX) -> bỏ qua an toàn,
+                        # cursor được vượt bình thường (không thêm stalled_uids).
+                        logger.info(
+                            "EmailWatch: bỏ qua mail trùng/đang xử lý '%s' (uid=%s).",
+                            message_id,
+                            uid,
+                        )
+                        await asyncio.to_thread(self.client.add_flags, uid, ["\\Seen"])
+                        continue
+
+                    # CÙNG uid + đang in_progress = lần thử TRƯỚC của chính mail
+                    # này đã thất bại giữa chừng -> thử lại NGAY.
+                    if attempts >= _EMAIL_MAX_ATTEMPTS:
+                        logger.error(
+                            "EmailWatch: mail uid=%s ('%s') thất bại %d lần — BỎ "
+                            "QUA HẲN, người gửi cần gửi lại.",
+                            uid,
+                            message_id,
+                            attempts,
+                        )
+                        self.redis.hset(dedup_key, "state", "done")
+                        self.redis.expire(dedup_key, settings.email_dedup_ttl_seconds)
+                        await asyncio.to_thread(self.client.add_flags, uid, ["\\Seen"])
+                        continue
+
+                    self.redis.hincrby(dedup_key, "attempts", 1)
+                    self.redis.expire(dedup_key, _EMAIL_INFLIGHT_TTL_SECONDS)
+
+            try:
+                # Lệnh XÓA ("INGEST DELETE <tên file>") — xử lý rồi bỏ qua nhánh
+                # nạp attachment bên dưới (1 mail chỉ làm 1 việc: nạp HOẶC xóa).
+                delete_target = self._parse_delete_target(subject)
+                if delete_target:
+                    count += await self._handle_delete_command(delete_target)
+                else:
+                    for filename, content in self._extract_attachments(raw):
+                        source = f"email/{uid}/{filename}"
+                        doc_id = make_doc_id(source)
+                        # Lưu VĨNH VIỄN (không phải temp) — sibling của
+                        # INGEST_FOLDER, nằm NGOÀI vùng file_watcher watch nên
+                        # không bị bắt lại.
+                        dest_dir = Path(settings.email_archive_dir) / str(uid)
+                        dest_dir.mkdir(parents=True, exist_ok=True)
+                        (dest_dir / filename).write_bytes(content)
+
+                        event = FileIngestEvent(
+                            doc_id=doc_id,
+                            source_path=source,
+                            change_type=ChangeType.CREATED,
+                            connector="email",
+                        )
+                        # Nếu send_event raise ở đây (Kafka chết giữa chừng mail
+                        # nhiều đính kèm), except bên dưới bắt lại: dedup_key giữ
+                        # 'in_progress', uid vào stalled_uids -> vòng sau (CÙNG
+                        # uid) tự thử lại toàn bộ mail, kể cả đính kèm đã gửi
+                        # thành công trước đó (an toàn: doc_id xác định, upsert
+                        # Qdrant idempotent).
+                        await kafka_producer.send_event(
+                            topic=settings.kafka_topic_file_events,
+                            value=event.to_kafka_value(),
+                            key=event.doc_id,
+                        )
+                        logger.info("EmailWatch phát CREATED %s", source)
+                        count += 1
+
+                if dedup_key:
+                    self.redis.hset(dedup_key, "state", "done")
+                    self.redis.expire(dedup_key, settings.email_dedup_ttl_seconds)
                 await asyncio.to_thread(self.client.add_flags, uid, ["\\Seen"])
+            except Exception as exc:  # noqa: BLE001 - Kafka/đĩa lỗi giữa chừng
+                logger.error(
+                    "EmailWatch: mail uid=%s lỗi giữa chừng (%s) — giữ lại để thử "
+                    "lại, KHÔNG đánh dấu \\Seen.",
+                    uid,
+                    exc,
+                )
+                stalled_uids.append(uid)  # dedup_key giữ 'in_progress' -> retry
                 continue
 
-            for filename, content in self._extract_attachments(raw):
-                source = f"email/{uid}/{filename}"
-                doc_id = make_doc_id(source)
-                # Lưu VĨNH VIỄN (không phải temp) — sibling của INGEST_FOLDER,
-                # nằm NGOÀI vùng file_watcher watch nên không bị bắt lại.
-                dest_dir = Path(settings.email_archive_dir) / str(uid)
-                dest_dir.mkdir(parents=True, exist_ok=True)
-                (dest_dir / filename).write_bytes(content)
-
-                event = FileIngestEvent(
-                    doc_id=doc_id,
-                    source_path=source,
-                    change_type=ChangeType.CREATED,
-                    connector="email",
-                )
-                await kafka_producer.send_event(
-                    topic=settings.kafka_topic_file_events,
-                    value=event.to_kafka_value(),
-                    key=event.doc_id,
-                )
-                logger.info("EmailWatch phát CREATED %s", source)
-                count += 1
-            await asyncio.to_thread(self.client.add_flags, uid, ["\\Seen"])
-
-        self._save_cursor(max(uids), self._current_uidvalidity or 0)
+        # Chỉ tiến cursor tới NGAY TRƯỚC uid dang dở nhỏ nhất; mọi uid từ đó
+        # trở đi sẽ được quét lại vòng sau. Không có gì dang dở -> tiến bình
+        # thường như trước.
+        safe_uid = (min(stalled_uids) - 1) if stalled_uids else max(uids)
+        if safe_uid > last_uid:
+            self._save_cursor(safe_uid, self._current_uidvalidity or 0)
         return count
 
     async def idle_cycle(self) -> int:

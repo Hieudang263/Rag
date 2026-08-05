@@ -113,10 +113,16 @@ class TelegramWatchService:
         return document, (message.get("chat") or {}).get("id")
 
     async def _reply(self, chat_id: int | None, text: str) -> None:
-        """Gửi tin nhắn best-effort (no-op nếu không xác định được chat)."""
+        """Gửi tin nhắn best-effort (no-op nếu không xác định được chat). Lỗi gọi
+        Telegram API bị nuốt (chỉ log) — tránh traceback thừa khi hàm này được
+        gọi ngay trên đường xử lý lỗi khác (vd Kafka chết) mà bản thân Telegram
+        API cũng đang chập chờn cùng lúc."""
         if chat_id is None:
             return
-        await asyncio.to_thread(telegram_client.send_message, self.token, chat_id, text)
+        try:
+            await asyncio.to_thread(telegram_client.send_message, self.token, chat_id, text)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("TelegramWatch: gửi reply lỗi cho chat %s: %s", chat_id, exc)
 
     def _list_sources(self, chat_id: int) -> list[str]:
         """Tên các file đã nạp từ CHAT NÀY (mỗi chat chỉ thấy tài liệu của mình).
@@ -190,11 +196,20 @@ class TelegramWatchService:
             change_type=ChangeType.REMOVED,
             connector="telegram",
         )
-        await kafka_producer.send_event(
-            topic=settings.kafka_topic_file_events,
-            value=event.to_kafka_value(),
-            key=event.doc_id,
-        )
+        try:
+            await kafka_producer.send_event(
+                topic=settings.kafka_topic_file_events,
+                value=event.to_kafka_value(),
+                key=event.doc_id,
+            )
+        except Exception as exc:  # noqa: BLE001 - Kafka lỗi, báo NGAY thay vì im lặng
+            logger.error(
+                "TelegramWatch: gửi Kafka lỗi cho lệnh xóa '%s': %s", filename, exc
+            )
+            await self._reply(
+                chat_id, f"⚠️ Lỗi hệ thống, chưa xóa được '{filename}'. Vui lòng thử lại."
+            )
+            return
         logger.info("TelegramWatch phát REMOVED %s", source)
 
     async def handle_update(self, update: dict) -> None:
@@ -229,10 +244,18 @@ class TelegramWatchService:
             remote_ref=f"telegram:{document['file_id']}",
             connector="telegram",
         )
-        await kafka_producer.send_event(
-            topic=settings.kafka_topic_file_events,
-            value=event.to_kafka_value(),
-            key=event.doc_id,
-        )
+        try:
+            await kafka_producer.send_event(
+                topic=settings.kafka_topic_file_events,
+                value=event.to_kafka_value(),
+                key=event.doc_id,
+            )
+        except Exception as exc:  # noqa: BLE001 - Kafka lỗi, báo NGAY thay vì im lặng
+            logger.error("TelegramWatch: gửi Kafka lỗi cho '%s': %s", filename, exc)
+            await self._reply(
+                chat_id,
+                f"⚠️ Lỗi hệ thống, chưa nhận được '{filename}'. Vui lòng gửi lại.",
+            )
+            return
         logger.info("TelegramWatch phát CREATED %s", source)
         await self._reply(chat_id, f"Đã nhận '{filename}', đang xử lý...")
