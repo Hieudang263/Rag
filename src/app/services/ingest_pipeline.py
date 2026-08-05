@@ -57,13 +57,18 @@ def process_document_file(
     """
 
     def _step(step: str, message: str, chunks_count: int = 0) -> None:
-        """Gọi on_step an toàn — lỗi báo tiến độ không được làm hỏng ingest."""
+        """Log ra terminal + gọi on_step (nếu có, báo tiến độ cho dashboard).
+        Log luôn chạy kể cả khi on_step=None (nhánh dry-run/preview) — trước đây
+        nhánh này hoàn toàn im lặng ở các bước chunking/embedding/indexing."""
+        logger.info("[%s] '%s': %s", step, source, message)
         if on_step is None:
             return
         try:
             on_step(step, message, chunks_count)
         except Exception as exc:  # noqa: BLE001 - best-effort
             logger.warning("Lỗi phát step '%s' cho '%s': %s", step, source, exc)
+
+    logger.info("[parse] '%s': đã đọc xong (%d ký tự), bắt đầu dedup/chunk", source, len(content))
 
     existing = qdrant_client.find_by_source(source)
 

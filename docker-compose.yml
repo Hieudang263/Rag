@@ -20,7 +20,7 @@ services:
       retries: 5
 
   ollama:
-    image: ollama/ollama:0.6.8
+    image: ollama/ollama:latest
     container_name: fpt-ollama
     restart: unless-stopped
     expose:
@@ -297,7 +297,7 @@ services:
       # Giữ state qua restart (bucket/queue không phải tạo lại mỗi lần) — tiện demo.
       PERSISTENCE: 1
       LOCALSTACK_AUTH_TOKEN: ${LOCALSTACK_AUTH_TOKEN:-}
-      EXTRA_CORS_ALLOWED_ORIGINS: "*"
+      EXTRA_CORS_ALLOWED_ORIGINS: "https://app.localstack.cloud"
     profiles:
       - s3
     ports:

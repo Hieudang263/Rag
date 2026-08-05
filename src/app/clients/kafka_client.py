@@ -121,8 +121,12 @@ class KafkaProducerClient:
         try:
             record = await self._producer.send_and_wait(topic, value=value, key=key)
             logger.info(
-                "Đã gửi message vào topic '%s' [partition=%s, offset=%s]",
+                "Đã gửi message vào topic '%s' [source=%s, job_id=%s, key=%s, "
+                "partition=%s, offset=%s]",
                 topic,
+                value.get("source_path", "?"),
+                value.get("job_id") or "-",
+                key,
                 record.partition,
                 record.offset,
             )

@@ -11,6 +11,7 @@ thay cơ chế chord ``finalize_ingest_job`` của Celery.
 
 from __future__ import annotations
 
+import logging
 import uuid
 
 from app.clients.kafka_client import kafka_producer
@@ -18,6 +19,8 @@ from app.clients.qdrant_client import make_doc_id
 from app.core.config import settings
 from app.core.job_store import job_store
 from app.schemas.streaming import ChangeType, FileIngestEvent
+
+logger = logging.getLogger(__name__)
 
 
 class FolderBusyError(Exception):
@@ -54,6 +57,11 @@ async def start_batch_ingestion(sources: list[str], retry_of: str = "") -> dict:
     )
 
     if not job_store.acquire_folder_lock(settings.ingest_folder, job_id):
+        logger.warning(
+            "Job '%s' bị từ chối — folder '%s' đang có job khác chạy (lock bị chiếm).",
+            job_id,
+            settings.ingest_folder,
+        )
         raise FolderBusyError("A job is already running for this folder.")
 
     job_store.create_job(job_id, retry_of=retry_of)
@@ -70,6 +78,9 @@ async def start_batch_ingestion(sources: list[str], retry_of: str = "") -> dict:
     try:
         await emit_file_events(sources, job_id)
     except Exception as exc:  # noqa: BLE001 - Kafka unavailable
+        logger.error(
+            "Job '%s' thất bại khi phát event vào Kafka: %s", job_id, exc
+        )
         job_store.update_job_status(
             job_id, "failed", error_message=f"failed to emit events: {exc}"
         )
