@@ -78,6 +78,21 @@ export interface JobFile {
  *  production FastAPI serve static nên cùng origin. Khớp quy ước của WebSocket. */
 const API_BASE = process.env.NODE_ENV === 'development' ? 'http://localhost:8000' : '';
 
+/** fetch + timeout RIÊNG cho từng request (AbortSignal.timeout). Không có
+ *  timeout riêng thì 1 endpoint bị treo (vd backend kẹt chờ Redis chết) sẽ
+ *  giữ `fetch()` sống vô thời hạn — và vì hydrate() gộp nhiều fetch vào 1
+ *  Promise.allSettled, cái treo đó kéo CẢ NHÓM đứng khựng theo (Promise.
+ *  allSettled vẫn phải chờ MỌI promise settle, kể cả đã lỗi/timeout). Trả
+ *  null khi lỗi/timeout thay vì throw, để không phá luồng Promise.allSettled. */
+async function fetchJson(url: string, timeoutMs = 5000): Promise<any> {
+  try {
+    const res = await fetch(url, { signal: AbortSignal.timeout(timeoutMs) });
+    return res.ok ? await res.json() : null;
+  } catch {
+    return null;
+  }
+}
+
 /** Số job hiện mặc định, và trần cứng của endpoint (`Query(20, ge=1, le=100)`)
  *  — không thể lấy quá 100 dù bấm "Xem tất cả". */
 const JOBS_COLLAPSED = 10;
@@ -165,15 +180,17 @@ export default function Dashboard() {
   const hydrate = useCallback(async () => {
     const [metricsRes, jobsRes, tracesRes, healthRes, connRes, dlqRes, evalRes] =
       await Promise.allSettled([
-        fetch(`${API_BASE}/metrics/basic`).then((r) => (r.ok ? r.json() : null)),
-        fetch(`${API_BASE}/jobs?limit=${jobsLimit}`).then((r) => (r.ok ? r.json() : null)),
-        fetch(`${API_BASE}/rag/traces`).then((r) => (r.ok ? r.json() : null)),
+        fetchJson(`${API_BASE}/metrics/basic`),
+        fetchJson(`${API_BASE}/jobs?limit=${jobsLimit}`),
+        fetchJson(`${API_BASE}/rag/traces`),
         // Snapshot ban đầu cho các dashboard giám sát — WebSocket chỉ mang delta
         // khi ĐỔI trạng thái, nên không có bước này thì bảng trống tới lần đổi đầu.
-        fetch(`${API_BASE}/health/services`).then((r) => (r.ok ? r.json() : null)),
-        fetch(`${API_BASE}/health/connectors`).then((r) => (r.ok ? r.json() : null)),
-        fetch(`${API_BASE}/metrics/dlq`).then((r) => (r.ok ? r.json() : null)),
-        fetch(`${API_BASE}/eval/rag-triad/history`).then((r) => (r.ok ? r.json() : null)),
+        // Timeout NGẮN hơn (2s): đây là dữ liệu "sức khỏe hệ thống" — thà báo
+        // trễ/thiếu còn hơn giữ cả hydrate() chờ 1 backend đang tự nó cũng kẹt.
+        fetchJson(`${API_BASE}/health/services`, 2000),
+        fetchJson(`${API_BASE}/health/connectors`, 2000),
+        fetchJson(`${API_BASE}/metrics/dlq`),
+        fetchJson(`${API_BASE}/eval/rag-triad/history`),
       ]);
     if (metricsRes.status === 'fulfilled' && metricsRes.value) {
       setMetrics(metricsRes.value as SystemMetrics);

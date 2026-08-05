@@ -60,7 +60,14 @@ def get_redis_client():
     redis_url = os.environ.get(
         "CELERY_BROKER_URL", os.environ.get("REDIS_URL", settings.redis_url)
     )
-    return redis.from_url(redis_url)
+    # socket_timeout/socket_connect_timeout BẮT BUỘC set — mặc định redis-py
+    # không có timeout, nên khi Redis chết giữa chừng, mọi lệnh (hgetall/get/
+    # publish...) TREO VÔ THỜI HẠN thay vì raise ConnectionError. Hậu quả từng
+    # gặp thật: request FastAPI kẹt hàng chục giây, kéo theo Promise.allSettled
+    # phía frontend đứng khựng theo (xem health_monitor.py/connector_status.py).
+    return redis.from_url(
+        redis_url, socket_timeout=3, socket_connect_timeout=3
+    )
 
 
 class JobStore:
