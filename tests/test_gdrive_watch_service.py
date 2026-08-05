@@ -74,6 +74,35 @@ def test_register_channel_success(mocker):
     assert hset_call.kwargs["mapping"]["token"] == "fixed-token"
 
 
+def test_register_channel_requests_expiration_as_string(mocker):
+    """Bug đã fix: kênh không xin expiration → Google tự áp mặc định ~1h, nhưng
+    scheduler chỉ gia hạn lại sau 12h → webhook chết âm thầm 11h/chu kỳ. Giờ
+    phải xin 1 mốc dài hơn, và Drive API strict-type int64 nên PHẢI là string
+    số nguyên — không chỉ assert có key (sẽ Pass nhầm dù để int thô)."""
+    watch = _make_service(mocker)
+    watch.redis.get.return_value = None
+    watch.service.changes().getStartPageToken().execute.return_value = {
+        "startPageToken": "tok1"
+    }
+    watch.service.changes().watch().execute.return_value = {
+        "resourceId": "rid1",
+        "expiration": "999999",
+    }
+    mocker.patch.object(watch, "_refresh_folder_index", return_value={"root123": ""})
+
+    with patch("app.services.gdrive_watch_service.settings") as mock_settings:
+        mock_settings.gdrive_webhook_base_url = "https://tunnel.example.com"
+        mock_settings.gdrive_webhook_token = "fixed-token"
+        assert watch.register_channel() is True
+
+    watch_call = watch.service.changes().watch.call_args
+    body_sent = watch_call.kwargs["body"]
+    assert "expiration" in body_sent
+    assert (
+        isinstance(body_sent["expiration"], str) and body_sent["expiration"].isdigit()
+    )
+
+
 def test_register_channel_prefers_redis_url_over_env(mocker):
     """tunnel_registrar ghi URL vào Redis → ưu tiên URL đó hơn .env tĩnh."""
     watch = _make_service(mocker)
@@ -139,6 +168,29 @@ def test_renew_channel_stops_then_registers(mocker):
     assert watch.renew_channel() is True
     watch.stop_channel.assert_called_once()
     watch.register_channel.assert_called_once()
+
+
+# ── get_channel_expiration_ms ────────────────────────────────────────────────
+
+
+def test_get_channel_expiration_ms_returns_value(mocker):
+    watch = _make_service(mocker)
+    watch.redis.hget.return_value = b"1785873588000"
+    assert watch.get_channel_expiration_ms() == 1785873588000
+
+
+def test_get_channel_expiration_ms_none_when_no_channel(mocker):
+    watch = _make_service(mocker)
+    watch.redis.hget.return_value = None
+    assert watch.get_channel_expiration_ms() is None
+
+
+def test_get_channel_expiration_ms_none_when_unparseable(mocker):
+    """Redis có key nhưng giá trị hỏng/rỗng (vd race lúc stop_channel vừa xoá,
+    register_channel chưa kịp ghi) → None, không raise, để caller tự fallback."""
+    watch = _make_service(mocker)
+    watch.redis.hget.return_value = b""
+    assert watch.get_channel_expiration_ms() is None
 
 
 # ── verify_token ─────────────────────────────────────────────────────────────

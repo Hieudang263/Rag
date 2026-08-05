@@ -153,7 +153,12 @@ class Settings:
     # Rỗng → tự sinh 1 lần lúc khởi động (uuid4), chỉ tồn tại trong Redis, không cần
     # đặt tay trừ khi muốn cố định qua các lần restart.
     gdrive_webhook_token: str = os.getenv("GDRIVE_WEBHOOK_TOKEN", "")
-    # Gia hạn kênh trước khi Google hết hạn (docs khuyến nghị không quá vài ngày).
+    # TRẦN TRÊN cho chu kỳ gia hạn kênh — chu kỳ THẬT tính động theo `expiration`
+    # Google trả về lúc đăng ký (xem scheduler.py::_renew_delay_seconds), vì
+    # Google có thể cấp ngắn hơn nhiều so với giá trị này (quan sát thực tế:
+    # mặc định chỉ ~1h nếu request không xin expiration dài hơn). Giá trị này chỉ
+    # có tác dụng khi KHÔNG đọc được expiration thật (fallback) hoặc khi Google
+    # cấp dài hơn cả trần này.
     gdrive_channel_renew_hours: int = int(os.getenv("GDRIVE_CHANNEL_RENEW_HOURS", "12"))
     # host:port API metrics nội bộ của cloudflared (endpoint /quicktunnel trả về
     # hostname hiện tại) — tunnel_registrar tự dò URL qua đây, KHÔNG cần dán tay.

@@ -8,7 +8,13 @@ import { RealtimeTable, PipelineEvent } from '@/components/RealtimeTable';
 import { PipelineFlow } from '@/components/PipelineFlow';
 import { SourceLogRow, SourceLogEntry } from '@/components/SourceLogRow';
 import InboxFileManager from '@/components/InboxFileManager';
-import { SystemHealthPanel, InfraService, ConnectorHealth } from '@/components/SystemHealthPanel';
+import {
+  SystemHealthPanel,
+  InfraService,
+  ConnectorHealth,
+  SemanticCacheStats,
+  EffectiveConfig,
+} from '@/components/SystemHealthPanel';
 import { RagTriadChart, TriadPoint } from '@/components/RagTriadChart';
 import { DlqPanel, DlqItem } from '@/components/DlqPanel';
 
@@ -153,6 +159,10 @@ export default function Dashboard() {
   const [infraServices, setInfraServices] = useState<InfraService[]>([]);
   const [connectors, setConnectors] = useState<ConnectorHealth[]>([]);
   const [healthUpdate, setHealthUpdate] = useState<number | null>(null);
+  const [healthOverall, setHealthOverall] = useState<'ok' | 'degraded' | null>(null);
+  const [corpusVersion, setCorpusVersion] = useState<number | null>(null);
+  const [effectiveConfig, setEffectiveConfig] = useState<EffectiveConfig | null>(null);
+  const [semanticCache, setSemanticCache] = useState<SemanticCacheStats | null>(null);
   const [dlq, setDlq] = useState<{ total: number; recent: DlqItem[] }>({ total: 0, recent: [] });
   const [evalHistory, setEvalHistory] = useState<TriadPoint[]>([]);
   const [recentJobs, setRecentJobs] = useState<JobItem[]>([]);
@@ -178,7 +188,7 @@ export default function Dashboard() {
   // trang lúc hệ thống rảnh sẽ trống trơn (trông như hỏng). Dùng chung cho: lúc
   // mount, poll định kỳ, và ngay sau khi reconnect (lấp dữ liệu mất lúc đứt).
   const hydrate = useCallback(async () => {
-    const [metricsRes, jobsRes, tracesRes, healthRes, connRes, dlqRes, evalRes] =
+    const [metricsRes, jobsRes, tracesRes, healthRes, connRes, dlqRes, evalRes, configRes, semCacheRes] =
       await Promise.allSettled([
         fetchJson(`${API_BASE}/metrics/basic`),
         fetchJson(`${API_BASE}/jobs?limit=${jobsLimit}`),
@@ -191,6 +201,11 @@ export default function Dashboard() {
         fetchJson(`${API_BASE}/health/connectors`, 2000),
         fetchJson(`${API_BASE}/metrics/dlq`),
         fetchJson(`${API_BASE}/eval/rag-triad/history`),
+        // Config runtime (đã che secret) + hit-rate semantic cache — tĩnh hơn
+        // các mục trên nhiều, nhưng fetch chung 1 vòng cho đơn giản (rẻ, không
+        // gọi mạng ra ngoài).
+        fetchJson(`${API_BASE}/config/effective`),
+        fetchJson(`${API_BASE}/metrics/semantic-cache`),
       ]);
     if (metricsRes.status === 'fulfilled' && metricsRes.value) {
       setMetrics(metricsRes.value as SystemMetrics);
@@ -208,6 +223,10 @@ export default function Dashboard() {
     if (healthRes.status === 'fulfilled' && healthRes.value) {
       setInfraServices(healthRes.value.services ?? []);
       setHealthUpdate(healthRes.value.timestamp ?? Date.now() / 1000);
+      setHealthOverall(healthRes.value.overall ?? null);
+      if (typeof healthRes.value.corpus_version === 'number') {
+        setCorpusVersion(healthRes.value.corpus_version);
+      }
     }
     if (connRes.status === 'fulfilled' && connRes.value) {
       setConnectors(connRes.value.connectors ?? []);
@@ -217,6 +236,12 @@ export default function Dashboard() {
     }
     if (evalRes.status === 'fulfilled' && evalRes.value) {
       setEvalHistory(evalRes.value.history ?? []);
+    }
+    if (configRes.status === 'fulfilled' && configRes.value) {
+      setEffectiveConfig(configRes.value);
+    }
+    if (semCacheRes.status === 'fulfilled' && semCacheRes.value) {
+      setSemanticCache(semCacheRes.value);
     }
     // API chưa sẵn sàng → im lặng, lần poll sau tự thử lại.
   }, [jobsLimit]);
@@ -481,6 +506,8 @@ export default function Dashboard() {
         if (data && data.event_type === 'health_status') {
           setInfraServices(data.services || []);
           setHealthUpdate(data.timestamp || Date.now() / 1000);
+          if (data.overall) setHealthOverall(data.overall);
+          if (typeof data.corpus_version === 'number') setCorpusVersion(data.corpus_version);
           return;
         }
 
@@ -1191,6 +1218,10 @@ export default function Dashboard() {
             wsConnected={isConnected}
             lastUpdate={healthUpdate}
             traces={ragTraces}
+            overall={healthOverall}
+            corpusVersion={corpusVersion}
+            config={effectiveConfig}
+            semanticCache={semanticCache}
           />
         )}
 

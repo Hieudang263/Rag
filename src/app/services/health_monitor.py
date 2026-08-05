@@ -19,11 +19,11 @@ import logging
 import os
 import socket
 import time
-from urllib.error import URLError
-from urllib.request import urlopen
 
 from app.core.config import settings
 from app.core.job_store import job_store
+from app.services.corpus_version import get_corpus_version
+from app.services.health_checks import ollama_model_available, probe_http
 
 logger = logging.getLogger(__name__)
 
@@ -37,17 +37,8 @@ _latest: dict | None = None
 
 
 def _probe_http(url: str, timeout: float = 3.0) -> tuple[bool, str, float]:
-    t0 = time.monotonic()
-    try:
-        with urlopen(url, timeout=timeout) as resp:
-            resp.read()
-            latency_ms = (time.monotonic() - t0) * 1000
-            ok = 200 <= resp.status < 300
-            return ok, "ok" if ok else f"status {resp.status}", latency_ms
-    except URLError as exc:
-        return False, str(exc.reason), (time.monotonic() - t0) * 1000
-    except Exception as exc:  # noqa: BLE001 - mọi lỗi = coi như dịch vụ down
-        return False, str(exc), (time.monotonic() - t0) * 1000
+    ok, message, latency_ms, _body = probe_http(url, timeout=timeout)
+    return ok, message, latency_ms
 
 
 def _probe_redis() -> tuple[bool, str, float]:
@@ -72,21 +63,68 @@ def _probe_tcp(bootstrap: str) -> tuple[bool, str, float]:
 
 
 def probe_all() -> dict:
-    """Dò 1 lượt cả 4 dịch vụ, trả snapshot chuẩn để publish/serve."""
+    """Dò 1 lượt cả 5 check (Qdrant/Ollama/Redis/Kafka + model), trả snapshot
+    chuẩn để publish/serve."""
     q_ok, q_msg, q_ms = _probe_http(f"{settings.qdrant_url}/healthz")
-    o_ok, o_msg, o_ms = _probe_http(f"{settings.ollama_url}/api/tags")
+    # Cần body (danh sách model) để soi model, không chỉ latency — dùng thẳng
+    # probe_http() thay vì wrapper _probe_http() ở trên.
+    o_ok, o_msg, o_ms, o_body = probe_http(f"{settings.ollama_url}/api/tags")
     r_ok, r_msg, r_ms = _probe_redis()
     k_ok, k_msg, k_ms = _probe_tcp(settings.kafka_bootstrap_servers)
 
+    # Check "model" (LLM + Embed có sẵn trong Ollama chưa) — trước đây CHỈ có
+    # ở `/ready` (một lần, lúc client tự gọi), không nằm trong vòng probe liên
+    # tục này nên chưa từng lộ ra dashboard/WS. Soi luôn từ body đã có sẵn của
+    # check "ollama" phía trên — không tốn thêm 1 lượt gọi mạng.
+    llm_ok, llm_msg = ollama_model_available(o_body, settings.ollama_llm_model)
+    embed_ok, embed_msg = ollama_model_available(o_body, settings.ollama_embed_model)
+    model_ok = o_ok and llm_ok and embed_ok
+    # LUÔN giữ định dạng "LLM: .. | Embed: .." (kể cả lúc ok) — khớp đúng
+    # `/ready` (health_controller.py) để UI parse tách 2 badge LLM/Embed được
+    # bằng 1 logic duy nhất, không cần biết snapshot tới từ đâu.
+    model_msg = f"LLM: {llm_msg} | Embed: {embed_msg}"
+
     services = [
-        {"id": "qdrant", "name": "Qdrant DB", "icon": "🗄️",
-         "ok": q_ok, "message": q_msg, "latency_ms": round(q_ms, 1)},
-        {"id": "ollama", "name": "Ollama LLM", "icon": "🧠",
-         "ok": o_ok, "message": o_msg, "latency_ms": round(o_ms, 1)},
-        {"id": "redis", "name": "Redis", "icon": "⚡",
-         "ok": r_ok, "message": r_msg, "latency_ms": round(r_ms, 1)},
-        {"id": "kafka", "name": "Kafka", "icon": "🔀",
-         "ok": k_ok, "message": k_msg, "latency_ms": round(k_ms, 1)},
+        {
+            "id": "qdrant",
+            "name": "Qdrant DB",
+            "icon": "🗄️",
+            "ok": q_ok,
+            "message": q_msg,
+            "latency_ms": round(q_ms, 1),
+        },
+        {
+            "id": "ollama",
+            "name": "Ollama LLM",
+            "icon": "🧠",
+            "ok": o_ok,
+            "message": o_msg,
+            "latency_ms": round(o_ms, 1),
+        },
+        {
+            "id": "model",
+            "name": "LLM Models",
+            "icon": "🧩",
+            "ok": model_ok,
+            "message": model_msg,
+            "latency_ms": round(o_ms, 1),
+        },
+        {
+            "id": "redis",
+            "name": "Redis",
+            "icon": "⚡",
+            "ok": r_ok,
+            "message": r_msg,
+            "latency_ms": round(r_ms, 1),
+        },
+        {
+            "id": "kafka",
+            "name": "Kafka",
+            "icon": "🔀",
+            "ok": k_ok,
+            "message": k_msg,
+            "latency_ms": round(k_ms, 1),
+        },
     ]
     overall = "ok" if all(s["ok"] for s in services) else "degraded"
     return {
@@ -94,6 +132,10 @@ def probe_all() -> dict:
         "timestamp": time.time(),
         "overall": overall,
         "services": services,
+        # Bộ đếm corpus (tăng mỗi lần Qdrant ghi/xoá vector) — rẻ (1 lệnh Redis
+        # GET), đi kèm sẵn snapshot hạ tầng để UI hiện luôn, không cần endpoint
+        # riêng.
+        "corpus_version": get_corpus_version(),
     }
 
 
