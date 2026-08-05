@@ -104,6 +104,7 @@ class JobStore:
         job_key = f"job:{job_id}"
         self.redis.hset(job_key, mapping=job_data)
         self.redis.expire(job_key, 86400)
+        logger.info("Job Redis '%s' đã tạo [retry_of=%s]", job_id, retry_of or "-")
 
     def update_job_status(
         self, job_id: str, status: str, error_message: str = None
@@ -115,6 +116,12 @@ class JobStore:
         job_key = f"job:{job_id}"
         result = self._state_transition_script(
             keys=[job_key], args=[status, self._now()]
+        )
+        logger.info(
+            "Job '%s' chuyển trạng thái → '%s' [%s]",
+            job_id,
+            status,
+            "OK" if result else "bị từ chối (invalid transition hoặc job hết hạn)",
         )
 
         # If the state transitioned successfully and there's an error message,
@@ -175,6 +182,7 @@ class JobStore:
         job_key = f"job:{job_id}"
         if self.redis.exists(job_key):
             self.redis.hset(job_key, "docs_total", docs_total)
+            logger.info("Job '%s': docs_total=%d", job_id, docs_total)
 
     _RESULT_FIELD = {
         "processed": "docs_processed",
@@ -241,6 +249,7 @@ class JobStore:
             files_key = f"job_files:{job_id}"
             self.redis.hset(files_key, filename, status)
             self.redis.expire(files_key, 86400)
+            logger.info("[job:%s] '%s' → %s", job_id, filename, status)
         except Exception as exc:  # noqa: BLE001
             logger.warning("Lỗi set_file_status cho job %s: %s", job_id, exc)
 

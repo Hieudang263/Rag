@@ -124,6 +124,11 @@ class IngestWorker:
             tải-tạm từ Drive → xử lý → xóa temp.
           - còn lại: file đã nằm sẵn trên đĩa local (watcher / mirror) → đọc trực tiếp.
         """
+        logger.info(
+            "Bắt đầu đọc/parse '%s' [connector=%s]",
+            event.source_path,
+            event.connector or "local",
+        )
         if event.connector == "s3":
             return self._handle_s3(event)
 
