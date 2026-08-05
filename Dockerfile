@@ -1,3 +1,12 @@
+# ── Stage 1: Build Next.js Static Export trong Docker ─────────────────────────
+FROM node:20-alpine AS frontend-builder
+WORKDIR /frontend
+COPY src/frontend/package*.json ./
+RUN npm ci
+COPY src/frontend ./
+RUN npm run build
+
+# ── Stage 2: Python API + FastAPI Web Server ──────────────────────────────────
 FROM python:3.11-slim
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
@@ -18,6 +27,11 @@ RUN poetry config virtualenvs.create false && \
 
 COPY src/app ./app
 COPY *.json ./
+
+# Copy static export của Next.js vào /app/static — PHẢI nằm NGOÀI /app/app vì
+# docker-compose bind-mount ./src/app:/app/app sẽ đè mất mọi thứ bên trong đó
+# (host không có src/app/static/), khiến dashboard 404 dù image đã build đúng.
+COPY --from=frontend-builder /frontend/out ./static
 
 EXPOSE 8000
 

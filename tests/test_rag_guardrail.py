@@ -12,9 +12,12 @@ def rag_service(mocker):
     # tự undo khi test kết thúc, không bị hết hiệu lực sớm như `with patch`).
     mock_settings = mocker.patch("app.services.rag_service.settings")
     mock_settings.rag_min_score = 0.65
+    mock_settings.reranker_type = "none"
     mock_settings.ollama_url = "http://localhost:11434"
     mock_settings.ollama_llm_model = "llama3"
     mock_settings.top_k = 5
+    # Unit test này nhắm đường sinh câu trả lời, không phải Semantic Cache.
+    mock_settings.semantic_cache_enabled = False
     return RagService()
 
 
@@ -111,7 +114,7 @@ async def test_guardrail_normal_flow(rag_service):
             confidence,
             top_score,
             sub_queries,
-        ) = await rag_service.ask(question)
+        ) = await rag_service.ask(question, include_footer=False)
 
         assert answer == "Valid answer"
         assert len(sources) == 1
@@ -171,7 +174,7 @@ async def test_guardrail_boundary_value(rag_service):
             confidence,
             top_score,
             sub_queries,
-        ) = await rag_service.ask(question)
+        ) = await rag_service.ask(question, include_footer=False)
 
         assert answer == "Boundary answer"
         assert len(sources) == 1

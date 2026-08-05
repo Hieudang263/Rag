@@ -52,6 +52,12 @@ class FileIngestEvent(BaseModel):
     # None với event streaming rời (Drive/watcher) — không thuộc job batch nào.
     job_id: str | None = None
 
+    # Nguồn phát sinh event: "gdrive" | "s3" | None (local watcher/upload/manual).
+    # Dùng để dispatch tường minh trong IngestWorker (fetch method, in-flight guard)
+    # thay vì suy luận qua tiền tố source_path (vd "gdrive/") — tránh hardcode khi
+    # thêm nguồn mới.
+    connector: str | None = None
+
     # Ephemeral streaming: nếu có, worker KHÔNG đọc file local mà tải-tạm từ remote này
     # (vd "gdrive:sub/a.pdf") bằng ``rclone copyto`` rồi xóa. ``source_path`` vẫn là
     # khóa logic tương đối trong Qdrant (vd "gdrive/sub/a.pdf") — giữ delete_by_source.

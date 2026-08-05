@@ -53,3 +53,15 @@ def test_clean_extracted_text_with_paragraph_breaks():
         "And here is another paragraph."
     )
     assert clean_extracted_text(text) == expected
+
+
+def test_clean_extracted_text_vietnamese_dekerning():
+    text = (
+        "th ợ đóng đai thùng Kh ổng Dung xuất thân từ giảng vi ên đại học, "
+        "nổi tiếng l à h ọc rộng t ài cao và đ ức trọng."
+    )
+    expected = (
+        "thợ đóng đai thùng Khổng Dung xuất thân từ giảng viên đại học, "
+        "nổi tiếng là học rộng tài cao và đức trọng."
+    )
+    assert clean_extracted_text(text) == expected

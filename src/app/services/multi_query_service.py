@@ -87,13 +87,17 @@ class MultiQueryService:
         return sub_queries, token_usage
 
     def retrieve_and_merge(
-        self, query: str, top_k: int
+        self, query: str, top_k: int, allow_expand: bool = True
     ) -> tuple[list[SearchResultItem], list[str], dict]:
         """
-        1. Kiểm tra should_expand(query).
+        1. Kiểm tra should_expand(query) (bỏ qua nếu ``allow_expand=False``).
         2. Retrieve riêng từng sub-query (hoặc query gốc nếu không expand).
         3. Merge + deduplicate theo chunk_id.
         4. Sort giảm dần theo score, cắt top_k.
+
+        ``allow_expand=False``: dùng cho model "Flash" (bỏ qua RAG Fusion để giảm
+        độ trễ — không gọi thêm 1 lượt Ollama sinh sub-query, luôn retrieve 1 lần
+        bằng đúng câu hỏi gốc).
 
         Returns
         -------
@@ -101,7 +105,7 @@ class MultiQueryService:
         """
         token_usage = {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}
 
-        if self.should_expand(query):
+        if allow_expand and self.should_expand(query):
             raw_sq, tu = self.generate_sub_queries(query)
             token_usage = tu
 
@@ -176,7 +180,7 @@ class MultiQueryService:
         Gọi Ollama bằng OllamaClient dùng chung.
         """
         payload = {
-            "model": settings.model_name,
+            "model": settings.ollama_llm_model,
             "prompt": prompt,
             "stream": False,
         }

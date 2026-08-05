@@ -31,6 +31,8 @@ class KafkaEmitError(Exception):
 async def emit_file_events(sources: list[str], job_id: str) -> None:
     """Phát 1 ``FileIngestEvent`` cho mỗi file (key Kafka = doc_id)."""
     for source in sources:
+        if job_id:
+            job_store.set_file_status(job_id, source, "queued")
         event = FileIngestEvent(
             doc_id=make_doc_id(source),
             source_path=source,

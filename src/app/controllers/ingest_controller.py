@@ -107,16 +107,25 @@ def preview_ingestion(source: str | None = None, max_chars: int = 500) -> dict:
     }
 
 
-def run_ingest_preview(dry_run: bool = True) -> dict:
+def run_ingest_preview(
+    folder_path: str | Path | None = None,
+    dry_run: bool = True,
+) -> dict:
     """
     Chạy toàn bộ pipeline ingestion đồng bộ (đọc → dedup check → chunk → embed
-    → upsert) qua ``process_document_file``, dùng cho ``POST /ingest/run?dry_run=true``.
+    → upsert) qua ``process_document_file``, dùng cho ``POST /ingest/run?dry_run=true``
+    hoặc ``POST /ingest/upload?dry_run=true``.
 
     Khi ``dry_run=True``: mọi bước đều chạy thật (kể cả gọi Ollama sinh
     embedding) để ước tính chính xác, chỉ riêng bước ghi vào Qdrant
     (delete/upsert) bị bỏ qua — không có side effect nào lên vector count.
     """
-    reader = FolderReader(settings.ingest_folder)
+    if isinstance(folder_path, bool):
+        dry_run = folder_path
+        folder_path = None
+    target_folder = str(folder_path) if folder_path is not None else settings.data_dir
+
+    reader = FolderReader(target_folder)
     embedder = OllamaEmbedder()
     client = QdrantClient()
     client.ensure_collection()
@@ -149,20 +158,38 @@ def run_ingest_preview(dry_run: bool = True) -> dict:
             errors.append({"source": doc_file.source, "error": str(exc)})
             continue
 
-        if result["action"] == "created":
+        chunks_count = result.get("chunks_count", 0)
+        if dry_run and chunks_count == 0 and doc_file.content:
+            chunker = Chunker(
+                chunk_size=settings.chunk_size,
+                chunk_overlap=settings.chunk_overlap,
+                strategy=settings.chunk_strategy,
+            )
+            split_res = chunker.split(doc_file.content, source=doc_file.source)
+            chunks_count = len(split_res.chunks) if split_res else 0
+
+        if result.get("action") in ("created", "updated", "skipped_duplicate") or dry_run:
+            estimated_chunks += chunks_count
+            vectors_to_create += chunks_count
+        if result.get("action") == "created":
             files_new += 1
-            estimated_chunks += result["chunks_count"]
-            vectors_to_create += result["chunks_count"]
-        elif result["action"] == "updated":
+        elif result.get("action") == "updated":
             files_to_update += 1
-            estimated_chunks += result["chunks_count"]
-            vectors_to_create += result["chunks_count"]
-            vectors_to_delete += result["old_vector_count"]
-        elif result["action"] == "skipped_duplicate":
+            vectors_to_delete += result.get("old_vector_count", 0)
+        elif result.get("action") == "skipped_duplicate":
             files_skipped_duplicate += 1
         # "skipped_empty": file rỗng sau chunk, không tính vào bucket nào.
 
+    total_files = len(files)
+    total_bytes = sum(
+        doc_file.identity.get("file_size_bytes", len(doc_file.content.encode("utf-8")))
+        for doc_file in files
+    )
+
     return {
+        "total_files": total_files,
+        "total_chunks": estimated_chunks,
+        "total_bytes": total_bytes,
         "estimated_chunks": estimated_chunks,
         "files_new": files_new,
         "files_skipped_duplicate": files_skipped_duplicate,

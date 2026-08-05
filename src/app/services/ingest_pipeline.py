@@ -10,6 +10,8 @@ Qdrant, còn Embedder vẫn chạy thật để estimate chính xác số chunk 
 
 from __future__ import annotations
 
+import logging
+from collections.abc import Callable
 from datetime import datetime
 from typing import Any
 
@@ -17,6 +19,14 @@ from app.clients.qdrant_client import QdrantPoint, make_doc_id, make_point_id
 from app.core.config import settings
 from app.services.chunking_service import Chunker
 from app.services.sparse_encoder import SparseEncoder
+
+logger = logging.getLogger(__name__)
+
+# Callback báo tiến độ từng bước: (step, message, chunks_count).
+# Truyền vào thay vì import thẳng IngestWorker._publish_pipeline_update để tránh
+# import vòng (ingest_worker đã import module này) và để nhánh dry-run/preview
+# KHÔNG phát event giả lên dashboard.
+StepCallback = Callable[[str, str, int], None]
 
 
 def process_document_file(
@@ -29,17 +39,32 @@ def process_document_file(
     chunk_overlap: int,
     chunk_strategy: str,
     dry_run: bool = False,
+    on_step: StepCallback | None = None,
 ) -> dict:
     """
     Xử lý 1 file qua toàn bộ pipeline.
+
+    ``on_step``: callback tuỳ chọn báo tiến độ (``chunking`` → ``embedding`` →
+    ``indexing``) để dashboard vẽ được luồng document đi qua đủ các node. ``None``
+    (mặc định, dùng cho dry-run/preview) = không phát gì.
 
     Returns
     -------
     dict với các khoá:
         file (str), status ("ok"|"skipped"), action
-        ("created"|"updated"|"skipped_duplicate"|"skipped_empty"),
-        chunks_count (int), old_vector_count (int).
+        ("created"|"updated"|"skipped_duplicate"|"skipped_duplicate_content"|
+        "skipped_empty"), chunks_count (int), old_vector_count (int).
     """
+
+    def _step(step: str, message: str, chunks_count: int = 0) -> None:
+        """Gọi on_step an toàn — lỗi báo tiến độ không được làm hỏng ingest."""
+        if on_step is None:
+            return
+        try:
+            on_step(step, message, chunks_count)
+        except Exception as exc:  # noqa: BLE001 - best-effort
+            logger.warning("Lỗi phát step '%s' cho '%s': %s", step, source, exc)
+
     existing = qdrant_client.find_by_source(source)
 
     if existing and existing.get("content_hash") == identity["content_hash"]:
@@ -50,6 +75,22 @@ def process_document_file(
             "chunks_count": 0,
             "old_vector_count": 0,
         }
+
+    if not existing:
+        # Nguồn này CHƯA từng ingest — kiểm tra nội dung đã tồn tại ở nguồn
+        # KHÁC chưa (vd cùng file up qua cả Telegram lẫn Drive). Nếu có, gắn
+        # nguồn này làm alias thay vì embed + lưu thêm 1 bản trùng.
+        content_match = qdrant_client.find_by_content_hash(identity["content_hash"])
+        if content_match and content_match.get("source_file") != source:
+            if not dry_run:
+                qdrant_client.add_source_alias(identity["content_hash"], source)
+            return {
+                "file": source,
+                "status": "skipped",
+                "action": "skipped_duplicate_content",
+                "chunks_count": 0,
+                "old_vector_count": 0,
+            }
 
     chunker = Chunker(
         chunk_size=chunk_size, chunk_overlap=chunk_overlap, strategy=chunk_strategy
@@ -65,6 +106,9 @@ def process_document_file(
             "old_vector_count": 0,
         }
 
+    chunk_total = len(split_result.chunks)
+    _step("chunking", f"Đã cắt {chunk_total} chunks", chunk_total)
+
     action = "updated" if existing else "created"
     old_vector_count = qdrant_client.count_by_source(source) if existing else 0
     doc_id = existing.get("doc_id") if existing else make_doc_id(source)
@@ -75,6 +119,10 @@ def process_document_file(
     # Micro-batch embedding: gom EMBED_BATCH_SIZE chunk/lần gọi Ollama /api/embed.
     BATCH_SIZE = settings.embed_batch_size
     sparse_encoder = SparseEncoder()
+
+    # Phát MỘT event trước vòng lặp (không phát theo từng batch) để số event là
+    # hằng số, không tăng theo kích thước file — tránh làm ngập log với file lớn.
+    _step("embedding", f"Đang nhúng vector {chunk_total} chunks", chunk_total)
 
     for i in range(0, len(split_result.chunks), BATCH_SIZE):
         batch_chunks = split_result.chunks[i : i + BATCH_SIZE]
@@ -114,6 +162,7 @@ def process_document_file(
         if action == "updated" and old_vector_count:
             qdrant_client.delete_by_source(source)
         qdrant_client.upsert(points)
+        _step("indexing", f"Đã ghi {len(points)} điểm vào Qdrant", len(points))
 
     return {
         "file": source,

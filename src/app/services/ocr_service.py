@@ -16,7 +16,9 @@ Phụ thuộc binary hệ thống (cài trong Dockerfile): ``tesseract-ocr`` (+ 
 
 from __future__ import annotations
 
+import concurrent.futures
 import logging
+import os
 import unicodedata
 from pathlib import Path
 
@@ -138,7 +140,10 @@ def ocr_pdf(path: str | Path) -> list[str]:
         logger.warning("Không render được PDF '%s' để OCR: %s", path.name, exc)
         raise OCRError(f"Không render được PDF '{path.name}': {exc}") from exc
 
-    blocks = [t for t in (_ocr_pil_image(img) for img in images) if t]
+    os.environ.setdefault("OMP_THREAD_LIMIT", "1")
+    max_workers = min(len(images), os.cpu_count() or 4) if images else 1
+    with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as executor:
+        blocks = [t for t in executor.map(_ocr_pil_image, images) if t]
     if not blocks:
         logger.warning("'%s' OCR không ra text nào → trả []", path.name)
     return blocks

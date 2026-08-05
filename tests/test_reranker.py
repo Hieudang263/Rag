@@ -7,12 +7,14 @@ qua ``sys.modules`` để test mà không cần cài thư viện thật.
 
 from __future__ import annotations
 
+import dataclasses
 import sys
 import types
 from unittest.mock import MagicMock, patch
 
 import pytest
 
+from app.core.config import settings
 from app.services.reranker import (
     BaseReranker,
     CohereReranker,
@@ -134,8 +136,16 @@ def test_factory_onnx_fallback_when_import_fails():
 
 def test_factory_cohere_fallback_when_no_key():
     modmap, _ = _fake_cohere([])
-    with patch.dict(sys.modules, modmap):
-        # COHERE_API_KEY mặc định trống → CohereReranker raise → fallback Null
+    with (
+        patch.dict(sys.modules, modmap),
+        patch(
+            "app.services.reranker.settings",
+            dataclasses.replace(settings, cohere_api_key=""),
+        ),
+        patch.dict(sys.modules, {"fastembed": None}),
+    ):
+        # COHERE_API_KEY trống → CohereReranker raise; fastembed cũng "chưa cài"
+        # → ONNXReranker raise → fallback Null (cascade cạn hết 2 tier).
         r = RerankerFactory.create("cohere")
     assert isinstance(r, NullReranker)
 

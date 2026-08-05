@@ -18,10 +18,39 @@ from __future__ import annotations
 import asyncio
 import logging
 import signal
+import time
 
 from app.core.config import settings
+from app.services import connector_status
 
 logger = logging.getLogger(__name__)
+
+# Margin an toàn khi tính chu kỳ gia hạn kênh GDrive push notification theo
+# `expiration` THẬT Google trả về (không hardcode GDRIVE_CHANNEL_RENEW_HOURS
+# làm chu kỳ cứng — xem _renew_delay_seconds()).
+_GDRIVE_RENEW_SAFETY_RATIO = 0.8
+_GDRIVE_RENEW_MIN_SECONDS = 60.0
+
+
+def _renew_delay_seconds(expiration_ms: int | None, ceiling_seconds: float) -> float:
+    """Số giây nên chờ tới lần gia hạn kênh GDrive kế tiếp.
+
+    - ``expiration_ms=None`` (chưa từng đăng ký kênh / đọc lỗi) → dùng
+      ``ceiling_seconds`` nguyên vẹn — fallback về đúng hành vi cũ, không hồi quy.
+    - Có giá trị → gia hạn ở 80% thời lượng còn lại tới lúc hết hạn (margin an
+      toàn, tránh sát nút bị Google cắt trước khi kịp gia hạn), kẹp trong
+      [``_GDRIVE_RENEW_MIN_SECONDS``, ``ceiling_seconds``] — không renew quá dày
+      (sàn) và không vượt trần cấu hình ``GDRIVE_CHANNEL_RENEW_HOURS``.
+    """
+    if expiration_ms is None:
+        return ceiling_seconds
+    remaining = expiration_ms / 1000 - time.time()
+    if remaining <= 0:
+        return _GDRIVE_RENEW_MIN_SECONDS
+    return max(
+        _GDRIVE_RENEW_MIN_SECONDS,
+        min(remaining * _GDRIVE_RENEW_SAFETY_RATIO, ceiling_seconds),
+    )
 
 
 class Scheduler:
@@ -30,15 +59,20 @@ class Scheduler:
 
     async def _gdrive_sync_loop(self) -> None:
         """Chu kỳ đồng bộ Drive (chỉ khi GDRIVE_ENABLED). Hai chế độ:
-          - **stream** (``GDRIVE_STREAM_MODE=true``): detector lsjson-diff → phát event
-            tham chiếu; worker tải-tạm từng file (KHÔNG mirror → chịu corpus lớn).
-          - **mặc định**: ``rclone sync`` mirror toàn bộ + reconcile (hành vi cũ).
+        - **stream** (``GDRIVE_STREAM_MODE=true``): detector lsjson-diff → phát event
+          tham chiếu; worker tải-tạm từng file (KHÔNG mirror → chịu corpus lớn).
+        - **mặc định**: ``rclone sync`` mirror toàn bộ + reconcile (hành vi cũ).
         """
-        # Ưu tiên chu kỳ giây (near-real-time) nếu được set; fallback về phút.
-        interval = (
-            settings.gdrive_sync_interval_seconds
-            or settings.gdrive_sync_interval_minutes * 60
-        )
+        # Webhook đã lo phần near-real-time → poll chỉ còn làm lưới an toàn (chậm
+        # hơn). Không có webhook thì poll vẫn là đường chính: ưu tiên chu kỳ giây
+        # (near-real-time) nếu được set, fallback về phút.
+        if settings.gdrive_webhook_enabled:
+            interval = settings.gdrive_poll_fallback_seconds
+        else:
+            interval = (
+                settings.gdrive_sync_interval_seconds
+                or settings.gdrive_sync_interval_minutes * 60
+            )
         stream = settings.gdrive_stream_mode
         if stream:
             from app.services.gdrive_change_detector import GDriveChangeDetector
@@ -61,8 +95,11 @@ class Scheduler:
                         res.get("downloaded"),
                         res.get("deleted"),
                     )
+                # rclone lsjson/sync chạy trót lọt = credentials + kết nối Drive OK.
+                connector_status.report("gdrive", True, "kết nối Drive OK")
             except Exception as exc:  # noqa: BLE001 - best-effort
                 logger.error("Scheduler: gdrive sync lỗi: %s", exc)
+                connector_status.report("gdrive", False, str(exc)[:200])
             await asyncio.sleep(interval)
 
     async def _run_stream_cycle(self, detector) -> None:
@@ -111,17 +148,199 @@ class Scheduler:
             except Exception as exc:  # noqa: BLE001 - best-effort
                 logger.error("Scheduler: eval lỗi: %s", exc)
 
+    async def _gdrive_watch_loop(self) -> None:
+        """Đăng ký kênh Drive Push Notification (real-time), gia hạn TRƯỚC khi
+        Google hết hạn kênh — chu kỳ tính ĐỘNG theo `expiration` THẬT Google trả
+        về (``_renew_delay_seconds``), KHÔNG hardcode ``GDRIVE_CHANNEL_RENEW_HOURS``
+        làm chu kỳ cứng nữa (giá trị đó giờ chỉ là trần trên). Trước đây kênh Google
+        mặc định chỉ cấp ~1h nhưng code chờ đủ 12h mới gia hạn → có tới ~11h/chu kỳ
+        webhook coi như chết mà không ai biết, mọi sync rơi hết vào poll
+        (``_gdrive_sync_loop``, vẫn chạy song song làm lưới an toàn chậm hơn)."""
+        from app.services.gdrive_watch_service import GDriveWatchService
+
+        watch = GDriveWatchService()
+        renew_ceiling_seconds = settings.gdrive_channel_renew_hours * 3600
+        # Retry nhanh hơn (10s) nếu đăng ký thất bại (vd tunnel vừa khởi tạo),
+        # thay vì phải chờ tới trần.
+        retry_seconds = 10
+        renew_lock = asyncio.Lock()
+
+        async def _renew(reason: str) -> int | None:
+            """Trả `expiration_ms` nếu gia hạn thành công, `None` nếu thất bại.
+
+            Gộp `renew_channel()` (stop+register) VÀ đọc lại expiration trong
+            CÙNG 1 `asyncio.to_thread`, dưới CÙNG 1 lock — tránh trường hợp 1 lần
+            renew khác (từ `_on_tunnel_url_changed`) chen vào đúng lúc đọc, thấy
+            Redis vừa bị `stop_channel()` xoá nhưng `register_channel()` chưa kịp
+            ghi lại (đọc `None` giả, lại rơi về trần y hệt bug cũ)."""
+            async with renew_lock:
+
+                def _do_renew() -> int | None:
+                    ok = watch.renew_channel()
+                    return watch.get_channel_expiration_ms() if ok else None
+
+                expiration_ms = await asyncio.to_thread(_do_renew)
+                if expiration_ms is not None:
+                    logger.info("Scheduler: kênh GDrive push sẵn sàng (%s).", reason)
+                else:
+                    logger.warning(
+                        "Scheduler: đăng ký kênh GDrive push thất bại (%s).", reason
+                    )
+                return expiration_ms
+
+        async def _periodic() -> None:
+            while self._running:
+                expiration_ms = await _renew("định kỳ")
+                # Thất bại → thử lại nhanh, KHÔNG đoán delay từ expiration cũ/None.
+                sleep_time = (
+                    _renew_delay_seconds(expiration_ms, renew_ceiling_seconds)
+                    if expiration_ms is not None
+                    else retry_seconds
+                )
+                logger.info(
+                    "Scheduler: gia hạn kênh GDrive lần kế trong %.0fs.", sleep_time
+                )
+                await asyncio.sleep(sleep_time)
+
+        async def _on_tunnel_url_changed() -> None:
+            """tunnel_registrar tự dò URL cloudflared đổi (mỗi lần restart) →
+            đăng ký lại kênh NGAY, không cần dán tay .env / chờ chu kỳ gia hạn."""
+            pubsub = watch.redis.pubsub()
+            await asyncio.to_thread(pubsub.subscribe, "gdrive:webhook_url_changed")
+            try:
+                while self._running:
+                    message = await asyncio.to_thread(pubsub.get_message, timeout=1.0)
+                    if message and message.get("type") == "message":
+                        await _renew("URL tunnel đổi")
+            finally:
+                await asyncio.to_thread(pubsub.close)
+
+        await asyncio.gather(_periodic(), _on_tunnel_url_changed())
+
+    async def _s3_watch_loop(self) -> None:
+        """Long-poll SQS (S3 Event Notification) — real-time, KHÔNG polling định kỳ.
+        ``poll_once()`` tự block bên trong tới khi có message hoặc hết wait-time, nên
+        vòng lặp này gọi lại NGAY, không cần asyncio.sleep() giữa các lần gọi."""
+        from app.services.s3_watch_service import S3WatchService
+
+        service = S3WatchService()
+        while self._running:
+            try:
+                n = await service.poll_once()
+                if n:
+                    logger.info("Scheduler: S3 watch phát %d event.", n)
+                connector_status.report("s3", True, "SQS long-poll OK")
+            except Exception as exc:  # noqa: BLE001 - best-effort
+                logger.error("Scheduler: S3 watch lỗi: %s", exc)
+                connector_status.report("s3", False, str(exc)[:200])
+                # Backoff nhỏ chỉ khi LỖI (vd LocalStack/SQS tạm chết) — đường bình
+                # thường KHÔNG sleep, vì receive_message tự long-poll rồi.
+                await asyncio.sleep(5)
+
+    async def _telegram_watch_loop(self) -> None:
+        """Đăng ký webhook Telegram lúc khởi động, rồi lắng nghe kênh pub/sub mà
+        ``tunnel_registrar`` phát khi URL cloudflared đổi để đăng ký lại NGAY.
+
+        Khác Drive: webhook Telegram KHÔNG hết hạn → KHÔNG cần vòng renew định kỳ
+        (chỉ 1 sub-task, không phải 2 như ``_gdrive_watch_loop``). Tái dùng ĐÚNG
+        kênh pub/sub ``gdrive:webhook_url_changed`` — kênh này phát cho MỌI webhook
+        chung tunnel, không riêng Drive dù tên còn mang tiền tố lịch sử."""
+        from app.services.telegram_watch_service import TelegramWatchService
+
+        watch = TelegramWatchService()
+
+        async def _register(reason: str) -> bool:
+            ok = await asyncio.to_thread(watch.register_webhook)
+            if ok:
+                logger.info("Scheduler: webhook Telegram sẵn sàng (%s).", reason)
+                connector_status.report("telegram", True, "webhook đã đăng ký")
+                return True
+            else:
+                logger.warning(
+                    "Scheduler: đăng ký webhook Telegram thất bại (%s).", reason
+                )
+                connector_status.report(
+                    "telegram", False, "đăng ký webhook thất bại (token/tunnel?)"
+                )
+                return False
+
+        while self._running:
+            if await _register("khởi động"):
+                break
+            await asyncio.sleep(5)
+
+        pubsub = watch.redis.pubsub()
+        await asyncio.to_thread(pubsub.subscribe, "gdrive:webhook_url_changed")
+        try:
+            while self._running:
+                message = await asyncio.to_thread(pubsub.get_message, timeout=1.0)
+                if message and message.get("type") == "message":
+                    await _register("URL tunnel đổi")
+        finally:
+            await asyncio.to_thread(pubsub.close)
+
+    async def _email_watch_loop(self) -> None:
+        """IMAP IDLE — real-time, KHÔNG cron/poll định kỳ. ``idle_cycle()`` tự
+        block tới khi có mail mới HOẶC hết ~29 phút (giới hạn RFC 2177, không phải
+        lựa chọn tùy ý) — vòng lặp này gọi lại NGAY trong điều kiện bình thường,
+        không cần asyncio.sleep() giữa các lần gọi."""
+        from app.services.email_watch_service import EmailWatchService
+
+        service = EmailWatchService()
+        while self._running:
+            try:
+                n = await service.idle_cycle()
+                if n:
+                    logger.info("Scheduler: Email watch phát %d event.", n)
+                connector_status.report("email", True, "IMAP IDLE OK")
+            except Exception as exc:  # noqa: BLE001 - best-effort
+                logger.error("Scheduler: Email watch lỗi: %s", exc)
+                connector_status.report("email", False, str(exc)[:200])
+                # Backoff chỉ khi LỖI (vd mất kết nối IMAP) — đường bình thường
+                # KHÔNG sleep, vì idle_check tự block rồi.
+                await asyncio.sleep(30)
+
     async def run_forever(self) -> None:
         self._running = True
         tasks: list[asyncio.Task] = []
 
+        # Ghi trạng thái ban đầu cho TẤT CẢ connector ngay lúc khởi động → bảng
+        # Connector Health có đủ hàng cố định, không chờ vòng poll đầu tiên. Nguồn
+        # đã tắt (ENABLED=false) hiện rõ "đã tắt" thay vì trống/nhấp nháy.
+        connector_status.report(
+            "gdrive", False, "đang khởi động…", enabled=settings.gdrive_enabled
+        )
+        connector_status.report(
+            "s3", False, "đang khởi động…", enabled=settings.s3_enabled
+        )
+        connector_status.report(
+            "email", False, "đang khởi động…", enabled=settings.email_enabled
+        )
+        connector_status.report(
+            "telegram",
+            False,
+            "đang khởi động…",
+            enabled=settings.telegram_webhook_enabled,
+        )
+
         if settings.gdrive_enabled:
-            effective_interval = (
-                settings.gdrive_sync_interval_seconds
-                or settings.gdrive_sync_interval_minutes * 60
-            )
+            if settings.gdrive_webhook_enabled:
+                effective_interval = settings.gdrive_poll_fallback_seconds
+            else:
+                effective_interval = (
+                    settings.gdrive_sync_interval_seconds
+                    or settings.gdrive_sync_interval_minutes * 60
+                )
             tasks.append(asyncio.create_task(self._gdrive_sync_loop()))
-            logger.info("Scheduler: bật gdrive-sync mỗi %ss.", effective_interval)
+            logger.info(
+                "Scheduler: bật gdrive-sync mỗi %ss (%s).",
+                effective_interval,
+                (
+                    "lưới an toàn, webhook lo real-time"
+                    if settings.gdrive_webhook_enabled
+                    else "poll chính"
+                ),
+            )
         else:
             logger.info("Scheduler: GDRIVE_ENABLED=false → bỏ qua rclone sync loop.")
 
@@ -132,6 +351,47 @@ class Scheduler:
             )
         else:
             logger.info("Scheduler: EVAL_ENABLED=false → bỏ qua eval loop.")
+
+        if settings.gdrive_enabled and settings.gdrive_webhook_enabled:
+            tasks.append(asyncio.create_task(self._gdrive_watch_loop()))
+            logger.info(
+                "Scheduler: bật GDrive push notification (real-time), gia hạn mỗi %sh.",
+                settings.gdrive_channel_renew_hours,
+            )
+        elif settings.gdrive_webhook_enabled:
+            logger.warning(
+                "Scheduler: GDRIVE_WEBHOOK_ENABLED=true nhưng GDRIVE_ENABLED=false "
+                "→ bỏ qua (bật GDRIVE_ENABLED trước)."
+            )
+
+        if settings.s3_enabled:
+            tasks.append(asyncio.create_task(self._s3_watch_loop()))
+            logger.info(
+                "Scheduler: bật S3 watch (SQS long-poll, real-time, KHÔNG polling "
+                "định kỳ)."
+            )
+        else:
+            logger.info("Scheduler: S3_ENABLED=false → bỏ qua S3 watch loop.")
+
+        if settings.telegram_webhook_enabled:
+            tasks.append(asyncio.create_task(self._telegram_watch_loop()))
+            logger.info(
+                "Scheduler: bật Telegram webhook (real-time, tái dùng tunnel Drive)."
+            )
+        else:
+            logger.info(
+                "Scheduler: TELEGRAM_WEBHOOK_ENABLED=false → bỏ qua Telegram watch "
+                "loop."
+            )
+
+        if settings.email_enabled:
+            tasks.append(asyncio.create_task(self._email_watch_loop()))
+            logger.info(
+                "Scheduler: bật Email watch (IMAP IDLE, real-time, KHÔNG cron/poll "
+                "định kỳ)."
+            )
+        else:
+            logger.info("Scheduler: EMAIL_ENABLED=false → bỏ qua Email watch loop.")
 
         if not tasks:
             logger.warning("Scheduler: không có loop nào được bật, đứng chờ.")

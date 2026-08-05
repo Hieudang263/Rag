@@ -1,0 +1,45 @@
+# ==============================================================================
+#  Open WebUI — Giao diện chat kiểu ChatGPT cho RAG pipeline
+#  ==============================================================================
+#  Hoàn toàn TÁCH BIỆT khỏi docker-compose.yml (Phương án B) — không join
+#  network nào của stack chính, gọi RAG API qua cổng 8000 ĐÃ publish ra host,
+#  đúng y hệt cách 1 máy/server khác sẽ gọi. Test cục bộ dùng
+#  `host.docker.internal` (Docker Desktop tự cấp DNS trỏ về máy host); deploy
+#  máy khác chỉ cần đổi OPENAI_API_BASE_URL sang domain/IP thật, không đổi gì
+#  khác trong file này.
+#
+#  Chạy:   make ui-up      (tương đương: docker compose -f docker-compose.ui.yml up -d)
+#  Dừng:   make ui-down
+#  Log:    make logs-ui
+#
+#  Bắt buộc set OPENAI_COMPAT_API_KEY trong .env trước khi chạy — API RAG từ
+#  chối mọi request nếu key rỗng (xem src/app/core/config.py).
+# ==============================================================================
+
+services:
+  open-webui:
+    image: ghcr.io/open-webui/open-webui:main
+    container_name: fpt-open-webui
+    restart: unless-stopped
+    ports:
+      - "3000:8080"
+    environment:
+      OPENAI_API_BASE_URL: ${OPENAI_API_BASE_URL:-http://host.docker.internal:8000/v1}
+      OPENAI_API_KEY: ${OPENAI_COMPAT_API_KEY}
+      WEBUI_AUTH: "true"
+      RAG_EMBEDDING_ENGINE: "ollama"
+      RAG_EMBEDDING_MODEL: "nomic-embed-text"
+      OLLAMA_BASE_URL: "http://host.docker.internal:11434"
+      HF_HUB_OFFLINE: "1"
+      TRANSFORMERS_OFFLINE: "1"
+      ENABLE_RAG_HYBRID_SEARCH: "false"
+    extra_hosts:
+      # host.docker.internal tự có sẵn trên Docker Desktop; dòng này cần thiết
+      # để hoạt động tương tự trên Docker Engine Linux thuần (vô hại nếu thừa).
+      - "host.docker.internal:host-gateway"
+    volumes:
+      - open_webui_data:/app/backend/data
+      - ./data/inbox/openwebui:/app/backend/data/uploads
+
+volumes:
+  open_webui_data:

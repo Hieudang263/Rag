@@ -1,0 +1,184 @@
+@startuml architecture
+' ─────────────────────────────────────────────────────────────────────
+' Cấu trúc tổng thể — Document Ingestion Pipeline
+' Mọi mũi tên trong sơ đồ này đã được đối chiếu với đồ thị import thật
+' của mã nguồn (src/app). Xem chú thích cuối file về quy ước nét vẽ.
+' ─────────────────────────────────────────────────────────────────────
+
+title Cấu trúc tổng thể — Document Ingestion Pipeline
+
+skinparam backgroundColor #FFFFFF
+skinparam shadowing false
+skinparam roundCorner 10
+skinparam defaultFontName "Segoe UI"
+skinparam defaultFontSize 12
+skinparam ArrowFontSize 10
+skinparam ArrowColor #444444
+skinparam packageStyle rectangle
+skinparam rectangle {
+  BorderColor #666666
+  BackgroundColor #FFFFFF
+}
+skinparam database {
+  BorderColor #B85450
+  BackgroundColor #FFFFFF
+}
+
+left to right direction
+
+' ══════════════════ CÁC TẦNG ══════════════════
+
+package "Entrypoint" #F5F5F5 {
+  rectangle "main.py" as main
+  rectangle "middleware/\nrequest_id" as mw
+}
+
+package "api/ — routes" #DAE8FC {
+  rectangle "router" as router
+  rectangle "ingest" as r_ingest
+  rectangle "jobs" as r_jobs
+  rectangle "search" as r_search
+  rectangle "health" as r_health
+}
+
+package "controllers/" #D5E8D4 {
+  rectangle "ingest_controller" as c_ingest
+  rectangle "search_controller" as c_search
+  rectangle "health_controller" as c_health
+}
+
+package "Async (Celery)" #FFE6CC {
+  rectangle "celery_app" as celery
+  rectangle "tasks/ingest" as t_ingest
+}
+
+package "services/ + clients/" #FFF2CC {
+  rectangle "ingest_pipeline" as pipeline
+  rectangle "reader_service" as reader
+  rectangle "parser_service" as parser
+  rectangle "ocr_service" as ocr
+  rectangle "identity_service" as identity
+  rectangle "chunking_service" as chunking
+  rectangle "embedding_service" as embed
+  rectangle "qdrant_client" as qclient
+  rectangle "job_store" as jobstore
+}
+
+package "External (Docker)" #F8CECC {
+  database "Redis" as redis
+  database "Qdrant" as qdrant
+  rectangle "Ollama" as ollama
+}
+
+package "Cross-cutting" #F5F5F5 {
+  rectangle "config: Settings" as config
+  rectangle "schemas/" as schemas
+}
+
+' ══════════════════ ENTRYPOINT ══════════════════
+main --> mw
+main --> router
+
+' ══════════════════ TỔNG ĐÀI PHÂN LUỒNG ══════════════════
+router --> r_ingest
+router --> r_jobs
+router --> r_search
+router --> r_health
+
+' ══════════════════ ROUTES → CONTROLLERS ══════════════════
+r_ingest --> c_ingest
+r_search --> c_search
+r_health --> c_health
+
+' ══════════════════ ROUTES → ASYNC (đẩy việc) ══════════════════
+' SỬA: route import ingest_task rồi apply_async -> trỏ vào tasks/ingest,
+'      KHÔNG trỏ thẳng vào celery_app.
+r_ingest -[#FF8000,bold]-> t_ingest : enqueue
+r_jobs   -[#FF8000,bold]-> celery    : retry (send_task)
+
+' ══════════════════ ROUTES → JOB_STORE (BỔ SUNG) ══════════════════
+' Hai cạnh này bị thiếu ở sơ đồ cũ.
+r_ingest --> jobstore : create_job\nacquire_folder_lock
+r_jobs   --> jobstore : get_job / list_jobs
+
+' ══════════════════ ASYNC ══════════════════
+celery --> t_ingest : include=["app.tasks.ingest"]
+t_ingest --> jobstore : update_status\nfinalize_job
+t_ingest --> reader   : FolderReader.read_all()
+t_ingest --> pipeline : process_document_file()
+
+' BỔ SUNG: worker khởi tạo singleton lúc boot (worker_process_init)
+celery ..> qclient : singleton\n(worker boot)
+celery ..> embed   : singleton\n(worker boot)
+
+' ══════════════════ INGEST_CONTROLLER (đường dry-run đồng bộ) ══════════════════
+' BỔ SUNG: controller tự dựng đủ pipeline, không chỉ gọi mỗi ingest_pipeline.
+c_ingest --> pipeline : dry_run=True
+c_ingest --> reader
+c_ingest --> chunking
+c_ingest --> embed
+c_ingest --> qclient
+
+' ══════════════════ SEARCH_CONTROLLER ══════════════════
+c_search -[#009900]-> embed  : embed câu truy vấn
+c_search -[#009900]-> qclient : query top-k
+
+' ══════════════════ HEALTH_CONTROLLER ══════════════════
+c_health ..> qdrant : health check\n(đo latency)
+c_health ..> ollama : health check\n(đo latency)
+
+' ══════════════════ DÂY CHUYỀN ĐỌC FILE ══════════════════
+' SỬA: identity_service được gọi từ reader_service, KHÔNG phải từ ingest_pipeline.
+reader --> identity : compute_file_identity()
+reader --> parser   : parse_file()
+parser --> ocr      : fallback OCR\n(PDF scan / ảnh)
+ocr ..> parser      : gọi ngược\n(deferred import)
+
+' ══════════════════ INGEST_PIPELINE ══════════════════
+' SỬA: pipeline CHỈ import chunking_service + qdrant_client.
+'      Nội dung file & identity được TRUYỀN VÀO qua tham số.
+pipeline --> chunking : Chunker.split()
+pipeline --> qclient  : find_by_source\ndelete_by_source / upsert
+pipeline ..> embed    : embedder.embed()\n(inject qua tham số)
+
+' ══════════════════ RA HẠ TẦNG NGOÀI ══════════════════
+jobstore -[#B85450]-> redis  : HSET + TTL 24h
+celery   -[#B85450]-> redis  : broker + backend
+qclient  -[#B85450]-> qdrant : HTTP :6333
+embed    -[#B85450]-> ollama : HTTP :11434
+
+' ══════════════════ GHI CHÚ ══════════════════
+note as N_cross
+  **config** & **schemas** được dùng xuyên suốt
+  mọi tầng — không vẽ mũi tên cho đỡ rối.
+end note
+N_cross .. config
+N_cross .. schemas
+
+note as N_pipeline
+  **ingest_pipeline là hàm thuần.**
+  Nó KHÔNG tự đọc file: nội dung và
+  identity được caller (tasks/ingest hoặc
+  ingest_controller) đọc sẵn rồi truyền vào.
+  Nhờ vậy test được độc lập, không cần I/O.
+end note
+N_pipeline .. pipeline
+
+note as N_legend
+  **Quy ước nét vẽ**
+  ──▶  nét liền : phụ thuộc trực tiếp (import + gọi)
+  ┄┄▶  nét đứt  : dùng lúc chạy qua inject / HTTP / import trễ
+  <back:#FF8000>  </back> cam : đẩy việc vào hàng đợi
+  <back:#009900>  </back> xanh lá : luồng tìm kiếm
+  <back:#B85450>  </back> đỏ : kết nối ra hạ tầng ngoài
+end note
+
+' ─────────────────────────────────────────────────────────────────────
+' KHÔNG NẰM TRONG LUỒNG RUNTIME (nên không vẽ):
+'   - services/job_manager.py : state machine QUEUED→RUNNING→SUCCEEDED/FAILED,
+'     hiện chỉ được tests/test_job_manager.py dùng. Luồng thật dùng
+'     core/job_store.py. => Cần thống nhất lại, tránh 2 nguồn sự thật.
+'   - services/tasks.py : không module nào import.
+' ─────────────────────────────────────────────────────────────────────
+
+@enduml

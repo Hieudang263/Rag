@@ -41,14 +41,23 @@ def _parse_sse(lines: list[str]) -> list[dict]:
 
 @pytest.fixture
 def rag_service():
+    # PHẢI dùng `yield` chứ không `return`: `return` bên trong `with` thoát
+    # context manager ngay khi fixture trả về, khiến patch settings hết hiệu lực
+    # trước cả khi test chạy — test sẽ đọc settings THẬT và gọi mạng thật.
     with patch("app.services.rag_service.settings") as mock_settings:
         mock_settings.ollama_url = "http://localhost:11434"
         mock_settings.ollama_llm_model = "llama3"
         mock_settings.top_k = 5
         mock_settings.rag_min_score = 0.5
+        # Cần thiết vì _min_score_threshold() đọc 2 field này tại call-time;
+        # thiếu thì MagicMock lọt vào phép so sánh số và ném TypeError.
+        mock_settings.reranker_type = "none"
+        mock_settings.rag_min_rerank_score = 0.5
+        # Unit test này nhắm đường sinh câu trả lời, không phải Semantic Cache.
+        mock_settings.semantic_cache_enabled = False
         service = RagService()
         service.multi_query = MagicMock()
-        return service
+        yield service
 
 
 def test_ask_stream_yields_chunks_then_final_with_sources(rag_service):
@@ -84,10 +93,12 @@ def test_ask_stream_yields_chunks_then_final_with_sources(rag_service):
 
     events = _parse_sse(out)
 
-    # 2 token thường (is_final=False) + 1 event final
+    # 2 token thường + 1 chunk citation footer (is_final=False) + 1 event final
     non_final = [e for e in events if not e.get("is_final")]
     final = [e for e in events if e.get("is_final")]
-    assert [e["content"] for e in non_final] == ["Xin ", "chào"]
+    assert [e["content"] for e in non_final[:2]] == ["Xin ", "chào"]
+    assert len(non_final) == 3
+    assert "📌 Trích dẫn" in non_final[2]["content"]
     assert len(final) == 1
 
     final_ev = final[0]
@@ -98,11 +109,12 @@ def test_ask_stream_yields_chunks_then_final_with_sources(rag_service):
     assert final_ev["token_usage"]["completion_tokens"] == 7
     assert final_ev["token_usage"]["total_tokens"] == 37
 
-    # Lưu hội thoại đúng nội dung đã ghép ("Xin chào")
+    # Lưu hội thoại đúng nội dung đã ghép ("Xin chào" + citation footer)
     mock_mem.return_value.add_turn.assert_called_once()
     saved_args = mock_mem.return_value.add_turn.call_args[0]
     assert saved_args[0] == "sess-1"
-    assert saved_args[2] == "Xin chào"
+    assert saved_args[2].startswith("Xin chào")
+    assert "📌 Trích dẫn" in saved_args[2]
 
 
 def test_ask_stream_guardrail_blocks_low_score(rag_service):
