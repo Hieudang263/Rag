@@ -31,7 +31,14 @@ def _get_redis_client() -> redis.Redis:
     global _global_redis_client
     if _global_redis_client is None:
         redis_url = os.environ.get("CELERY_BROKER_URL", settings.redis_url)
-        _global_redis_client = redis.from_url(redis_url, decode_responses=True)
+        # timeout bắt buộc — xem ghi chú trong job_store.get_redis_client(), cùng
+        # lỗi: thiếu timeout khiến lệnh Redis treo vô thời hạn khi Redis chết.
+        _global_redis_client = redis.from_url(
+            redis_url,
+            decode_responses=True,
+            socket_timeout=3,
+            socket_connect_timeout=3,
+        )
     return _global_redis_client
 
 

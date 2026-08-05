@@ -93,12 +93,21 @@ def get_snapshot() -> dict:
     connector chưa kịp báo cáo lần đầu."""
     r = job_store.redis
     connectors = []
-    for cid in ORDER:
+
+    # 1 round-trip cho CẢ 5 connector thay vì 5 lệnh hgetall tuần tự — quan
+    # trọng lúc Redis chết: mỗi lệnh chờ đủ socket_timeout (3s) mới bỏ cuộc,
+    # 5 lệnh tuần tự = tối đa 15s treo. Pipeline gộp lại chỉ chịu timeout 1 lần.
+    try:
+        pipe = r.pipeline()
+        for cid in ORDER:
+            pipe.hgetall(f"{_KEY_PREFIX}{cid}")
+        results = pipe.execute()
+    except Exception as exc:  # noqa: BLE001 - Redis chết: coi như mọi connector rỗng
+        logger.debug("connector_status.get_snapshot pipeline lỗi: %s", exc)
+        results = [None] * len(ORDER)
+
+    for cid, h in zip(ORDER, results):
         meta = META.get(cid, {"name": cid, "icon": "🔌"})
-        try:
-            h = r.hgetall(f"{_KEY_PREFIX}{cid}")
-        except Exception:  # noqa: BLE001
-            h = None
         if h:
             d = {_s(k): _s(v) for k, v in h.items()}
             connectors.append(
