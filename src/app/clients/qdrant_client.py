@@ -21,6 +21,17 @@ from app.services.corpus_version import bump_corpus_version
 logger = logging.getLogger(__name__)
 
 
+class QdrantConnectionError(RuntimeError):
+    """Không tới được Qdrant (refused/timeout/DNS) hoặc Qdrant đang quá tải/
+    khởi động lại (502/503/504) — coi là "Qdrant sập", đáng retry dài hạn (xem
+    ``app.services.dlq_replay``)."""
+
+
+class QdrantRequestError(RuntimeError):
+    """Qdrant từ chối request (4xx khác 404: payload/schema sai) — KHÔNG phải
+    do sập, retry vô ích, cần sửa dữ liệu/code."""
+
+
 @dataclass
 class QdrantPoint:
     id: str  # UUID string
@@ -69,12 +80,34 @@ class QdrantClient:
             bump_corpus_version()
 
     def _request(self, method: str, path: str, body: dict | None = None) -> dict:
+        """Điểm nghẽn chung của MỌI lệnh gọi Qdrant — phân loại lỗi Ở ĐÂY (thay
+        vì mỗi method con tự bắt lại) để mọi caller (upsert, find_by_source,
+        delete_by_source, _query...) đều có nhãn lỗi đúng, phục vụ
+        ``ingest_worker._classify_dlq_reason`` / ``app.services.dlq_replay``."""
         url = f"{self.base_url}{path}"
         data = json.dumps(body).encode() if body is not None else None
         req = Request(url, data=data, method=method)
         req.add_header("Content-Type", "application/json")
-        with urlopen(req, timeout=10) as resp:
-            return json.loads(resp.read().decode())
+        try:
+            with urlopen(req, timeout=10) as resp:
+                return json.loads(resp.read().decode())
+        except HTTPError as exc:
+            # 404 GIỮ NGUYÊN kiểu gốc — nhiều caller dựa vào exc.code == 404 để
+            # trả None/0 hoặc để ensure_collection tạo collection. Đổi kiểu ở
+            # đây sẽ phá các nhánh đó.
+            if exc.code == 404:
+                raise
+            if exc.code in (502, 503, 504):
+                raise QdrantConnectionError(
+                    f"Qdrant unavailable ({exc.code}): {exc}"
+                ) from exc
+            raise QdrantRequestError(f"Qdrant rejected ({exc.code}): {exc}") from exc
+        except URLError as exc:
+            raise QdrantConnectionError(f"Qdrant unreachable: {exc.reason}") from exc
+        except TimeoutError as exc:
+            # urlopen(timeout=…) có thể ném socket.timeout TRẦN khi timeout lúc
+            # ĐỌC (không bọc trong URLError như lúc connect).
+            raise QdrantConnectionError(f"Qdrant timeout: {exc}") from exc
 
     def ensure_collection(self) -> None:
         """Tạo collection nếu chưa tồn tại; bỏ qua nếu đã có.
@@ -105,9 +138,11 @@ class QdrantClient:
                 # Lấy lại thông tin sau khi tạo thành công
                 resp = self._request("GET", f"/collections/{self.collection}")
             else:
+                # KHÔNG THỂ CHẠY TỚI trong điều kiện bình thường — _request đã
+                # phân loại 502/503/504 → QdrantConnectionError, còn lại →
+                # QdrantRequestError; chỉ 404 mới propagate dưới dạng HTTPError.
+                # Giữ lại làm lưới an toàn phòng khi bất biến đó thay đổi.
                 raise
-        except URLError as exc:
-            raise RuntimeError(f"Qdrant unreachable: {exc.reason}") from exc
 
         # Kiểm tra và tạo index nếu chưa có (Idempotent)
         collection_info = resp.get("result", {})
@@ -135,26 +170,21 @@ class QdrantClient:
             self._request("GET", f"/collections/{self.collection}")
             return
         except HTTPError as exc:
-            if exc.code != 404:
-                raise RuntimeError(f"Qdrant get collection failed: {exc}") from exc
-        except URLError as exc:
-            raise RuntimeError(f"Qdrant unreachable: {exc.reason}") from exc
+            if exc.code != 404:  # xem ghi chú "lưới an toàn" ở ensure_collection
+                raise
 
-        try:
-            self._request(
-                "PUT",
-                f"/collections/{self.collection}",
-                {
-                    "vectors": {
-                        DENSE_VECTOR_NAME: {
-                            "size": self.vector_size,
-                            "distance": "Cosine",
-                        }
+        self._request(
+            "PUT",
+            f"/collections/{self.collection}",
+            {
+                "vectors": {
+                    DENSE_VECTOR_NAME: {
+                        "size": self.vector_size,
+                        "distance": "Cosine",
                     }
-                },
-            )
-        except (HTTPError, URLError) as exc:
-            raise RuntimeError(f"Qdrant create collection failed: {exc}") from exc
+                }
+            },
+        )
 
     def count_points(self) -> int:
         """Đếm tổng số điểm vector (dùng cho /metrics/basic)."""
@@ -163,28 +193,25 @@ class QdrantClient:
         except HTTPError as exc:
             if exc.code == 404:
                 return 0
-            raise RuntimeError(f"Qdrant get collection failed: {exc}") from exc
-        except URLError as exc:
-            raise RuntimeError(f"Qdrant unreachable: {exc.reason}") from exc
+            raise
         return resp.get("result", {}).get("points_count", 0) or 0
 
     def upsert(self, points: list[QdrantPoint]) -> None:
         """Upsert điểm vector vào collection, tự động chia batch nhỏ để tránh lỗi
         Broken pipe khi 1 file sinh ra quá nhiều chunk. Dùng ``wait=true`` để đảm
-        bảo Qdrant commit xong trước khi trả về (quan trọng cho incremental)."""
+        bảo Qdrant commit xong trước khi trả về (quan trọng cho incremental).
+        Lỗi được phân loại (QdrantConnectionError/QdrantRequestError) ngay tại
+        ``_request`` — không bọc lại thành RuntimeError chung ở đây nữa."""
         if not points:
             return
-        try:
-            for i in range(0, len(points), _UPSERT_BATCH_SIZE):
-                batch = points[i : i + _UPSERT_BATCH_SIZE]
-                payload = {"points": [self._point_to_dict(p) for p in batch]}
-                self._request(
-                    "PUT",
-                    f"/collections/{self.collection}/points?wait=true",
-                    payload,
-                )
-        except (HTTPError, URLError) as exc:
-            raise RuntimeError(f"Qdrant upsert failed: {exc}") from exc
+        for i in range(0, len(points), _UPSERT_BATCH_SIZE):
+            batch = points[i : i + _UPSERT_BATCH_SIZE]
+            payload = {"points": [self._point_to_dict(p) for p in batch]}
+            self._request(
+                "PUT",
+                f"/collections/{self.collection}/points?wait=true",
+                payload,
+            )
         # Nội dung corpus vừa đổi -> vô hiệu hoá Semantic Response Cache.
         self._bump_corpus_version_if_primary()
 
@@ -218,9 +245,7 @@ class QdrantClient:
         except HTTPError as exc:
             if exc.code == 404:
                 return None
-            raise RuntimeError(f"Qdrant scroll failed: {exc}") from exc
-        except URLError as exc:
-            raise RuntimeError(f"Qdrant unreachable: {exc.reason}") from exc
+            raise
 
         points = resp.get("result", {}).get("points", [])
         return points[0]["payload"] if points else None
@@ -246,9 +271,7 @@ class QdrantClient:
         except HTTPError as exc:
             if exc.code == 404:
                 return None
-            raise RuntimeError(f"Qdrant scroll failed: {exc}") from exc
-        except URLError as exc:
-            raise RuntimeError(f"Qdrant unreachable: {exc.reason}") from exc
+            raise
 
         points = resp.get("result", {}).get("points", [])
         return points[0]["payload"] if points else None
@@ -268,21 +291,18 @@ class QdrantClient:
         if new_source in aliases:
             return
         aliases.append(new_source)
-        try:
-            self._request(
-                "POST",
-                f"/collections/{self.collection}/points/payload?wait=true",
-                {
-                    "payload": {"source_aliases": aliases},
-                    "filter": {
-                        "must": [
-                            {"key": "content_hash", "match": {"value": content_hash}}
-                        ]
-                    },
+        self._request(
+            "POST",
+            f"/collections/{self.collection}/points/payload?wait=true",
+            {
+                "payload": {"source_aliases": aliases},
+                "filter": {
+                    "must": [
+                        {"key": "content_hash", "match": {"value": content_hash}}
+                    ]
                 },
-            )
-        except (HTTPError, URLError) as exc:
-            raise RuntimeError(f"Qdrant add_source_alias failed: {exc}") from exc
+            },
+        )
 
     def count_by_source(self, source_file: str) -> int:
         """Đếm số điểm vector hiện có của ``source_file`` (dùng để ước tính
@@ -300,9 +320,7 @@ class QdrantClient:
         except HTTPError as exc:
             if exc.code == 404:
                 return 0
-            raise RuntimeError(f"Qdrant count failed: {exc}") from exc
-        except URLError as exc:
-            raise RuntimeError(f"Qdrant unreachable: {exc.reason}") from exc
+            raise
 
         return resp.get("result", {}).get("count", 0)
 
@@ -316,21 +334,16 @@ class QdrantClient:
         except HTTPError as exc:
             if exc.code == 404:
                 return
-            raise RuntimeError(f"Qdrant delete failed: {exc}") from exc
-        except URLError as exc:
-            raise RuntimeError(f"Qdrant unreachable: {exc.reason}") from exc
+            raise
         # Nội dung corpus vừa đổi -> vô hiệu hoá Semantic Response Cache.
         self._bump_corpus_version_if_primary()
 
     def _set_payload_by_filter(self, filter_body: dict, payload: dict) -> None:
-        try:
-            self._request(
-                "POST",
-                f"/collections/{self.collection}/points/payload?wait=true",
-                {"payload": payload, "filter": filter_body},
-            )
-        except (HTTPError, URLError) as exc:
-            raise RuntimeError(f"Qdrant set payload failed: {exc}") from exc
+        self._request(
+            "POST",
+            f"/collections/{self.collection}/points/payload?wait=true",
+            {"payload": payload, "filter": filter_body},
+        )
 
     def delete_by_source(self, source_file: str) -> None:
         """Xoá 1 nguồn theo đúng ngữ nghĩa MULTI-OWNER (``source_aliases`` —
@@ -380,8 +393,10 @@ class QdrantClient:
             resp = self._request(
                 "POST", f"/collections/{self.collection}/points/scroll", body
             )
-        except (HTTPError, URLError):
-            return  # best-effort — không tìm thấy gì để xoá thì coi như xong
+        except HTTPError as exc:
+            if exc.code == 404:
+                return  # không tìm thấy gì để xoá thì coi như xong
+            raise
         points = resp.get("result", {}).get("points", [])
         if not points:
             return  # source này chưa từng được index — no-op (idempotent)
@@ -413,8 +428,6 @@ class QdrantClient:
             if exc.code == 404:
                 return
             logger.debug("Qdrant delete_by_doc_id ignore HTTP error: %s", exc)
-        except URLError as exc:
-            raise RuntimeError(f"Qdrant unreachable: {exc.reason}") from exc
         # Nội dung corpus có thể vừa đổi -> vô hiệu hoá Semantic Response Cache.
         self._bump_corpus_version_if_primary()
 
@@ -500,9 +513,7 @@ class QdrantClient:
         except HTTPError as exc:
             if exc.code == 404:
                 return []
-            raise RuntimeError(f"Qdrant query failed: {exc}") from exc
-        except URLError as exc:
-            raise RuntimeError(f"Qdrant unreachable: {exc.reason}") from exc
+            raise
 
         return resp.get("result", {}).get("points", [])
 

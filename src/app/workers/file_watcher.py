@@ -11,6 +11,10 @@ Cơ chế chống trùng:
     mới phát (rclone ghi partial / nhiều lần → chỉ bắn 1 event khi file "yên").
   - **Quét bù khi khởi động**: emit event cho mọi file có sẵn (idempotency dedup lo
     phần không đổi) để không bỏ sót file xuất hiện lúc watcher chưa chạy.
+  - **Retry khi emit lỗi**: nếu Kafka tạm sập lúc phát (``_flush_due`` HOẶC
+    ``_startup_rescan``), path được giữ lại (không drop) để tự thử lại sau
+    ``_EMIT_RETRY_BACKOFF_SECONDS`` — tránh mất file "chui" khi Kafka chưa
+    sẵn sàng đúng lúc watcher vừa khởi động hoặc đang flush.
 """
 
 from __future__ import annotations
@@ -31,6 +35,10 @@ from app.schemas.streaming import ChangeType, FileIngestEvent
 from app.services.reader_service import SUPPORTED_EXTENSIONS, FolderReader
 
 logger = logging.getLogger(__name__)
+
+# Khoảng chờ trước khi thử phát lại 1 path bị lỗi emit (Kafka tạm sập) — khớp
+# quy ước backoff cố định của scheduler.py (5s/30s tùy loop).
+_EMIT_RETRY_BACKOFF_SECONDS = 5.0
 
 
 class _Handler(FileSystemEventHandler):
@@ -107,15 +115,33 @@ class FileWatcher:
         )
         logger.info("Watcher phát event [%s] %s", change_type.value, source)
 
+    def _retry_later(self, abs_path: str, change_type: ChangeType) -> None:
+        """Xếp lại path vào hàng đợi debounce để _flush_due tự thử lần sau."""
+        self._pending[abs_path] = (
+            change_type,
+            time.monotonic() + _EMIT_RETRY_BACKOFF_SECONDS,
+        )
+
     async def _flush_due(self) -> None:
         now = time.monotonic()
         due = [(p, ct) for p, (ct, dl) in self._pending.items() if dl <= now]
         for path, change_type in due:
-            self._pending.pop(path, None)
             try:
                 await self._emit(self._to_source(path), change_type)
             except Exception as exc:  # noqa: BLE001 - Kafka tạm lỗi
-                logger.error("Không phát được event cho '%s': %s", path, exc)
+                logger.error(
+                    "Không phát được event cho '%s': %s — sẽ thử lại sau %.0fs.",
+                    path,
+                    exc,
+                    _EMIT_RETRY_BACKOFF_SECONDS,
+                )
+                # Pop CHỈ khi emit thành công (xem bên dưới) — lỗi thì dời deadline
+                # ra thay vì xóa khỏi _pending, để lần flush kế tiếp tự thử lại
+                # đúng path này. Trước đây pop chạy TRƯỚC try/emit → Kafka sập lúc
+                # flush là mất luôn, không gì giữ lại để thử nữa.
+                self._retry_later(path, change_type)
+                continue
+            self._pending.pop(path, None)
 
     async def _startup_rescan(self) -> None:
         """Quét bù: emit CREATED cho mọi file có sẵn (dedup lo phần không đổi)."""
@@ -125,7 +151,12 @@ class FileWatcher:
             try:
                 await self._emit(source, ChangeType.CREATED)
             except Exception as exc:  # noqa: BLE001
-                logger.error("Quét bù '%s' lỗi: %s", source, exc)
+                # Kafka chưa sẵn sàng lúc watcher khởi động là tình huống RẤT hay
+                # gặp (2 container start gần nhau) -> phải giữ lại, nếu không toàn
+                # bộ file có sẵn biến mất khỏi pipeline (_flush_due chỉ chạy sau
+                # rescan, và rescan vốn không tự retry).
+                logger.error("Quét bù '%s' lỗi: %s — sẽ thử lại.", source, exc)
+                self._retry_later(str(self.ingest_folder / source), ChangeType.CREATED)
 
     async def run_forever(self) -> None:
         self._running = True

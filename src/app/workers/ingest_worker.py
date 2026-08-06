@@ -10,10 +10,15 @@ Thay thế đường Celery ``ingest_task`` (folder-level ``read_all`` → chord
     nhật job-state xong → Qdrant chết giữa chừng thì Kafka redeliver, upsert lại
     idempotent (deterministic point-id).
   - **Backpressure PULL:** ``getmany`` số bản ghi nhỏ, xử lý tuần tự → tự điều tiết theo
-    sức chứa Ollama/Qdrant, không bị dội khi initial snapshot.
+    sức chứa Ollama/Qdrant, không bị dội khi initial snapshot. Cũng tự pause/resume
+    partition theo sức khỏe Redis (xem ``_apply_redis_backpressure``) — KHÔNG ngừng
+    gọi ``getmany`` (nếu không consumer bị group coi là chết sau
+    ``max_poll_interval_ms`` và bị kick → rebalance storm).
   - **Retry + DLQ:** lỗi hạ tầng (Ollama/Qdrant) retry tại chỗ ``INGEST_MAX_RETRIES``
-    lần; file corrupt (ParserError) hoặc quá số lần → đẩy ``document-file-dlq`` rồi vẫn
-    commit offset gốc để giải phóng partition.
+    lần; file corrupt (ParserError) hoặc quá số lần → đẩy ``document-file-dlq`` kèm
+    nhãn ``reason`` (xem ``_classify_dlq_reason``) rồi vẫn commit offset gốc để giải
+    phóng partition. Nhãn ``qdrant_unavailable`` được đăng ký vào
+    ``app.services.dlq_replay`` để retry dài hạn (3'/6'/12', tối đa 3 lần).
 """
 
 from __future__ import annotations
@@ -24,6 +29,7 @@ import logging
 import shutil
 import signal
 import subprocess
+import time
 import urllib.parse
 from pathlib import Path
 from typing import Any
@@ -32,7 +38,11 @@ from aiokafka import AIOKafkaConsumer
 
 from app.clients import telegram_client
 from app.clients.kafka_client import kafka_producer
-from app.clients.qdrant_client import QdrantClient
+from app.clients.qdrant_client import (
+    QdrantClient,
+    QdrantConnectionError,
+    QdrantRequestError,
+)
 from app.clients.s3_client import get_s3_client
 from app.core.config import settings
 from app.core.job_store import job_store
@@ -45,7 +55,28 @@ from app.services.reader_service import FolderReader
 logger = logging.getLogger(__name__)
 
 # Lỗi KHÔNG nên retry: file hỏng/không đọc được → embed lại cũng vô ích, đẩy thẳng DLQ.
-_NON_RETRYABLE = (ParserError, OSError, UnicodeDecodeError, ValueError)
+# QdrantRequestError (payload/schema sai) vào chung nhóm này — retry ngắn hạn cũng
+# không nên phí lượt. KHÁC QdrantConnectionError (Qdrant sập thật, vẫn đáng retry).
+_NON_RETRYABLE = (ParserError, OSError, UnicodeDecodeError, ValueError, QdrantRequestError)
+
+# Nhãn lý do DLQ được phép đưa vào replay dài hạn (xem app.services.dlq_replay).
+# Tách hằng số để mở rộng sau (vd Ollama) chỉ cần thêm 1 phần tử.
+_REPLAYABLE_REASONS = frozenset({"qdrant_unavailable"})
+
+# Nhịp probe Redis trong run_forever — không cần probe mỗi vòng getmany (~1s).
+_REDIS_PROBE_INTERVAL_SECONDS = 3.0
+
+
+def _classify_dlq_reason(exc: Exception) -> str:
+    """Dán nhãn lý do rơi DLQ. Thứ tự isinstance QUAN TRỌNG: hai lớp Qdrant đều
+    kế thừa RuntimeError và QdrantRequestError nằm trong _NON_RETRYABLE."""
+    if isinstance(exc, QdrantConnectionError):
+        return "qdrant_unavailable"
+    if isinstance(exc, QdrantRequestError):
+        return "qdrant_rejected"
+    if isinstance(exc, _NON_RETRYABLE):
+        return "file_corrupt"
+    return "other_infra_error"  # vd Ollama chết — ngoài phạm vi replay hiện tại
 
 
 class IngestWorker:
@@ -69,6 +100,9 @@ class IngestWorker:
         self.embedder = OllamaEmbedder()
         # Semaphore giới hạn số file xử lý SONG SONG (tạo trong start() để bám loop).
         self.sem: asyncio.Semaphore | None = None
+        # State cho _apply_redis_backpressure (xem run_forever).
+        self._last_redis_probe = 0.0
+        self._redis_down_logged = False
 
     def _sweep_temp_dir(self) -> None:
         """Xóa mọi temp mồ côi từ lần crash trước (đảm bảo đĩa sạch khi khởi động)."""
@@ -615,8 +649,19 @@ class IngestWorker:
                             chunks_count=int(result.get("chunks_count", 0) or 0),
                         )
                 except Exception as exc:  # noqa: BLE001 - hết retry hoặc non-retryable
-                    logger.error("Đẩy '%s' sang DLQ: %s", event.source_path, exc)
-                    await self._send_to_dlq(json.dumps(value), str(exc))
+                    reason = _classify_dlq_reason(exc)
+                    logger.error(
+                        "Đẩy '%s' sang DLQ [reason=%s]: %s",
+                        event.source_path,
+                        reason,
+                        exc,
+                    )
+                    await self._send_to_dlq(
+                        json.dumps(value),
+                        str(exc),
+                        reason=reason,
+                        doc_id=event.doc_id,
+                    )
                     result_label = "failed"
                     # Gỡ state 'seen' để vòng poll sau phát hiện lại — nếu không,
                     # thay đổi này mất vĩnh viễn (xem _mark_gdrive_dirty).
@@ -630,6 +675,13 @@ class IngestWorker:
                         stage="Failed",
                         message=f"Lỗi: {exc}",
                     )
+
+            if result_label != "failed" and event.doc_id:
+                # Nạp được rồi -> quên lịch sử replay (nếu có), để sự cố SAU
+                # này bắt đầu lại từ lần 1 thay vì kế thừa retry_count cũ.
+                from app.services import dlq_replay
+
+                dlq_replay.clear(event.doc_id)
 
             # 3. Cộng dồn counter job (chỉ khi event thuộc 1 batch job)
             if event.job_id:
@@ -673,11 +725,19 @@ class IngestWorker:
         if self.consumer:
             await self.consumer.commit()
 
-    async def _send_to_dlq(self, raw_payload: str, error_msg: str) -> None:
+    async def _send_to_dlq(
+        self,
+        raw_payload: str,
+        error_msg: str,
+        reason: str = "unknown",
+        doc_id: str = "",
+    ) -> None:
+        """``reason``/``doc_id`` có default → không phá call-site cũ (vd nhánh
+        "Invalid event" ở _process_one không phân loại được reason cụ thể)."""
         try:
             await kafka_producer.send_event(
                 self.dlq_topic,
-                value={"raw_payload": raw_payload, "error": error_msg},
+                value={"raw_payload": raw_payload, "error": error_msg, "reason": reason},
             )
             logger.info("Đã chuyển message lỗi sang DLQ '%s'.", self.dlq_topic)
         except Exception as exc:  # noqa: BLE001
@@ -694,15 +754,72 @@ class IngestWorker:
                     source = json.loads(raw_payload).get("source_path", raw_payload)
                 except Exception:  # noqa: BLE001
                     pass
-                dlq_store.record(str(source), error_msg)
+                dlq_store.record(str(source), error_msg, reason=reason)
             except Exception as exc:  # noqa: BLE001
                 logger.debug("Ghi dlq_store lỗi: %s", exc)
+
+            # CHỈ nhãn "qdrant sập thật" mới được đưa vào diện retry dài hạn —
+            # xem _classify_dlq_reason/_REPLAYABLE_REASONS.
+            if reason in _REPLAYABLE_REASONS and doc_id:
+                try:
+                    from app.services import dlq_replay
+
+                    dlq_replay.register_for_replay(doc_id, raw_payload, error_msg)
+                except Exception as exc:  # noqa: BLE001
+                    logger.error("Đăng ký replay lỗi cho '%s': %s", doc_id, exc)
+
+    async def _redis_healthy(self) -> bool:
+        """Ping Redis qua thread (client đồng bộ, có thể block tới
+        socket_timeout=3s — xem job_store.get_redis_client)."""
+        try:
+            await asyncio.to_thread(job_store.redis.ping)
+            return True
+        except Exception:  # noqa: BLE001 - Redis chết/timeout
+            return False
+
+    async def _apply_redis_backpressure(self) -> None:
+        """Pause/resume partition theo sức khỏe Redis.
+
+        KHÔNG chặn vòng lặp (không được bỏ gọi getmany quá
+        max_poll_interval_ms=5' của aiokafka, nếu không consumer bị kick khỏi
+        group → rebalance storm). Thay vào đó pause partition: getmany vẫn
+        được gọi đều, vẫn heartbeat, chỉ là không nhận record mới.
+
+        job_id/lock/trạng thái là bắt buộc để 1 batch job track đúng, nên khi
+        Redis chết worker CHỦ ĐỘNG ngừng nhận việc mới thay vì xử lý "chui"
+        (upsert Qdrant xong nhưng không cách nào gán job_id/counter cho đúng).
+        """
+        now = time.monotonic()
+        if now - self._last_redis_probe < _REDIS_PROBE_INTERVAL_SECONDS:
+            return
+        self._last_redis_probe = now
+
+        if await self._redis_healthy():
+            paused = self.consumer.paused()
+            if paused:
+                self.consumer.resume(*paused)
+                logger.info("Redis đã hồi phục — tiếp tục tiêu thụ Kafka.")
+            self._redis_down_logged = False
+            return
+
+        # pause() idempotent → gọi lại mỗi vòng cũng phủ luôn partition mới
+        # được gán sau một lần rebalance xảy ra trong lúc Redis đang chết.
+        assigned = self.consumer.assignment()
+        if assigned:
+            self.consumer.pause(*assigned)
+        if not self._redis_down_logged:
+            logger.error(
+                "Redis mất kết nối — TẠM DỪNG nhận message mới (pause partition) "
+                "cho tới khi Redis sống lại."
+            )
+            self._redis_down_logged = True
 
     async def run_forever(self) -> None:
         await self.start()
         max_conc = settings.ingest_max_concurrency
         try:
             while self._running and self.consumer:
+                await self._apply_redis_backpressure()
                 # Kéo tối đa max_conc message, xử lý SONG SONG (semaphore + gather).
                 batch = await self.consumer.getmany(
                     timeout_ms=1000, max_records=max_conc

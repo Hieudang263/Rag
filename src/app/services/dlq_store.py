@@ -5,7 +5,14 @@ Lấy độ sâu DLQ trực tiếp từ Kafka topic ``document-file-dlq`` cần 
 ``ingest-worker`` đẩy 1 message sang DLQ, ta ghi song song 1 bản ghi gọn vào
 Redis (list ``metrics:dlq:recent`` + counter ``metrics:dlq:count``). Dashboard
 đọc lại qua ``GET /metrics/dlq``. Đây là "chỉ số phái sinh" cho quan sát, KHÔNG
-thay thế DLQ topic thật (topic vẫn là nguồn chân lý để replay/điều tra).
+thay thế DLQ topic thật.
+
+Quan hệ với ``app.services.dlq_replay``: module NÀY chỉ quan sát (ghi để dashboard
+hiện), KHÔNG hành động — việc thử nạp lại (chỉ cho ``reason="qdrant_unavailable"``,
+lịch 3'/6'/12', tối đa 3 lần) nằm ở ``dlq_replay``. 1 bản ghi ở đây có thể đại
+diện cho NHIỀU lần rơi DLQ của CÙNG 1 file (mỗi lần replay thất bại lại ghi
+thêm 1 dòng) — ``reason`` giúp phân biệt "đang còn cơ hội replay" với "đã dừng
+hẳn" (khi ``dlq_replay`` hết lượt, nó tự log ERROR riêng, không đổi gì ở đây).
 """
 
 from __future__ import annotations
@@ -27,12 +34,17 @@ def _s(v: object) -> str:
     return v.decode() if isinstance(v, bytes) else str(v)
 
 
-def record(source_path: str, error: str) -> None:
-    """Ghi 1 lần file rơi DLQ. Best-effort — lỗi Redis không được chặn worker."""
+def record(source_path: str, error: str, reason: str = "unknown") -> None:
+    """Ghi 1 lần file rơi DLQ. Best-effort — lỗi Redis không được chặn worker.
+
+    ``reason`` khớp nhãn từ ``ingest_worker._classify_dlq_reason`` (vd
+    "qdrant_unavailable"/"qdrant_rejected"/"file_corrupt"/"other_infra_error")
+    — field optional nên dashboard cũ (chưa đọc field này) không vỡ."""
     r = job_store.redis
     item = {
         "source": source_path,
         "error": (error or "")[:500],  # cắt để không phình Redis vì traceback dài
+        "reason": reason,
         "ts": time.time(),
     }
     try:
