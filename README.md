@@ -1,93 +1,152 @@
-# HoiBanTron Document Ingestion Pipeline with Monitoring
+# Document Ingestion Pipeline with Monitoring
 
+![FastAPI](https://img.shields.io/badge/FastAPI-005571?style=for-the-badge&logo=fastapi)
+![Docker](https://img.shields.io/badge/Docker-2496ED?style=for-the-badge&logo=docker&logoColor=white)
+![Qdrant](https://img.shields.io/badge/Qdrant-D3365C?style=for-the-badge&logo=qdrant&logoColor=white)
+![Kafka](https://img.shields.io/badge/Kafka-231F20?style=for-the-badge&logo=apachekafka&logoColor=white)
+![Redis](https://img.shields.io/badge/Redis-DC382D?style=for-the-badge&logo=redis&logoColor=white)
+![Ollama](https://img.shields.io/badge/Ollama-000000?style=for-the-badge&logo=ollama&logoColor=white)
+![Next.js](https://img.shields.io/badge/Next.js-000000?style=for-the-badge&logo=nextdotjs&logoColor=white)
 
+## Tổng quan
+Hệ thống nạp và truy vấn tài liệu (RAG) chạy hoàn toàn local thông qua Docker Compose. Hệ thống hỗ trợ nạp tài liệu từ **đa nguồn** (Thư mục local, Google Drive, S3, Email, Telegram) qua cơ chế Streaming dựa trên Apache Kafka. Các file được tự động đọc (TXT, MD, PDF, DOCX, Ảnh có OCR), cắt nhỏ, mã hoá vector qua Ollama và lưu vào Qdrant với hiệu suất cao.
 
-## Getting started
+## Mục lục
+- [Tổng quan](#tổng-quan)
+- [Giới thiệu & Kiến trúc](#giới-thiệu--kiến-trúc)
+- [Trạng thái triển khai](#trạng-thái-triển-khai)
+- [Yêu cầu hệ thống](#yêu-cầu-hệ-thống)
+- [Cài đặt & Khởi động nhanh](#cài-đặt--khởi-động-nhanh)
+- [Cấu trúc thư mục](#cấu-trúc-thư-mục)
 
-To make it easy for you to get started with GitLab, here's a list of recommended next steps.
+---
 
-Already a pro? Just edit this README.md and make it your own. Want to make it easy? [Use the template at the bottom](#editing-this-readme)!
+## Giới thiệu & Kiến trúc
 
-## Add your files
+Hệ thống đã chuyển đổi hoàn toàn sang kiến trúc **Event-Driven Streaming với Kafka**, loại bỏ Celery để tăng khả năng xử lý song song và giảm thiểu tài nguyên.
 
-- [ ] [Create](https://docs.gitlab.com/ee/user/project/repository/web_editor.html#create-a-file) or [upload](https://docs.gitlab.com/ee/user/project/repository/web_editor.html#upload-a-file) files
-- [ ] [Add files using the command line](https://docs.gitlab.com/topics/git/add_files/#add-files-to-a-git-repository) or push an existing Git repository with the following command:
+```mermaid
+flowchart TB
+  subgraph sources["Các nguồn phát event"]
+    direction TB
+    sch["Scheduler (Đồng bộ đa nguồn định kỳ)"]
+    det["GDrive/S3/Email/Telegram Detectors"]
+    fw["FileWatcher (Theo dõi thư mục Inbox local)"]
+    api["API: POST /ingest/run (Người dùng nạp thủ công)"]
+  end
 
+  sources -->|"Ghi sự kiện vào Kafka Topic"| topic
+
+  topic(["Kafka: document-file-events"])
+
+  topic --> worker["IngestWorker (Consumer lấy n file song song)"]
+
+  worker -->|"1. Đọc nội dung & Bóc tách (Parser / OCR)"| tmp
+  worker -->|"2. Chunking & Cắt chữ (có tracking UI)"| chunk
+  worker -->|"3. Embedding (Ollama)"| embed
+  worker -->|"4. Lưu trữ (Qdrant Upsert)"| qdrant[("Qdrant DB")]
+  worker -->|"Cập nhật trạng thái Job"| jobstore[("Redis (Job Store)")]
 ```
-cd existing_repo
-git remote add origin https://git.fsoft-academy.edu.vn/hcm26_cpl_ai_02/hoibantron-document-ingestion-pipeline-with-monitoring.git
-git branch -M main
-git push -uf origin main
+
+### Điểm nổi bật trong kiến trúc
+
+1. **Kafka-Native Per-File Streaming:** Mỗi file là một sự kiện (event) trên Kafka. Tiến trình `ingest-worker` tiêu thụ các file song song, đảm bảo không bao giờ bị quá tải RAM (OOM) kể cả khi quét thư mục có hàng vạn file.
+2. **Theo dõi Đa Nguồn (Multi-source):** Hệ thống tích hợp các dịch vụ giám sát `file-watcher` (thư mục local), `GDriveChangeDetector` (stream từ Google Drive), S3, Telegram, Email. Hỗ trợ push notification (Webhook) hoặc polling thông minh.
+3. **Song Song Hoá GPU (GPU Parallelism):** Tận dụng tối đa `OLLAMA_NUM_PARALLEL` để embed nhiều file cùng lúc trên GPU, gom batch hiệu quả.
+4. **Smart Parser + OCR Fallback:** Tự động đọc file. Nếu PDF không có text (scan), hệ thống tự chuyển sang OCR. Tất cả text đều được chuẩn hóa Unicode (NFC) chuẩn Tiếng Việt.
+5. **Deduplication Thông Minh (3 tầng):** Tránh nạp lại file trùng lặp qua kiểm tra: Checksum mạng -> Content Hash (tầng xử lý) -> Deterministic Point ID (tầng Qdrant).
+6. **Frontend Dashboard:** Giao diện Next.js theo dõi thời gian thực các Job, quản lý kết nối nguồn dữ liệu và thực hiện tìm kiếm.
+
+---
+
+## Trạng thái triển khai
+
+| Nhóm yêu cầu | Trạng thái | Ghi chú |
+| --- | --- | --- |
+| **A. Ingestion Đa Nguồn** | ✅ | Thư mục, GDrive, S3, Email, Telegram |
+| **B. Streaming Pipeline** | ✅ | Xử lý song song qua Kafka & Redis |
+| **C. Incremental + Dedup** | ✅ | 3 tầng chống trùng lặp, xóa file cũ khi cập nhật |
+| **D. RAG & Retrieval** | ✅ | Hybrid Search (Dense + BM25), Rank Fusion |
+| **E. Giao Diện (UI)** | ✅ | Dashboard Next.js, Open WebUI |
+| **F. Operability** | ✅ | Cấu hình qua `.env`, có liveness/readiness checks |
+| **G. Reliability** | ✅ | Tự phục hồi Kafka offset khi lỗi Qdrant/Ollama |
+
+---
+
+## Yêu cầu hệ thống
+
+| Công cụ | Phiên bản | Ghi chú |
+| --- | --- | --- |
+| **Môi trường** | Linux / Windows (WSL2) | Bắt buộc chạy qua WSL2 trên Windows. |
+| **Docker** | 20.x trở lên | Dùng Docker Engine hoặc Docker Desktop. |
+| **RAM** | ≥ 4 GB | Khuyến nghị GPU NVIDIA để Ollama chạy mượt. |
+| **Make** | Bất kỳ | Trình quản lý Makefile tự động hoá. |
+
+---
+
+## Cài đặt & Khởi động nhanh
+
+Dự án sử dụng `Makefile` để đơn giản hoá việc khởi động.
+
+### 1. Cấu hình môi trường
+
+```bash
+cp .env.example .env
 ```
+*(File `.env` chứa các config như nguồn model AI, cấu hình Kafka, GDrive, v.v. Bạn có thể để mặc định để chạy thử).*
 
-## Integrate with your tools
+### 2. Khởi động toàn bộ Back-end & AI
 
-- [ ] [Set up project integrations](https://git.fsoft-academy.edu.vn/hcm26_cpl_ai_02/hoibantron-document-ingestion-pipeline-with-monitoring/-/settings/integrations)
+```bash
+make up
+```
+Lệnh này tự động:
+1. Tạo thư mục `data/inbox`, `data/gdrive`, `data/s3`...
+2. Khởi động Kafka, Redis, Qdrant, API, Ingest Worker, Scheduler, File Watcher.
+3. Chờ các service "healthy".
+4. Tự động kiểm tra và pull các model (`llama3.2`, `nomic-embed-text`) vào Ollama.
 
-## Collaborate with your team
+### 3. Khởi động giao diện (Frontend Dashboard)
 
-- [ ] [Invite team members and collaborators](https://docs.gitlab.com/ee/user/project/members/)
-- [ ] [Create a new merge request](https://docs.gitlab.com/ee/user/project/merge_requests/creating_merge_requests.html)
-- [ ] [Automatically close issues from merge requests](https://docs.gitlab.com/ee/user/project/issues/managing_issues.html#closing-issues-automatically)
-- [ ] [Enable merge request approvals](https://docs.gitlab.com/ee/user/project/merge_requests/approvals/)
-- [ ] [Set auto-merge](https://docs.gitlab.com/user/project/merge_requests/auto_merge/)
+Để sử dụng trang Dashboard theo dõi tiến trình và tìm kiếm tài liệu (viết bằng Next.js):
+```bash
+make dash-dev
+```
+Giao diện sẽ chạy tại `http://localhost:3001`.
 
-## Test and Deploy
+*(Ngoài ra bạn có thể dùng Open WebUI bằng lệnh `make ui-up` ở cổng 3000).*
 
-Use the built-in continuous integration in GitLab.
+### 4. Quản lý dịch vụ (Makefile commands)
 
-- [ ] [Get started with GitLab CI/CD](https://docs.gitlab.com/ee/ci/quick_start/)
-- [ ] [Analyze your code for known vulnerabilities with Static Application Security Testing (SAST)](https://docs.gitlab.com/ee/user/application_security/sast/)
-- [ ] [Deploy to Kubernetes, Amazon EC2, or Amazon ECS using Auto Deploy](https://docs.gitlab.com/ee/topics/autodevops/requirements.html)
-- [ ] [Use pull-based deployments for improved Kubernetes management](https://docs.gitlab.com/ee/user/clusters/agent/)
-- [ ] [Set up protected environments](https://docs.gitlab.com/ee/ci/environments/protected_environments.html)
+- `make logs`: Xem toàn bộ log.
+- `make logs-ingest-worker`: Xem log của tiến trình xử lý file.
+- `make down`: Tắt toàn bộ stack.
+- `make clean`: Tắt và xóa SẠCH dữ liệu (Redis, Qdrant, Models).
+- `make eval`: Chạy 1 chu kỳ chấm điểm RAG Triad.
+- `make s3-up` / `make gdrive-tunnel-up`: Bật giả lập S3 hoặc GDrive Webhook.
 
-***
+---
 
-# Editing this README
+## Cấu trúc thư mục
 
-When you're ready to make this README your own, just edit this file and use the handy template below (or feel free to structure it however you want - this is just a starting point!). Thanks to [makeareadme.com](https://www.makeareadme.com/) for this template.
-
-## Suggestions for a good README
-
-Every project is different, so consider which of these sections apply to yours. The sections used in the template are suggestions for most open source projects. Also keep in mind that while a README can be too long and detailed, too long is better than too short. If you think your README is too long, consider utilizing another form of documentation rather than cutting out information.
-
-## Name
-Choose a self-explaining name for your project.
-
-## Description
-Let people know what your project can do specifically. Provide context and add a link to any reference visitors might be unfamiliar with. A list of Features or a Background subsection can also be added here. If there are alternatives to your project, this is a good place to list differentiating factors.
-
-## Badges
-On some READMEs, you may see small images that convey metadata, such as whether or not all the tests are passing for the project. You can use Shields to add some to your README. Many services also have instructions for adding a badge.
-
-## Visuals
-Depending on what you are making, it can be a good idea to include screenshots or even a video (you'll frequently see GIFs rather than actual videos). Tools like ttygif can help, but check out Asciinema for a more sophisticated method.
-
-## Installation
-Within a particular ecosystem, there may be a common way of installing things, such as using Yarn, NuGet, or Homebrew. However, consider the possibility that whoever is reading your README is a novice and would like more guidance. Listing specific steps helps remove ambiguity and gets people to using your project as quickly as possible. If it only runs in a specific context like a particular programming language version or operating system or has dependencies that have to be installed manually, also add a Requirements subsection.
-
-## Usage
-Use examples liberally, and show the expected output if you can. It's helpful to have inline the smallest example of usage that you can demonstrate, while providing links to more sophisticated examples if they are too long to reasonably include in the README.
-
-## Support
-Tell people where they can go to for help. It can be any combination of an issue tracker, a chat room, an email address, etc.
-
-## Roadmap
-If you have ideas for releases in the future, it is a good idea to list them in the README.
-
-## Contributing
-State if you are open to contributions and what your requirements are for accepting them.
-
-For people who want to make changes to your project, it's helpful to have some documentation on how to get started. Perhaps there is a script that they should run or some environment variables that they need to set. Make these steps explicit. These instructions could also be useful to your future self.
-
-You can also document commands to lint the code or run tests. These steps help to ensure high code quality and reduce the likelihood that the changes inadvertently break something. Having instructions for running tests is especially helpful if it requires external setup, such as starting a Selenium server for testing in a browser.
-
-## Authors and acknowledgment
-Show your appreciation to those who have contributed to the project.
-
-## License
-For open source projects, say how it is licensed.
-
-## Project status
-If you have run out of energy or time for your project, put a note at the top of the README saying that development has slowed down or stopped completely. Someone may choose to fork your project or volunteer to step in as a maintainer or owner, allowing your project to keep going. You can also make an explicit request for maintainers.
+```text
+.
+├── data/
+│   ├── inbox/           # File người dùng đưa vào thủ công
+│   ├── gdrive/          # Dữ liệu từ Google Drive (nếu bật mirror mode)
+│   ├── s3/              # Dữ liệu từ S3
+│   ├── email/           # Dữ liệu từ thư điện tử
+│   └── telegram/        # Dữ liệu từ tin nhắn Telegram
+├── docs/                # Kiến trúc chi tiết, streaming, multi-source guides
+├── scripts/             # File test tự động (e2e, health check)
+├── src/
+│   ├── app/             # API & Lõi xử lý (Python / FastAPI)
+│   │   ├── api/         # Routes HTTP API (ingest, search, jobs)
+│   │   ├── services/    # Logic bóc tách, embedding, RAG, phát hiện thay đổi
+│   │   ├── workers/     # Các tiến trình ngầm (ingest_worker, file_watcher, scheduler)
+│   │   └── core/        # Job Store (Redis), Kafka Producer, Ollama Client
+│   └── frontend/        # Bảng điều khiển giao diện UI (Next.js)
+├── tests/               # Unit & Integration tests
+├── docker-compose.yml   # Khai báo các container
+└── Makefile             # Tự động hóa các thao tác
+```

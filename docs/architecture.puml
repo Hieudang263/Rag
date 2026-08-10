@@ -1,0 +1,145 @@
+@startuml architecture
+' ─────────────────────────────────────────────────────────────────────
+' Cấu trúc tổng thể — Document Ingestion Pipeline
+' Kiến trúc Streaming Kafka-Native (Thay thế hoàn toàn Celery)
+' ─────────────────────────────────────────────────────────────────────
+
+title Cấu trúc tổng thể — Document Ingestion Pipeline (Streaming Architecture)
+
+skinparam backgroundColor #FFFFFF
+skinparam shadowing false
+skinparam roundCorner 10
+skinparam defaultFontName "Segoe UI"
+skinparam defaultFontSize 12
+skinparam ArrowFontSize 10
+skinparam ArrowColor #444444
+skinparam packageStyle rectangle
+skinparam rectangle {
+  BorderColor #666666
+  BackgroundColor #FFFFFF
+}
+skinparam database {
+  BorderColor #B85450
+  BackgroundColor #FFFFFF
+}
+
+left to right direction
+
+' ══════════════════ CÁC TẦNG ══════════════════
+
+package "Entrypoint" #F5F5F5 {
+  rectangle "main.py" as main
+  rectangle "middleware/\nrequest_id" as mw
+}
+
+package "api/ — routes" #DAE8FC {
+  rectangle "router" as router
+  rectangle "ingest" as r_ingest
+  rectangle "jobs" as r_jobs
+  rectangle "search" as r_search
+  rectangle "health" as r_health
+  rectangle "webhooks" as r_webhooks
+}
+
+package "controllers/" #D5E8D4 {
+  rectangle "search_controller" as c_search
+  rectangle "health_controller" as c_health
+}
+
+package "Workers (Asyncio Kafka-Native)" #FFE6CC {
+  rectangle "ingest_worker\n(Kafka Consumer)" as w_ingest
+  rectangle "file_watcher\n(inotify watchdog)" as w_watch
+  rectangle "scheduler\n(sync loop/RAG Triad)" as w_sched
+  rectangle "webhook_receiver\n(Cloudflare Tunnel ASGI)" as w_wh
+}
+
+package "services/ + clients/" #FFF2CC {
+  rectangle "ingestion_dispatch" as dispatch
+  rectangle "ingest_pipeline" as pipeline
+  rectangle "reader_service" as reader
+  rectangle "parser_service" as parser
+  rectangle "ocr_service" as ocr
+  rectangle "chunking_service" as chunking
+  rectangle "embedding_service" as embed
+  rectangle "rag_service" as rag
+  rectangle "qdrant_client" as qclient
+  rectangle "job_store" as jobstore
+  rectangle "gdrive_change_detector" as gdrive_stream
+  rectangle "kafka_producer_client" as kafka_prod
+}
+
+package "External (Docker/Network)" #F8CECC {
+  database "Redis\n(Lock, Tracking)" as redis
+  database "Kafka\n(document-file-events)" as kafka
+  database "Qdrant" as qdrant
+  rectangle "Ollama\n(GPU)" as ollama
+  rectangle "Cloudflared\n(Tunnel)" as cloudflared
+}
+
+package "Cross-cutting" #F5F5F5 {
+  rectangle "config" as config
+  rectangle "schemas/streaming" as schemas
+}
+
+' ══════════════════ ENTRYPOINT ══════════════════
+main --> mw
+main --> router
+
+' ══════════════════ TỔNG ĐÀI PHÂN LUỒNG ══════════════════
+router --> r_ingest
+router --> r_jobs
+router --> r_search
+router --> r_health
+router --> r_webhooks
+
+' ══════════════════ ROUTES → CONTROLLERS / DISPATCH ══════════════════
+r_search --> c_search
+r_health --> c_health
+
+r_ingest --> dispatch : POST /ingest/run
+r_jobs --> dispatch : retry job
+dispatch --> jobstore : create_job\nset_docs_total
+dispatch --> kafka_prod : emit FileIngestEvent
+r_ingest --> kafka_prod : POST /ingest/event
+
+' Webhook (Push)
+cloudflared --> w_wh : Push notification
+w_wh --> r_webhooks : POST /webhooks/gdrive
+r_webhooks --> gdrive_stream : BackgroundTask\nprocess_notification
+
+' ══════════════════ SCHEDULER & WATCHER → KAFKA ══════════════════
+w_sched --> gdrive_stream : _run_stream_cycle()\n(lsjson-diff)
+gdrive_stream --> kafka_prod : emit CREATED/REMOVED
+w_watch --> kafka_prod : emit_event()\n(inotify debounce)
+
+kafka_prod -[#FF8000,bold]-> kafka : send_event()\n(Topic: document-file-events)
+
+' ══════════════════ INGEST WORKER → PIPELINE ══════════════════
+kafka -[#FF8000,bold]-> w_ingest : getmany(N)
+
+w_ingest --> reader : read_one() / rclone copyto (temp)
+w_ingest --> pipeline : process_document_file()
+w_ingest --> jobstore : increment_and_maybe_finalize()
+
+' ══════════════════ DÂY CHUYỀN ĐỌC FILE ══════════════════
+reader --> parser   : parse_file()
+parser --> ocr      : fallback OCR\n(PDF scan / ảnh)
+
+' ══════════════════ INGEST_PIPELINE ══════════════════
+pipeline --> chunking : split()
+pipeline --> qclient  : upsert()
+pipeline ..> embed    : embed()\n(batch_size=64)
+
+' ══════════════════ RA HẠ TẦNG NGOÀI ══════════════════
+jobstore -[#B85450]-> redis
+gdrive_stream -[#B85450]-> redis : gdrive:seen
+w_ingest -[#B85450]-> kafka : DLQ / Commit Offset
+qclient  -[#B85450]-> qdrant : HTTP :6333
+embed    -[#B85450]-> ollama : HTTP :11434
+
+note as N_cross
+  **Kafka-Native Architecture**: Không còn Celery.
+  Mọi xử lý đi qua event bus Kafka theo per-file stream.
+end note
+
+@enduml

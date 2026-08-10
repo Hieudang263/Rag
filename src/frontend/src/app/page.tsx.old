@@ -1,0 +1,112 @@
+"use client";
+
+import { useEffect, useState, useRef } from 'react';
+import { motion } from 'framer-motion';
+import { DashboardStats } from '@/components/DashboardStats';
+import { PipelineChart } from '@/components/PipelineChart';
+import { RealtimeTable, PipelineEvent } from '@/components/RealtimeTable';
+import { PipelineFlow } from '@/components/PipelineFlow';
+
+export default function Dashboard() {
+  const [documents, setDocuments] = useState<Record<string, PipelineEvent>>({});
+  const [isConnected, setIsConnected] = useState(false);
+  const ws = useRef<WebSocket | null>(null);
+
+  useEffect(() => {
+    // Connect to FastAPI WebSocket
+    const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+
+    // Fallback to localhost if running via dev server, else use host
+    const wsUrl = process.env.NODE_ENV === 'development'
+      ? `ws://localhost:8000/ws/pipeline-status`
+      : `${protocol}//${window.location.host}/ws/pipeline-status`;
+
+    ws.current = new WebSocket(wsUrl);
+
+    ws.current.onopen = () => setIsConnected(true);
+    ws.current.onclose = () => setIsConnected(false);
+
+    ws.current.onmessage = (event) => {
+      try {
+        const data: PipelineEvent = JSON.parse(event.data);
+        setDocuments(prev => ({
+          ...prev,
+          [data.file_path]: data
+        }));
+      } catch (err) {
+        console.error("Failed to parse WS message", err);
+      }
+    };
+
+    return () => {
+      ws.current?.close();
+    };
+  }, []);
+
+  const docList = Object.values(documents).sort((a, b) => b.timestamp - a.timestamp);
+
+  const stats = {
+    total: docList.length,
+    processing: docList.filter(d => d.status === 'processing' || d.status === 'queued').length,
+    success: docList.filter(d => d.status === 'success' || d.status === 'ok').length,
+    failed: docList.filter(d => d.status === 'failed').length,
+  };
+
+  const chartEvents = docList.map(d => ({
+    timestamp: d.timestamp,
+    status: d.status
+  }));
+
+  return (
+    <>
+      <div className="cyber-background" />
+
+      <main className="min-h-screen p-6 md:p-8 lg:p-10 max-w-7xl mx-auto flex flex-col gap-8">
+
+        {/* Header */}
+        <motion.header
+          initial={{ opacity: 0, y: -20 }}
+          animate={{ opacity: 1, y: 0 }}
+          transition={{ type: "spring", stiffness: 300, damping: 30 }}
+          className="flex flex-col md:flex-row md:items-end justify-between gap-4 border-b border-[rgba(0,0,0,0.05)] pb-6"
+        >
+          <div>
+            <h1 className="text-4xl font-bold tracking-tight bg-gradient-to-r from-cyan-600 to-purple-600 bg-clip-text text-transparent">
+              HoiBanTron AI Ingestion
+            </h1>
+            <p className="text-slate-500 mt-2 flex items-center gap-2">
+              <span className="text-sm">Real-time Streaming Pipeline Dashboard</span>
+            </p>
+          </div>
+
+          <div className="flex items-center gap-2 px-3 py-1.5 rounded-full bg-[rgba(255,255,255,0.6)] border border-[rgba(0,0,0,0.05)] shadow-inner">
+            <div className={`w-2 h-2 rounded-full ${isConnected ? 'bg-emerald-500 animate-pulse' : 'bg-red-500'}`} />
+            <span className="text-xs font-medium text-slate-700">
+              {isConnected ? 'SYSTEM ONLINE' : 'RECONNECTING...'}
+            </span>
+          </div>
+        </motion.header>
+
+        {/* Stats Grid */}
+        <DashboardStats stats={stats} />
+
+        {/* Pipeline Architecture Flow */}
+        <PipelineFlow documents={docList} />
+
+        {/* Main Content Grid */}
+        <div className="grid grid-cols-1 lg:grid-cols-3 gap-8">
+          {/* Chart Section */}
+          <div className="lg:col-span-1">
+            <PipelineChart events={chartEvents} />
+          </div>
+
+          {/* Table Section */}
+          <div className="lg:col-span-2">
+            <RealtimeTable documents={docList} />
+          </div>
+        </div>
+
+      </main>
+    </>
+  );
+}

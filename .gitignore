@@ -6,6 +6,7 @@ __pycache__/
 
 # Virtual environments
 .venv/
+.venv-wsl/
 venv/
 env/
 
@@ -24,12 +25,39 @@ Thumbs.db
 # Environment files
 .env
 .env.*
+!.env.example
+capable-pixel-*.json
+credentials.json
+*.json:Zone.Identifier
 
 # Task input artifacts
 Document-Ingestion-Pipeline-with-Monitoring-v0.1.pdf
 QnA_ Hội Bàn Tròn.xlsx
 WBS_Hội Bàn Tròn.xlsx
 
-# Runtime ingestion inputs
-data/inbox/*
+# Agent files and temporary workspace logs
+.agents/
+git_diff_*.txt
+output.json
+docs/Hieu code/
+
+# Data archives and sample files
+data/email/
+!data/email/.gitkeep
+data/gdrive/
+!data/gdrive/.gitkeep
+data/telegram/
+!data/telegram/.gitkeep
+data/s3/
+!data/s3/.gitkeep
+data/inbox/
 !data/inbox/.gitkeep
+!data/inbox/manual/.gitkeep
+# Lưu ý: các thư mục trên dùng dạng "data/X/" (loại trừ cả thư mục), nên git
+# KHÔNG descend vào trong và các dòng "!" ở trên không re-include được gì. Các
+# thư mục bind-mount vì thế được tạo bởi `make dirs` (chạy tự động trong
+# `make up`) thay vì dựa vào .gitkeep — gồm cả data/inbox/openwebui, đích
+# bind-mount thư mục uploads của OpenWebUI.
+
+# Frontend
+src/app/static
