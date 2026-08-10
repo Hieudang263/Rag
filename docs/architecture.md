@@ -1,6 +1,6 @@
 # Kiến trúc — Document Ingestion Pipeline
 
-> Sơ đồ đối chiếu theo đồ thị import thật của `src/app`. Render bằng bất kỳ trình xem Markdown hỗ trợ Mermaid (GitLab, VS Code + extension Mermaid, GitHub).
+> Sơ đồ đối chiếu theo đồ thị import thật của `src/app` sau khi **loại bỏ hoàn toàn Celery** và chuyển sang kiến trúc **Streaming Kafka-Native**. Render bằng bất kỳ trình xem Markdown hỗ trợ Mermaid (GitLab, VS Code + extension Mermaid, GitHub).
 
 ```mermaid
 flowchart LR
@@ -16,101 +16,88 @@ flowchart LR
         router --> r_jobs["jobs"]
         router --> r_search["search"]
         router --> r_health["health"]
+        router --> r_webhooks["webhooks"]
     end
 
-    %% ================= CONTROLLERS =================
-    subgraph CTRL["controllers/"]
-        c_ingest["ingest_controller"]
-        c_search["search_controller"]
-        c_health["health_controller"]
-    end
-
-    %% ================= ASYNC =================
-    subgraph ASYNC["Async (Celery)"]
-        celery["celery_app"] --> t_ingest["tasks/ingest"]
+    %% ================= WORKERS (Asyncio) =================
+    subgraph WORKERS["Workers (Kafka-Native)"]
+        w_ingest["ingest_worker"]
+        w_watch["file_watcher"]
+        w_sched["scheduler"]
     end
 
     %% ================= SERVICES / CLIENTS =================
     subgraph SVC["services/ + clients/"]
+        dispatch["ingestion_dispatch"]
         pipeline["ingest_pipeline"]
         reader["reader_service"]
         parser["parser_service"]
         ocr["ocr_service"]
-        identity["identity_service"]
         chunking["chunking_service"]
         embed["embedding_service"]
         qclient["qdrant_client"]
         jobstore["job_store"]
+        gdrive["gdrive_change_detector"]
+        kprod["kafka_producer_client"]
     end
 
     %% ================= EXTERNAL =================
     subgraph EXT["External (Docker)"]
         redis[("Redis")]
+        kafka[(Kafka)]
         qdrant[("Qdrant")]
-        ollama["Ollama"]
+        ollama["Ollama (GPU)"]
     end
 
-    %% ---- routes -> controllers / async / jobstore ----
-    r_ingest --> c_ingest
-    r_search --> c_search
-    r_health --> c_health
-    r_ingest -->|enqueue| t_ingest
-    r_ingest -->|create_job / lock| jobstore
-    r_jobs -->|retry| celery
-    r_jobs -->|get / list| jobstore
+    %% ---- API / Dispatch -> Kafka ----
+    r_ingest --> dispatch
+    r_jobs -->|retry| dispatch
+    dispatch -->|create_job| jobstore
+    dispatch -->|emit event| kprod
+    
+    r_webhooks --> gdrive
+    w_sched -->|lsjson-diff| gdrive
+    gdrive -->|emit event| kprod
+    w_watch -->|inotify event| kprod
+    
+    kprod -->|Topic: document-file-events| kafka
 
-    %% ---- async worker ----
-    celery -.->|singleton lúc boot| qclient
-    celery -.->|singleton lúc boot| embed
-    t_ingest -->|update / finalize| jobstore
-    t_ingest -->|read_all| reader
-    t_ingest --> pipeline
+    %% ---- Worker -> Pipeline ----
+    kafka -->|Consume (song song N file)| w_ingest
+    w_ingest -->|increment counter| jobstore
+    w_ingest -->|copyto temp| reader
+    w_ingest --> pipeline
 
-    %% ---- ingest_controller (dry-run đồng bộ) ----
-    c_ingest -->|dry_run| pipeline
-    c_ingest --> reader
-    c_ingest --> chunking
-    c_ingest --> embed
-    c_ingest --> qclient
-
-    %% ---- search ----
-    c_search --> embed
-    c_search --> qclient
-    c_health -.-> qdrant
-    c_health -.-> ollama
-
-    %% ---- dây chuyền đọc file ----
-    reader --> identity
+    %% ---- Dây chuyền đọc file ----
     reader --> parser
     parser --> ocr
 
-    %% ---- pipeline (hàm thuần) ----
+    %% ---- Pipeline (Lõi xử lý) ----
     pipeline --> chunking
     pipeline --> qclient
-    pipeline -.->|embed inject qua tham số| embed
+    pipeline -.->|batch embed| embed
 
-    %% ---- ra hạ tầng ngoài ----
-    jobstore -->|HSET + TTL 24h| redis
-    celery -->|broker + backend| redis
-    qclient -->|HTTP :6333| qdrant
-    embed -->|HTTP :11434| ollama
+    %% ---- Hạ tầng ngoài ----
+    jobstore -->|HSET| redis
+    gdrive -->|State| redis
+    qclient -->|HTTP| qdrant
+    embed -->|HTTP| ollama
 ```
 
 ## Đọc nhanh theo tầng
 
 | Tầng | Vai trò | Thành phần chính |
 |---|---|---|
-| **Entrypoint** | Khởi động app, gắn `X-Request-ID` cho mọi request | `main.py`, `middleware/request_id` |
-| **api/routes** | Tổng đài phân luồng HTTP, không xử lý nghiệp vụ | `ingest`, `jobs`, `search`, `health` |
-| **controllers** | Logic nghiệp vụ, tách khỏi tầng HTTP | `ingest_controller`, `search_controller`, `health_controller` |
-| **Async (Celery)** | Xử lý nạp tài liệu ở chế độ nền (fan-out per-file bằng Chord) | `celery_app`, `tasks/ingest` |
-| **services + clients** | Dây chuyền đọc→bóc chữ→cắt→vector→lưu + trạng thái job | `reader/parser/ocr/identity/chunking/embedding`, `ingest_pipeline`, `qdrant_client`, `job_store` |
-| **External (Docker)** | Hạ tầng nền tảng, chạy nội bộ | Redis, Qdrant, Ollama |
+| **Entrypoint** | Khởi động app FastAPI, gắn `X-Request-ID` cho mọi request | `main.py`, `middleware/request_id` |
+| **api/routes** | Tổng đài phân luồng HTTP, không xử lý nghiệp vụ | `ingest`, `jobs`, `search`, `health`, `webhooks` |
+| **Workers (Asyncio)** | Tiến trình chạy ngầm. **(Thay thế Celery)** | `ingest_worker` (Xử lý file song song từ Kafka), `file_watcher` (inotify folder local), `scheduler` (Poll GDrive/S3), `webhook_receiver` (Tunnel ASGI app) |
+| **services + clients** | Logic nòng cốt (bóc chữ, vector hoá, state, db client) | `ingestion_dispatch`, `ingest_pipeline`, `gdrive_change_detector`, parser/chunking/embedding/qdrant/jobstore/kafka clients |
+| **External (Docker)** | Hạ tầng nền tảng chạy nội bộ | Kafka, Redis, Qdrant, Ollama |
 
-## Hai điểm thiết kế cần nhớ
+## Kiến trúc Streaming (Hai điểm nhấn quan trọng)
 
-- **`ingest_pipeline` là hàm thuần** — nó KHÔNG tự đọc file. Nội dung + identity được caller (`tasks/ingest` hoặc `ingest_controller`) đọc sẵn rồi truyền vào. Nhờ vậy test được độc lập, không cần I/O.
-- **Nét đứt (`-.->`)** = dùng lúc chạy qua inject / HTTP / import trễ; **nét liền** = phụ thuộc import trực tiếp.
+- **Kafka-Native Per-File:** Mỗi tệp tin (từ GDrive, Inotify, Webhook, REST) được chuẩn hóa thành 1 `FileIngestEvent` và đưa vào Kafka. Tiến trình `ingest_worker` tiêu thụ các event này, xử lý song song (song song ở mức GPU / asyncio semaphore), giúp ngăn ngừa lỗi tràn RAM (OOM) kể cả khi thư mục có hàng vạn file.
+- **`ingestion_dispatch` là cửa ngõ duy nhất:** Các route khởi tạo (`POST /ingest/run` hoặc `POST /jobs/{id}/retry`) không tự nạp file, chúng chỉ tạo Job trên Redis và phát các sự kiện file vào Kafka để `ingest_worker` làm việc.
 
-> `config` và `schemas/` được dùng xuyên suốt mọi tầng — không vẽ để đỡ rối.
-> Không nằm trong luồng runtime (nên không vẽ): `services/job_manager.py` (chỉ tests dùng), `services/tasks.py` (không ai import).
+> `config` và `schemas/streaming` được dùng xuyên suốt mọi tầng — không vẽ để đỡ rối.
+> Nét đứt (`-.->`) = dùng lúc chạy qua inject / HTTP / import trễ; Nét liền = phụ thuộc import trực tiếp.

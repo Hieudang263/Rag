@@ -1,3 +1,7 @@
+
+
+# --- Source: infra_outage_testing_guide.md ---
+
 # Hướng Dẫn Test: Điều Gì Xảy Ra Khi Redis/Kafka/Qdrant Sập
 
 Tài liệu này giải thích **hành vi thực tế** của hệ thống khi bạn chủ động tắt

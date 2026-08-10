@@ -1,11 +1,10 @@
 @startuml architecture
 ' ─────────────────────────────────────────────────────────────────────
 ' Cấu trúc tổng thể — Document Ingestion Pipeline
-' Mọi mũi tên trong sơ đồ này đã được đối chiếu với đồ thị import thật
-' của mã nguồn (src/app). Xem chú thích cuối file về quy ước nét vẽ.
+' Kiến trúc Streaming Kafka-Native (Thay thế hoàn toàn Celery)
 ' ─────────────────────────────────────────────────────────────────────
 
-title Cấu trúc tổng thể — Document Ingestion Pipeline
+title Cấu trúc tổng thể — Document Ingestion Pipeline (Streaming Architecture)
 
 skinparam backgroundColor #FFFFFF
 skinparam shadowing false
@@ -39,40 +38,47 @@ package "api/ — routes" #DAE8FC {
   rectangle "jobs" as r_jobs
   rectangle "search" as r_search
   rectangle "health" as r_health
+  rectangle "webhooks" as r_webhooks
 }
 
 package "controllers/" #D5E8D4 {
-  rectangle "ingest_controller" as c_ingest
   rectangle "search_controller" as c_search
   rectangle "health_controller" as c_health
 }
 
-package "Async (Celery)" #FFE6CC {
-  rectangle "celery_app" as celery
-  rectangle "tasks/ingest" as t_ingest
+package "Workers (Asyncio Kafka-Native)" #FFE6CC {
+  rectangle "ingest_worker\n(Kafka Consumer)" as w_ingest
+  rectangle "file_watcher\n(inotify watchdog)" as w_watch
+  rectangle "scheduler\n(sync loop/RAG Triad)" as w_sched
+  rectangle "webhook_receiver\n(Cloudflare Tunnel ASGI)" as w_wh
 }
 
 package "services/ + clients/" #FFF2CC {
+  rectangle "ingestion_dispatch" as dispatch
   rectangle "ingest_pipeline" as pipeline
   rectangle "reader_service" as reader
   rectangle "parser_service" as parser
   rectangle "ocr_service" as ocr
-  rectangle "identity_service" as identity
   rectangle "chunking_service" as chunking
   rectangle "embedding_service" as embed
+  rectangle "rag_service" as rag
   rectangle "qdrant_client" as qclient
   rectangle "job_store" as jobstore
+  rectangle "gdrive_change_detector" as gdrive_stream
+  rectangle "kafka_producer_client" as kafka_prod
 }
 
-package "External (Docker)" #F8CECC {
-  database "Redis" as redis
+package "External (Docker/Network)" #F8CECC {
+  database "Redis\n(Lock, Tracking)" as redis
+  database "Kafka\n(document-file-events)" as kafka
   database "Qdrant" as qdrant
-  rectangle "Ollama" as ollama
+  rectangle "Ollama\n(GPU)" as ollama
+  rectangle "Cloudflared\n(Tunnel)" as cloudflared
 }
 
 package "Cross-cutting" #F5F5F5 {
-  rectangle "config: Settings" as config
-  rectangle "schemas/" as schemas
+  rectangle "config" as config
+  rectangle "schemas/streaming" as schemas
 }
 
 ' ══════════════════ ENTRYPOINT ══════════════════
@@ -84,101 +90,56 @@ router --> r_ingest
 router --> r_jobs
 router --> r_search
 router --> r_health
+router --> r_webhooks
 
-' ══════════════════ ROUTES → CONTROLLERS ══════════════════
-r_ingest --> c_ingest
+' ══════════════════ ROUTES → CONTROLLERS / DISPATCH ══════════════════
 r_search --> c_search
 r_health --> c_health
 
-' ══════════════════ ROUTES → ASYNC (đẩy việc) ══════════════════
-' SỬA: route import ingest_task rồi apply_async -> trỏ vào tasks/ingest,
-'      KHÔNG trỏ thẳng vào celery_app.
-r_ingest -[#FF8000,bold]-> t_ingest : enqueue
-r_jobs   -[#FF8000,bold]-> celery    : retry (send_task)
+r_ingest --> dispatch : POST /ingest/run
+r_jobs --> dispatch : retry job
+dispatch --> jobstore : create_job\nset_docs_total
+dispatch --> kafka_prod : emit FileIngestEvent
+r_ingest --> kafka_prod : POST /ingest/event
 
-' ══════════════════ ROUTES → JOB_STORE (BỔ SUNG) ══════════════════
-' Hai cạnh này bị thiếu ở sơ đồ cũ.
-r_ingest --> jobstore : create_job\nacquire_folder_lock
-r_jobs   --> jobstore : get_job / list_jobs
+' Webhook (Push)
+cloudflared --> w_wh : Push notification
+w_wh --> r_webhooks : POST /webhooks/gdrive
+r_webhooks --> gdrive_stream : BackgroundTask\nprocess_notification
 
-' ══════════════════ ASYNC ══════════════════
-celery --> t_ingest : include=["app.tasks.ingest"]
-t_ingest --> jobstore : update_status\nfinalize_job
-t_ingest --> reader   : FolderReader.read_all()
-t_ingest --> pipeline : process_document_file()
+' ══════════════════ SCHEDULER & WATCHER → KAFKA ══════════════════
+w_sched --> gdrive_stream : _run_stream_cycle()\n(lsjson-diff)
+gdrive_stream --> kafka_prod : emit CREATED/REMOVED
+w_watch --> kafka_prod : emit_event()\n(inotify debounce)
 
-' BỔ SUNG: worker khởi tạo singleton lúc boot (worker_process_init)
-celery ..> qclient : singleton\n(worker boot)
-celery ..> embed   : singleton\n(worker boot)
+kafka_prod -[#FF8000,bold]-> kafka : send_event()\n(Topic: document-file-events)
 
-' ══════════════════ INGEST_CONTROLLER (đường dry-run đồng bộ) ══════════════════
-' BỔ SUNG: controller tự dựng đủ pipeline, không chỉ gọi mỗi ingest_pipeline.
-c_ingest --> pipeline : dry_run=True
-c_ingest --> reader
-c_ingest --> chunking
-c_ingest --> embed
-c_ingest --> qclient
+' ══════════════════ INGEST WORKER → PIPELINE ══════════════════
+kafka -[#FF8000,bold]-> w_ingest : getmany(N)
 
-' ══════════════════ SEARCH_CONTROLLER ══════════════════
-c_search -[#009900]-> embed  : embed câu truy vấn
-c_search -[#009900]-> qclient : query top-k
-
-' ══════════════════ HEALTH_CONTROLLER ══════════════════
-c_health ..> qdrant : health check\n(đo latency)
-c_health ..> ollama : health check\n(đo latency)
+w_ingest --> reader : read_one() / rclone copyto (temp)
+w_ingest --> pipeline : process_document_file()
+w_ingest --> jobstore : increment_and_maybe_finalize()
 
 ' ══════════════════ DÂY CHUYỀN ĐỌC FILE ══════════════════
-' SỬA: identity_service được gọi từ reader_service, KHÔNG phải từ ingest_pipeline.
-reader --> identity : compute_file_identity()
 reader --> parser   : parse_file()
 parser --> ocr      : fallback OCR\n(PDF scan / ảnh)
-ocr ..> parser      : gọi ngược\n(deferred import)
 
 ' ══════════════════ INGEST_PIPELINE ══════════════════
-' SỬA: pipeline CHỈ import chunking_service + qdrant_client.
-'      Nội dung file & identity được TRUYỀN VÀO qua tham số.
-pipeline --> chunking : Chunker.split()
-pipeline --> qclient  : find_by_source\ndelete_by_source / upsert
-pipeline ..> embed    : embedder.embed()\n(inject qua tham số)
+pipeline --> chunking : split()
+pipeline --> qclient  : upsert()
+pipeline ..> embed    : embed()\n(batch_size=64)
 
 ' ══════════════════ RA HẠ TẦNG NGOÀI ══════════════════
-jobstore -[#B85450]-> redis  : HSET + TTL 24h
-celery   -[#B85450]-> redis  : broker + backend
+jobstore -[#B85450]-> redis
+gdrive_stream -[#B85450]-> redis : gdrive:seen
+w_ingest -[#B85450]-> kafka : DLQ / Commit Offset
 qclient  -[#B85450]-> qdrant : HTTP :6333
 embed    -[#B85450]-> ollama : HTTP :11434
 
-' ══════════════════ GHI CHÚ ══════════════════
 note as N_cross
-  **config** & **schemas** được dùng xuyên suốt
-  mọi tầng — không vẽ mũi tên cho đỡ rối.
+  **Kafka-Native Architecture**: Không còn Celery.
+  Mọi xử lý đi qua event bus Kafka theo per-file stream.
 end note
-N_cross .. config
-N_cross .. schemas
-
-note as N_pipeline
-  **ingest_pipeline là hàm thuần.**
-  Nó KHÔNG tự đọc file: nội dung và
-  identity được caller (tasks/ingest hoặc
-  ingest_controller) đọc sẵn rồi truyền vào.
-  Nhờ vậy test được độc lập, không cần I/O.
-end note
-N_pipeline .. pipeline
-
-note as N_legend
-  **Quy ước nét vẽ**
-  ──▶  nét liền : phụ thuộc trực tiếp (import + gọi)
-  ┄┄▶  nét đứt  : dùng lúc chạy qua inject / HTTP / import trễ
-  <back:#FF8000>  </back> cam : đẩy việc vào hàng đợi
-  <back:#009900>  </back> xanh lá : luồng tìm kiếm
-  <back:#B85450>  </back> đỏ : kết nối ra hạ tầng ngoài
-end note
-
-' ─────────────────────────────────────────────────────────────────────
-' KHÔNG NẰM TRONG LUỒNG RUNTIME (nên không vẽ):
-'   - services/job_manager.py : state machine QUEUED→RUNNING→SUCCEEDED/FAILED,
-'     hiện chỉ được tests/test_job_manager.py dùng. Luồng thật dùng
-'     core/job_store.py. => Cần thống nhất lại, tránh 2 nguồn sự thật.
-'   - services/tasks.py : không module nào import.
-' ─────────────────────────────────────────────────────────────────────
 
 @enduml
