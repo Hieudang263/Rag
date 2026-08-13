@@ -201,6 +201,26 @@ Vòng lặp `asyncio` nhẹ, KHÔNG phụ thuộc Celery broker, gánh 2 việc 
 - **`ingest-worker` là bên tải bytes thật sự** (`_handle_remote()`): nhận event có `remote_ref` (vd `"gdrive:sub/a.pdf"`) → `rclone copyto` tải **1 file duy nhất** về thư mục tạm `GDRIVE_TEMP_DIR/<doc_id>/` → đọc → chunk/embed/upsert → **luôn xóa temp** (kể cả khi lỗi, `finally: shutil.rmtree`). Đĩa đỉnh ≈ (số file xử lý song song × file lớn nhất), không phụ thuộc tổng dung lượng corpus trên Drive.
 - **Vì sao nhanh hơn rclone sync mirror:** vì mỗi chu kỳ chỉ liệt kê metadata (rẻ) thay vì tải+so nội dung, nên `GDRIVE_SYNC_INTERVAL_SECONDS` có thể để rất thấp (vd 10-20s) mà không tốn băng thông — đây là câu trả lời cho "rclone thì lâu": **lâu là do dùng mirror-sync, không phải do bản chất rclone chậm.** Stream mode dùng rclone chỉ để lsjson (rẻ) + copyto từng file khi thật sự cần (chỉ file thay đổi).
 
+### U. Open WebUI Integration — Giao diện Chat Chính Thức
+**Files:** `docker-compose.ui.yml`, `src/app/api/routes/openai_compat.py`
+
+Open WebUI **không phải component ngoài lề** mà là giao diện chat chính thức của hệ thống, được tích hợp bài bản:
+
+1. **Triển khai qua `docker-compose.ui.yml` riêng (Phương án B — tách biệt hoàn toàn):** Container `ghcr.io/open-webui/open-webui:main` chạy trên cổng `:3000`. Thiết kế KHÔNG join network của stack chính — gọi RAG API qua cổng `8000` đã publish ra host (`host.docker.internal:8000/v1`), y hệt cách một server ngoài gọi vào. Chạy bằng `make ui-up` / dừng `make ui-down`.
+
+2. **Adapter tùy chỉnh sâu (`openai_compat.py`, 463 dòng):** Không dùng generic OpenAI proxy — file này được viết đặc biệt cho Open WebUI:
+   - **Hai model tùy chỉnh:** `alex-dang-pro` (Multi-Query RAG, temperature=0.3, bám tài liệu chặt) và `alex-dang-flash` (single-pass RAG, nhanh hơn). Open WebUI hiển thị 2 model này trong menu chọn Model.
+   - **Citation badge:** `_to_openwebui_sources()` convert `sources` của `RagService` sang đúng shape `{source, document, metadata, distances}` mà Open WebUI render thành badge nguồn bấm-xem-được bên dưới câu trả lời.
+   - **Multimodal safe:** `_content_to_text()` xử lý content dạng list (chuẩn multimodal OpenAI khi kèm ảnh/file) — Open WebUI gửi định dạng này, không phải lúc nào cũng là `str`.
+   - **Token budget guard:** `_split_question_and_history()` cắt history theo `chat_window_size`, tránh Open WebUI đẩy toàn bộ lịch sử dài vào một request → không còn ngân sách cho RAG chunks.
+   - **Auth:** Bearer token (`OPENAI_COMPAT_API_KEY`). Rỗng trong `.env` = từ chối MỌI request (an toàn theo mặc định). `/rag/chat` hiện không có auth — endpoint compat này lộ diện rộng hơn nên bắt buộc xác thực.
+
+3. **Upload file kéo-thả từ Open WebUI:** Volume bind-mount `./data/inbox/openwebui:/app/backend/data/uploads` — file người dùng kéo-thả vào khung chat Open WebUI hạ cánh thẳng vào `data/inbox/openwebui/`, `file-watcher` (§R) bắt qua inotify trong ~2s, ingest vào Qdrant ngay. Không cần bất kỳ webhook hay xử lý thêm.
+
+4. **`/v1/files` endpoint:** Cho phép client gọi API thủ công upload file theo chuẩn OpenAI. Lưu file vào `data/inbox/manual/` rồi gọi `start_batch_ingestion()` ngay lập tức.
+
+**Tóm lại:** `openai_compat.py` là cầu nối được viết chuyên biệt để hệ thống Hybrid RAG xuất hiện như một AI model trong Open WebUI — không phải tích hợp chung chung mà là customized từ model ID, citation shape, đến token budget.
+
 ### T. Google Drive Push Notifications — real-time thật (thay poll khi bật)
 **Files:** `src/app/services/gdrive_watch_service.py`, `src/app/api/routes/webhooks.py`, `src/app/workers/scheduler.py` (`_gdrive_watch_loop`), docker-compose `cloudflared`
 
@@ -232,7 +252,7 @@ Cả 2 chế độ ở §S đều là **poll** (chủ động hỏi lại địn
 - `src/app/api/routes/webhooks.py`: `POST /webhooks/gdrive` — nhận push notification từ Google (xem §T).
 - `src/app/schemas/streaming.py`: `FileIngestEvent`/`ChangeType` — schema chung cho MỌI nguồn (local/GDrive/tương lai S3), không phân biệt nguồn ở tầng schema.
 - `src/app/tasks/`: **CHỈ còn `evaluation.py`** (RAG Triad, gọi từ scheduler qua `run_evaluation_cycle` trực tiếp, không qua Celery). `ingest.py`/`gdrive_task.py` đã bị xóa.
-- `tests/`: pytest suite (227+ test) — `test_gdrive_service.py` (mirror mode), `test_gdrive_change_detector.py` (stream mode, lsjson-diff + self-healing), `test_gdrive_watch_service.py` (push notification, channel lifecycle, folder scope filter), `test_webhooks_gdrive.py` (route xác thực token + ACK), `test_kafka.py` (`kafka_client.py`).
+- `tests/`: pytest suite **≥217 test cases** (54 file, đo bằng `pytest --collect-only`: 217 collected, 20 collection errors do thiếu credentials môi trường khi chạy ngoài container → số thật ≥237). Bao gồm: `test_gdrive_service.py` (mirror mode), `test_gdrive_change_detector.py` (stream mode, lsjson-diff + self-healing), `test_gdrive_watch_service.py` (push notification, channel lifecycle, folder scope filter), `test_webhooks_gdrive.py` (route xác thực token + ACK), `test_kafka.py`, `test_email_watch_service.py`, `test_s3_watch_service.py`, `test_telegram_watch_service.py`, `test_ingest_worker_{email,s3,telegram}.py`, `test_openai_compat.py`, `test_citations.py`, `test_semantic_cache.py`, `test_structured_logging.py`, `test_dlq_replay.py`, `test_heading_service.py`, `test_system_health.py`, stress test harness...
 - `scripts/`: E2E polling tests, streaming test.
 
 ## 4. Operational Summary
